@@ -9,7 +9,22 @@
 | [生成与超分](docs/USAGE.md) | 自定义分辨率、12.5 或 25 fps、TeaCache、稀疏注意力、提前交接、HTTP 分步调用 |
 | [启动脚本](opt/serve_magi2.sh) | 4 卡仅运行 MAGI，8 卡默认同时准备常驻超分 |
 
-默认用 W8A8。已有 RedRoman 分片时，按[八卡 INT4 说明](docs/INT4.md)设置 `MAGI2_RR_DIR`，用 `bash run.sh --quant int4 --check` 替换原始 DiT 的清单检查。服务用 `MAGI2_QUANT=int4` 启动。四卡模式仅适用于原有路径。
+## RedRoman INT4 权重与量化脚本
+
+默认使用 W8A8。八卡运行 INT4 时，以下两种方式任选其一。
+
+- **直接下载**。从 [Huage001/MAGI-2-INT4-RedRoman-W4A8](https://huggingface.co/Huage001/MAGI-2-INT4-RedRoman-W4A8) 下载，约 264.3 GiB。若模型页仍标注上传中，请等分片和两个索引发布齐全后再使用。
+- **自行量化**。量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4) 的 [convert.py](https://github.com/RedRoman/MAGI-2-INT4/blob/88c2559b1a4320e51fa6c5e2f0655c798dbc14ca/magi2_int4/convert.py)。已有原始 BF16 分片时，可用本仓库的 [`bash convert_int4.sh`](convert_int4.sh) 转换，详见[转换说明](docs/INT4.md#从原始模型转换可选)。
+
+安装本分支依赖，准备好 [Qwen 和音视频 VAE](docs/WEIGHTS.md) 后，在仓库根目录执行下载和预检。已有权重时，直接将 `MAGI2_RR_DIR` 设为包含 `magi2_int4.json` 和 `model.safetensors.index.json` 的目录，跳过下载命令。
+
+```bash
+export MAGI2_RR_DIR=/data/MAGI-2-INT4-RedRoman/base
+HF_HUB_OFFLINE=0 hf download Huage001/MAGI-2-INT4-RedRoman-W4A8 --local-dir "$MAGI2_RR_DIR"
+bash run.sh --quant int4 --check
+```
+
+Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家使用 W4A16（默认 FP16 激活），部分稠密投影使用动态 W8A8。八卡服务通过 `MAGI2_QUANT=int4` 启动。原有四卡模式和 W4A8 ConvRot 加载方式保持不变。详见[八卡生成、超分和校验示例](docs/INT4.md)。
 
 ## 环境
 
