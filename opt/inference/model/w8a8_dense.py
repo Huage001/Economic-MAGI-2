@@ -12,20 +12,20 @@ from .w8a8_moe import quantize_rows
 def prepare_dense(model):
     from .magi2 import GroupedLinear
 
-    int4 = os.environ.get("MAGI2_QUANT") == "int4"
-    use_nz = os.getenv("MAGI2_W8A8_NZ", "1" if int4 else "0") == "1"
+    compact_quant = os.environ.get("MAGI2_QUANT") in ("int4", "w4a8")
+    use_nz = os.getenv("MAGI2_W8A8_NZ", "1" if compact_quant else "0") == "1"
     count = 0
     for layer in model.modules():
         if (
             not isinstance(layer, GroupedLinear)
             or hasattr(layer, "output_scale")
-            or (int4 and layer.weight is None)
+            or (compact_quant and layer.weight is None)
             or layer.weight.dtype != torch.bfloat16
         ):
             continue
         w = layer.weight
         groups = layer.num_modality
-        compact_nz = int4 and use_nz and w.device.type == "npu"
+        compact_nz = compact_quant and use_nz and w.device.type == "npu"
         if compact_nz:
             import torch_npu
 
@@ -56,12 +56,12 @@ def prepare_dense(model):
 
             # Store per-modality 2D FRACTAL_NZ buffers for faster Cube-core npu_quant_matmul (exact 0-diff).
             if groups == 1:
-                layer.register_buffer("packed_weight", torch_npu.npu_format_cast(qt[0].contiguous(), 29))
+                layer.register_buffer("packed_weight", torch_npu.npu_format_cast(qt[0].clone(), 29))
                 layer._nz_per_mod = False
             else:
-                # Keep packed_weight attribute for compatibility checks; store 2D NZ slices alongside.
+                # Keep packed_weight attribute for compatibility checks; store standalone 2D NZ buffers alongside.
                 layer.register_buffer("packed_weight", qt)
-                layer._nz_weights = [torch_npu.npu_format_cast(qt[i].contiguous(), 29) for i in range(groups)]
+                layer._nz_weights = [torch_npu.npu_format_cast(qt[i].clone(), 29) for i in range(groups)]
                 layer._nz_per_mod = True
         else:
             layer.register_buffer("packed_weight", qt)
@@ -100,7 +100,7 @@ def dense_forward_quantized(layer, q_all, s_all, sizes, out_dtype=torch.bfloat16
 def dense_forward(layer, x, sizes):
     if not x.shape[0]:
         return x.new_empty((0, layer.out_features))
-    if os.environ.get("MAGI2_QUANT") == "int4":
+    if os.environ.get("MAGI2_QUANT") in ("int4", "w4a8"):
         q_all, s_all = quantize_rows(x)
         return dense_forward_quantized(layer, q_all, s_all, sizes, out_dtype=x.dtype)
     splits = x.split(sizes) if layer.num_modality > 1 else (x,)

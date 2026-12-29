@@ -2,8 +2,9 @@
 case "${MAGI2_QUANT:-}" in
     "") return 0 ;;
     w8a8) export MAGI2_W8A8=1; return 0 ;;
+    w4a8) return 0 ;;
     int4) ;;
-    *) echo 'MAGI2_QUANT must be w8a8 or int4' >&2; return 64 ;;
+    *) echo 'MAGI2_QUANT must be w8a8, int4, or w4a8' >&2; return 64 ;;
 esac
 export MAGI2_QUANT=int4
 if [[ -z "${MAGI2_RR_DIR:-}" ]]; then

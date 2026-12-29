@@ -5,6 +5,7 @@ umask 077
 cd "$(dirname "$0")/.."
 source env.sh
 source opt/int4_env.sh
+source opt/w4a8_env.sh
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_ROPE="${MAGI2_ROPE:-native}"
 export MAGI2_ATTN="${MAGI2_ATTN:-auto}"
@@ -74,6 +75,21 @@ if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
     prepare_int4
     source devices.sh
     exec python -m torch.distributed.run --standalone --nproc_per_node=8 --module inference.pipeline.entry \
+        --no-enhance --output "$MAGI2_SAMPLE_DIR" "$@"
+fi
+if [[ "${MAGI2_QUANT:-}" == w4a8 ]]; then
+    case "${1:-}" in
+        --check|--preflight) prepare_w4a8 check; exit 0 ;;
+        --plan) prepare_w4a8 plan; exit 0 ;;
+        -h|--help) exec python -m inference.pipeline.entry --help ;;
+    esac
+    if [[ $# == 0 ]]; then echo 'Supply --prompt, --prompt-file or --samples' >&2; exit 64; fi
+    prepare_w4a8 check
+    check_w4a8_devices
+    if (( MAGI2_W4A8_NPROC == 1 )); then
+        exec python -m inference.pipeline.entry --no-enhance --output "$MAGI2_SAMPLE_DIR" "$@"
+    fi
+    exec python -m torch.distributed.run --standalone --nproc_per_node="$MAGI2_W4A8_NPROC" --module inference.pipeline.entry \
         --no-enhance --output "$MAGI2_SAMPLE_DIR" "$@"
 fi
 case "${1:-}" in

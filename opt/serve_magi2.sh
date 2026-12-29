@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Persistent MAGI-2 service. W8A8 uses four or eight devices, RedRoman INT4 requires eight.
+# Persistent MAGI-2 service.
+#   - W8A8: 4 or 8 devices
+#   - RedRoman INT4: 8 devices
+#   - W4A8-ConvRot + Rust Engine: 1, 2, 4, or 8 devices
 # Usage:
+#   MAGI2_QUANT=w4a8 MAGI2_DEVICES=0,1,4,5 bash opt/serve_magi2.sh start
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
 #   MAGI2_DEVICES=3,4,5,6 bash opt/serve_magi2.sh start           # 4 cards (leaves NPUs 0,1,2,7 free e.g. for LTX-2.5 SR)
 #   bash opt/serve_magi2.sh status | logs | stop | restart
@@ -9,6 +13,7 @@ umask 077
 cd "$(dirname "$0")/.."
 source env.sh
 source opt/int4_env.sh
+source opt/w4a8_env.sh
 
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_DEVICES="${MAGI2_DEVICES:-0,1,2,3,4,5,6,7}"
@@ -91,7 +96,12 @@ if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
 fi
 
 check_devices() {
-    if (( NPROC != 4 && NPROC != 8 )); then
+    if [[ "${MAGI2_QUANT:-}" == w4a8 ]]; then
+        if (( NPROC != 1 && NPROC != 2 && NPROC != 4 && NPROC != 8 )); then
+            echo "W4A8-ConvRot MAGI2_DEVICES must specify 1, 2, 4, or 8 NPU IDs, got $NPROC ($MAGI2_DEVICES)" >&2
+            exit 64
+        fi
+    elif (( NPROC != 4 && NPROC != 8 )); then
         echo "MAGI2_DEVICES must specify 4 or 8 NPU IDs, got $NPROC ($MAGI2_DEVICES)" >&2
         exit 64
     fi
@@ -127,13 +137,21 @@ case "$cmd" in
         if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
             (( NPROC == 8 )) || { echo 'RedRoman INT4 requires eight devices' >&2; exit 64; }
             prepare_int4
+        elif [[ "${MAGI2_QUANT:-}" == w4a8 ]]; then
+            prepare_w4a8 check
         fi
         check_devices
         echo "Starting MAGI-2 API on ${NPROC} NPUs ($MAGI2_DEVICES) -> http://${MAGI2_API_HOST}:${MAGI2_API_PORT}"
-        nohup python -m torch.distributed.run --standalone --nproc_per_node="$NPROC" \
-            --module inference.server.api_server \
-            --host "$MAGI2_API_HOST" --port "$MAGI2_API_PORT" --output-dir "$MAGI2_API_OUT" \
-            >"$LOG_FILE" 2>&1 < /dev/null &
+        if (( NPROC == 1 )); then
+            nohup python -m inference.server.api_server \
+                --host "$MAGI2_API_HOST" --port "$MAGI2_API_PORT" --output-dir "$MAGI2_API_OUT" \
+                >"$LOG_FILE" 2>&1 < /dev/null &
+        else
+            nohup python -m torch.distributed.run --standalone --nproc_per_node="$NPROC" \
+                --module inference.server.api_server \
+                --host "$MAGI2_API_HOST" --port "$MAGI2_API_PORT" --output-dir "$MAGI2_API_OUT" \
+                >"$LOG_FILE" 2>&1 < /dev/null &
+        fi
         echo $! > "$PID_FILE"
         echo "Launched PID $(cat "$PID_FILE"). Log: $LOG_FILE"
         ;;

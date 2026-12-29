@@ -517,6 +517,16 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
             total_heads = sum(len(m.rr_heads) for m in pipeline.model.modules() if hasattr(m, "rr_heads"))
             pool_info = dict(type="RedRomanW4A16", resident_heads=count,
                              streamed_heads=total_heads-count, total_local_heads=total_heads)
+        elif getattr(pool, "is_rust_engine", False):
+            pool_info = {
+                "type": "RustW4A8MoEPool",
+                "numa_node": getattr(pool, "numa_node", -1),
+                "hbm_resident_heads": pool.hbm_count,
+                "host_overflow_heads": pool.host_count,
+                "total_local_heads": pool.total_heads,
+                "unique_hbm_gib": round(getattr(pool, "unique_hbm_gib", 0.0), 2),
+                "max_chunk_m": getattr(pool, "max_chunk_m", 0),
+            }
         elif hasattr(pool, "hbm_count"):
             pool_info = {
                 "type": "W4A8MoEPool",

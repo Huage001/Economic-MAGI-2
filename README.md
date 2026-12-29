@@ -5,9 +5,10 @@
 | 入口 | 适用场景 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 准备原始分片、可选 W4A8、UniLatent、LTX 和 FlashVSR |
+| [W4A8-ConvRot + Rust 1/2/4/8 卡引擎](docs/W4A8_RUST.md) | 1/2/4/8 卡统一推理、Ascend C 融合算子、Pure-Rust NUMA 三流调度与混合无损稠密层 |
 | [可选 RedRoman INT4](docs/INT4.md) | 八卡 W4A16 专家、权重校验、原片和两种超分 |
 | [生成与超分](docs/USAGE.md) | 自定义分辨率、12.5 或 25 fps、TeaCache、稀疏注意力、提前交接、HTTP 分步调用 |
-| [启动脚本](opt/serve_magi2.sh) | 4 卡仅运行 MAGI，8 卡默认同时准备常驻超分 |
+| [启动脚本](opt/serve_magi2.sh) | W8A8 支持 4/8 卡，INT4 支持 8 卡，W4A8+Rust 支持 1/2/4/8 卡 |
 
 ## RedRoman INT4 权重与量化脚本
 
@@ -73,7 +74,7 @@ python generate.py --prompt "A fox in autumn woods." --resolution 512p \
 ## 离线测试
 
 ```bash
-python -m unittest test_generate
+python -m unittest test_generate test_rr_api test_w4a8_api
 PYTHONPATH=opt:sr python -m unittest sr.test_bundle sr.test_ltx_stage sr.test_flash_grid
 python generate.py --dry-run --prompt "A fox." --resolution 656x368 --fps 25 --sr-backend wan21 --sr-scale 4
 ```

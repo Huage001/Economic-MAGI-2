@@ -1,0 +1,18 @@
+[package]
+name = "magi2-rust-engine"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "magi2_rust_engine"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "magi2-bench"
+path = "src/bin/magi2_bench.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
