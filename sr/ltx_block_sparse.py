@@ -41,7 +41,9 @@ def _load_veda(device: torch.device) -> bool:
         _VEDA_LOADED = False
         return False
     try:
-        torch.ops.load_library(str(lib))
+        # Re-registering an op from a second copy of the Wan BSA library can abort.
+        if not hasattr(torch.ops.veda_spark128_ext, "forward"):
+            torch.ops.load_library(str(lib))
         _VEDA_LOADED = True
     except Exception:
         _VEDA_LOADED = False

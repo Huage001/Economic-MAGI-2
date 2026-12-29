@@ -68,7 +68,7 @@ python generate.py --prompt "A fox in autumn woods." --resolution 512p \
 
 - MAGI 使用 16 步、序列并行和 MoE 专家分片，Qwen 分段运行。全注意力默认只做一次合并的 KV All-Gather，保留 64 个 Q 头、8 个 KV 头和逐头 Sink。`MAGI2_ATTN_SP=ulysses` 可切换回双 All-to-All。
 - 稀疏注意力走 Ulysses，沿用 [Ascend-H3](https://github.com/Huage001/Ascend-H3) 的昇腾实现。显式 `--sparse` 前 4 步走 Spark-H3，余下 12 步走 128 token 块稀疏。默认各保留约 10%，非目标视频部分保持全注意力。自动策略在视频 token 数少于 14337 时选全注意力。
-- LTX 使用同一组八卡 TP8 和 W8A8，块保留比例为 20%。固定文本条件直接读缓存。12.5 fps 时追加时间 ×2，25 fps 只做空间 ×2。音频不加噪，细化时参与前向。Wan 2.1 可做空间 ×2 或 ×4，保留原帧率和音轨。
+- LTX 使用同一组八卡 TP8 和 W8A8，块保留比例为 20%。固定文本条件直接读缓存。12.5 fps 时追加时间 ×2，25 fps 只做空间 ×2。音频不加噪，细化时参与前向。Wan 2.1 可做空间 ×2 或 ×4，保留原帧率和音轨。FlashVSR 默认使用[昇腾原生 128 × 128 块稀疏注意力](docs/USAGE.md#wan-flashvsr-自注意力)，无需另换权重。
 - 若本机预编译稀疏或 mHC 库不兼容，可先设置 `MAGI2_SPARSE_ASCENDC=0 MAGI2_MHC=eager MAGI2_MHC_MIX_ASCENDC=0` 并导出后排查。W4A8 的解包库有独立的硬件要求。分辨率、时长和显存余量都影响可行性。
 
 ## 离线测试

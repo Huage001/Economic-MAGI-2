@@ -24,6 +24,8 @@ export MAGI2_API_OUT="${MAGI2_API_OUT:-$MAGI2_HOME/output/api_videos}"
 
 # Extreme-optimized W8A8 + AscendC + MindIE-SD + SGLang defaults (100% real 40/40 layers)
 export MAGI2_ATTN="${MAGI2_ATTN:-auto}"
+# Wan SR only. Use the native kernel unless the operator explicitly opts out.
+export FLASHVSR_ATTN="${FLASHVSR_ATTN:-bsa}"
 export MAGI2_ATTN_SP="${MAGI2_ATTN_SP:-kv}"
 export MAGI2_SPARSE_ASCENDC="${MAGI2_SPARSE_ASCENDC:-1}"
 export MAGI2_SPARK_FANOUT="${MAGI2_SPARK_FANOUT:-4}"

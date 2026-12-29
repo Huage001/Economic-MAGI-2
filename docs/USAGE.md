@@ -88,10 +88,46 @@ bash sr/run_sr.sh post --job "$job_dir" --workers 8 --backend wan21 --scale 4
 
 LTX 输出 `sample_000.x2.mp4`，Wan 2.1 输出 `sample_000.wan21.x2.mp4` 或 `sample_000.wan21.x4.mp4`，分别保存计时。相同目录和相同模式不覆盖已有结果。`sr_start` 在生成时生效，已有导出的去噪步数无法在 post 时更改。
 
+## Wan FlashVSR 自注意力
+
+[自注意力适配器](../sr/vendor/flash/wan_sr/attention.py) 采用 `wan_flashvsr_after_mapper_bsa_20261229` 的 2 × 8 × 8 窗口掩码。服务默认使用昇腾原生 `veda_spark128_ext.forward`，保留 FlashVSR 的逐头动态 Top-K、局部窗口和流式 KV 缓存。全空查询行在计算后清零。MAGI 的 `--sparse`、`--no-sparse` 和 LTX 的 20% 保留率均不影响 Wan。固定文本交叉注意力和音轨处理沿用原流程。
+
+在**启动服务时**设置 `FLASHVSR_ATTN`。切换已运行的服务需重启，只给 `generate.py` 或 `post` 设置环境变量不会改变常驻进程。沿用已有的量化、设备与资产目录配置。
+
+```bash
+FLASHVSR_ATTN=bsa bash opt/serve_magi2.sh start
+# 等待 /health 就绪后提交请求，--sr-scale 也可设为 4
+python generate.py --prompt "A fox in autumn woods." --resolution 256p \
+  --seconds 2 --fps 12.5 --sr-backend wan21 --sr-scale 2
+```
+
+| 模式 | 行为 |
+| --- | --- |
+| `bsa`（服务默认） | 直接执行块稀疏算子，预检不通过时报错。910B3 上使用 BF16、BNSD 布局、头维 128，单次最多 4096 个 KV 块。 |
+| `dense` | 使用原有的分块 `npu_fusion_attention` 展开相同的掩码做对照，`MASK_Q_BLOCKS` 控制一次处理的查询块数，默认 12。 |
+| `auto` | 优先 BSA，设备、形状或库加载预检不通过时可回退。算子执行失败或显存不足时直接报错。 |
+
+查看任务目录的 `result.wan21.x2.json` 或 `result.wan21.x4.json`。`stages[].attention_calls` 按阶段汇总所有卡成功调用 `bsa` 和 `dense` 的次数。×4 先生成 ×2 latent，再放大一次并解码，两个阶段独立计数。对照时请固定输入、种子和分块网格，并用不同输出目录。
+
+使用仓库现有的 [libveda_spark128.so](../libexec/libveda_spark128.so) 和[原五份权重](WEIGHTS.md#6-可选的-wan-21--flashvsr)。同一进程中 MAGI、Wan 和 LTX 复用已注册的算子。首次加载由 Wan 发起时，可用 `FLASHVSR_BSA_LIB` 指向 ABI 匹配的构建。超出 KV 块数上限时，可调低 `WAN21_TILE_AREA`（默认 3072）。更改分块网格可能改变输出纹理。
+
+在一张空闲 NPU 上运行 `ASCEND_RT_VISIBLE_DEVICES=0 python -B sr/test_flash_bsa.py` 可比较 BSA、原算子与抽样 FP32 参考值，覆盖等长序列、KV 缓存、掩码空行和自定义缩放。检查日志中四项 `TestBSA` 均执行通过，未安装 torch_npu 或没有可用 NPU 时会跳过这组测试。
+
+**单卡对照**
+
+在 910B3 上使用已映射的 432 × 240 样例，25 帧、12.5 fps、seed 0。两次放大分别用 32 × 56 和 64 × 112 的单块网格，`WAN21_TILE_AREA=8192`。每档先用 BSA 预热，再分别跑 dense 和 BSA 各一次。计时取仓库 `run_flash` 的各阶段 `elapsed_s` 之和，包含分块读写和中间 latent 拼接，排除 MAGI、Mapper、模型激活与最终音视频封装。端到端耗时和多卡收益会随负载变化。
+
+| 空间倍率 | dense | bsa | 阶段加速 | 编码前 RGB 平均绝对差（0–255） |
+| --- | ---: | ---: | ---: | ---: |
+| ×2 | 1.753 秒 | 1.053 秒 | 1.66× | 0.96 |
+| 级联 ×4 | 18.163 秒 | 5.456 秒 | 3.33× | 2.31 |
+
+BF16 舍入会影响后续动态选块，级联时差异可能累积。上表的 RGB 差值衡量两条路径的接近程度。
+
 ## 运行资源与计时
 
 - 八卡 MAGI 使用 SP8 和 MoE 分片，默认 W8A8，可选 RedRoman W4A16。LTX-2.5 使用 W8A8 TP8、20% 块稀疏注意力和默认三步联合细化。12.5 fps 的时间放大使用 LTX-2.3 模块。音频不加噪、参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
-- Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与 原始脚本的固定网格有差别。
+- Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与原始脚本的固定网格有差别。
 - Wan 2.1 需要八卡常驻服务。大尺寸、长视频和四倍放大会增加临时磁盘占用。
 - 默认 W8A8 常驻模式在启动阶段准备专家恢复所需的锁页内存，额外占用主机内存，按卡的常驻专家头数决定。可在启动前设置 `MAGI2_PREPIN_RESTORE=0` 回退。专家恢复与封装并行，`post.restore_max_s` 已包含在 `post.wall_s` 中。`post.after_mux_s` 包括等待与跨卡收尾。`generation.timings.moe_transfer_wait` 仅统计主卡计算流等待专家传输的事件。
 

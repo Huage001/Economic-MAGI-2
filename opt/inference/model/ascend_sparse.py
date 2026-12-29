@@ -58,7 +58,9 @@ def load(name: str) -> bool:
         _LOADED[name] = False
         return False
     try:
-        torch.ops.load_library(str(path))
+        # Wan may already have registered this op from another ABI-compatible build.
+        if name != "veda_spark128" or not hasattr(torch.ops.veda_spark128_ext, "forward"):
+            torch.ops.load_library(str(path))
         _LOADED[name] = True
     except Exception:
         _LOADED[name] = False
