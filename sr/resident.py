@@ -18,7 +18,8 @@ SOCKET = RUNTIME / "post.sock"
 API_SOCKET = RUNTIME / "api.sock"
 # A portable client can reuse an already-running service on this host. An
 # instance started in this tree takes precedence over the shared installation.
-if "MAGI2_ASSETS" in os.environ and not API_SOCKET.exists() and not SOCKET.exists():
+if (os.environ.get("MAGI2_QUANT") != "int4" and os.environ.get("MAGI2_API_PORT", "8088") == "8088"
+        and "MAGI2_ASSETS" in os.environ and not API_SOCKET.exists() and not SOCKET.exists()):
     shared = Path(os.environ["MAGI2_ASSETS"]) / "logs" / "ltx_resident" / "api.sock"
     if shared.is_socket():
         API_SOCKET = shared

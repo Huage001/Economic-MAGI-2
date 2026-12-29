@@ -96,6 +96,8 @@ class TeaCache:
                 if start >= stop:
                     continue
                 x, y = hidden[start:stop], self._previous[start:stop]
+                if y.device != hidden.device:
+                    y = y.to(hidden.device)
                 n = self.time_channels
                 stats[4 * j : 4 * j + 2] = self._l1_pair(x[:, :n], y[:, :n])
                 stats[4 * j + 2 : 4 * j + 4] = self._l1_pair(x[:, n:], y[:, n:])
@@ -135,6 +137,12 @@ class TeaCache:
         if hidden.ndim != 2 or hidden.shape[1] <= self.time_channels or row_start < 0:
             raise ValueError("expected a [local_rows, time_channels + content_channels] input")
 
+        # The two cache tensors compete with resident INT4 experts at high resolution.
+        offload_cpu = (
+            os.environ.get("MAGI2_QUANT") == "int4"
+            and hidden.device.type == "cuda"
+            and hidden.nbytes >= 256 * 1024**2
+        )
         # All ranks always evaluate steps 1..4, the first sparse step (5), and
         # the final denoise. Never reuse across attention schedules or requests.
         last = step == self.steps - 1
@@ -149,7 +157,7 @@ class TeaCache:
                 or self._row_start != row_start
                 or self._previous.shape != hidden.shape
                 or self._previous.dtype != hidden.dtype
-                or self._previous.device != hidden.device
+                or (self._previous.device != hidden.device and not (offload_cpu and self._previous.device.type == "cpu"))
                 or not self.history
                 or self.history[-1]["step"] != step - 1
             )
@@ -169,18 +177,22 @@ class TeaCache:
                 skip = bool(decision.item())
 
         if skip:
-            result = hidden + self._residual
+            result = hidden + (self._residual.to(hidden.device) if offload_cpu else self._residual)
             self._consecutive += 1
         else:
             self._previous = self._residual = None
             self._consecutive = 0
             self._accumulated = 0.0
+            if offload_cpu and self._stage != stage:
+                torch.cuda.empty_cache()
             result = compute(hidden)
             if 4 <= step < self.steps - 2:
-                self._residual = (result - hidden).detach()
+                residual = (result - hidden).detach()
+                self._residual = residual.cpu() if offload_cpu else residual
+                del residual
 
         if 4 <= step < self.steps - 2:
-            self._previous = hidden.detach().clone()
+            self._previous = hidden.detach().cpu() if offload_cpu else hidden.detach().clone()
         else:
             self._previous = self._residual = None
         self._stage, self._row_start = stage, row_start

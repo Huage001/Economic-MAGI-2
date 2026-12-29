@@ -4,6 +4,7 @@ set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 source env.sh
+source opt/int4_env.sh
 export MAGI2_DEVICES="${MAGI2_DEVICES:-${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}}"
 export CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES"
 IFS=, read -r -a dev_ids <<< "$MAGI2_DEVICES"
@@ -60,6 +61,19 @@ case "$MAGI2_PARALLEL" in
     *) echo 'MAGI2_PARALLEL must be classic or overlap' >&2; exit 64 ;;
 esac
 export MAGI2_HBM_RESERVE_GIB="${MAGI2_HBM_RESERVE_GIB:-15.5}"
+if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
+    case "${1:-}" in
+        --check|--preflight) exec python -m cuda_rr.check ;;
+        --plan) exec python -m cuda_rr.check --plan ;;
+        -h|--help) exec python -m inference.pipeline.entry --help ;;
+    esac
+    if [[ $# == 0 ]]; then echo 'Supply --prompt, --prompt-file or --samples' >&2; exit 64; fi
+    (( NPROC == 8 )) || { echo 'RedRoman INT4 requires eight GPUs' >&2; exit 64; }
+    prepare_int4
+    source devices.sh
+    exec python -m torch.distributed.run --standalone --nproc_per_node=8 --module inference.pipeline.entry \
+        --no-enhance --output "$MAGI2_SAMPLE_DIR" "$@"
+fi
 case "${1:-}" in
     -h|--help) exec python -m inference.pipeline.entry --help ;;
     --preflight) exec python opt/preflight.py ;;

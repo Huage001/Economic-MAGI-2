@@ -6,6 +6,7 @@ from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,6 +29,8 @@ def sr_filename(backend, scale):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompt", required=True, help="Text describing the video and audio.")
+    parser.add_argument("--quant", choices=("w8a8", "int4"), default=os.getenv("MAGI2_QUANT"),
+                        help="Require this model on the running service. Select MAGI2_QUANT at startup.")
     parser.add_argument("--resolution", default="512p",
                         help="256p, 512p (default), 540p, 720p or WIDTHxHEIGHT, multiples of 16.")
     parser.add_argument("--fps", type=float, choices=(12.5, 25), default=12.5, help="Source fps (default 12.5).")
@@ -91,6 +94,8 @@ def arguments(argv):
         resolution = "x".join(map(str, geo["size"]))
     payload = dict(prompt=args.prompt.strip(), resolution=resolution, fps=args.fps,
                    seconds=args.seconds, seed=args.seed, teacache=args.teacache, enable_sr=backend is not None)
+    if args.quant is not None:
+        payload["quant"] = args.quant
     if args.sparse is not None:
         payload["sparse_attention"] = args.sparse
     if sr_start < 1:
@@ -114,7 +119,7 @@ def arguments(argv):
 def request(path, payload=None):
     # Connect directly to loopback. Never forward the prompt via a proxy or redirect.
     body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    with closing(HTTPConnection("127.0.0.1", 8088, timeout=10 if body is None else 3600)) as conn:
+    with closing(HTTPConnection("127.0.0.1", int(os.getenv("MAGI2_API_PORT", "8088")), timeout=10 if body is None else 3600)) as conn:
         conn.request("GET" if body is None else "POST", path, body, {"Content-Type": "application/json"})
         response = conn.getresponse()
         data = response.read()
@@ -129,7 +134,7 @@ def request(path, payload=None):
     return result
 
 
-def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None):
+def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None, quant=None):
     directory = generation.get("job_dir")
     if not isinstance(directory, str) or not directory:
         raise RuntimeError("Missing job_dir for super-resolution")
@@ -144,7 +149,8 @@ def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps
             command.extend(["--ltx-noise", str(ltx_noise)])
         if ltx_steps is not None:
             command.extend(["--ltx-steps", str(ltx_steps)])
-    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    opts = {"env": dict(os.environ, MAGI2_QUANT="int4")} if quant == "int4" else {}
+    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, **opts)
     if run.returncode:
         raise RuntimeError(f"SR exited with code {run.returncode} for {job}. {run.stdout[-600:]}")
     output = job / sr_filename(backend, scale)
@@ -167,6 +173,11 @@ def generate(payload, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None)
         raise RuntimeError("Expected chain_version=1 at /health. No generation request sent.")
     if health.get("status", "ok") != "ok":
         raise RuntimeError(f"Service unavailable: {health['status']}")
+    if "quant" in payload and payload["quant"] != health.get("quant"):
+        raise RuntimeError(f"Requested {payload['quant']}, service reports {health.get('quant', 'unknown')}. "
+                           "Set MAGI2_QUANT on the server at startup. No generation request sent.")
+    if payload.get("enable_sr") and backend == "ltx" and "sr_backends" in health and not health["sr_backends"]:
+        raise RuntimeError("Start the service with MAGI2_RESIDENT_SR=1 for SR.")
     if payload.get("sr_start", 1.0) < 1 and health.get("sr_start") is not True:
         raise RuntimeError("Expected sr_start=true at /health. No generation request sent.")
     if ltx_noise is not None or ltx_steps is not None:
@@ -188,7 +199,7 @@ def generate(payload, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None)
                   output_path=generation["output_path"])
     if payload["enable_sr"]:
         result["output_path"], result["post"] = postprocess(
-            generation, backend, scale, ltx_noise=ltx_noise, ltx_steps=ltx_steps)
+            generation, backend, scale, ltx_noise=ltx_noise, ltx_steps=ltx_steps, quant=health.get("quant"))
     result["wall_s"] = round(time.monotonic() - start, 3)
     return result
 

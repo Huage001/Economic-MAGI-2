@@ -117,7 +117,8 @@ def arguments():
 def preflight(phases, context):
     failed = []
     if "magi" in phases:
-        result = subprocess.run([sys.executable, "fetch.py", "--check"], cwd=ROOT)
+        check = ["-m", "cuda_rr.check"] if os.getenv("MAGI2_QUANT") == "int4" else ["fetch.py", "--check"]
+        result = subprocess.run([sys.executable, *check], cwd=ROOT)
         if result.returncode:
             failed.append("MAGI-2 checkpoint")
     files = []

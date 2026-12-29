@@ -252,7 +252,17 @@ class Magi2Pipeline:
             warmup(device)
             print_rank_0("[magi2] kernel and collective warmup complete")
         print_rank_0("[magi2] loading the transformer")
-        self.model = load_model(config.arch_config, ec.model_path, device)
+        loader = load_model
+        if os.environ.get("MAGI2_QUANT") == "int4":
+            from cuda_rr.loader import load_model as loader
+            from magi2_int4.convert import AUDIO
+            from pathlib import Path
+
+            root = Path(os.environ["MAGI2_RR_DIR"]).resolve(strict=True)
+            ec.model_path = str(root)
+            ec.audio_latent_stats_path = str(root / AUDIO)
+            ec.offload_text_encoder = True
+        self.model = loader(config.arch_config, ec.model_path, device)
         print_mem_info_rank_0("[magi2] after DiT load")
         self.last_timings: dict = {}
 

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 # Modified for hybrid attention, TeaCache and dynamic W8A8.
 # Modified for CUDA: host-backed experts, bounded grouped GEMMs and grouped attention.
+# Modified for RedRoman INT4 experts with shared W8A8 dense inputs.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
 
@@ -417,21 +418,41 @@ class MoELayer(nn.Module):
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
         moe, pool = self.moe_mlp, getattr(ctx, "expert_pool", None)
-        split = self.split_linear(x)
+        # The INT4 expert path keeps the dense projections in W8A8. All three
+        # projections consume the same normalized rows, including during EP overlap.
+        use_shared_q = (
+            hasattr(moe, "rr_heads")
+            and x.shape[0] > 0
+            and hasattr(self.split_linear, "output_scale")
+            and hasattr(self.shared_gate_up_proj, "output_scale")
+            and hasattr(self.modality_gate_up_proj, "output_scale")
+        )
+        if use_shared_q:
+            from .w8a8_dense import dense_forward_quantized
+            from .w8a8_moe import quantize_rows
+
+            qx, sx = quantize_rows(x)
+
+        def project(layer, sizes=None):
+            if use_shared_q:
+                return dense_forward_quantized(layer, qx, sx, sizes, out_dtype=x.dtype)
+            return layer(x) if sizes is None else layer(x, sizes)
+
+        split = project(self.split_linear)
         if parallel.overlap_enabled() and parallel.world_size() > 1:
             # Overlap the two EP exchanges with independent shared FFNs.
             receive_heads = parallel.seq_to_head_async(moe._split_heads(split))
-            shared = self.shared_down_proj(af.swiglu7_bf16(self.shared_gate_up_proj(x)))
+            shared = self.shared_down_proj(af.swiglu7_bf16(project(self.shared_gate_up_proj)))
             heads = receive_heads()
             routed = moe._experts(heads, *moe._route(heads), pool=pool)
             receive_rows = parallel.head_to_seq_async(routed)
-            specific = af.swiglu7_bf16(self.modality_gate_up_proj(x, ctx.sizes))
+            specific = af.swiglu7_bf16(project(self.modality_gate_up_proj, ctx.sizes))
             specific = self.modality_down_proj(specific, ctx.sizes)
             routed = self.merge_linear(receive_rows()[:, :moe.num_heads].reshape(x.size(0), -1))
         else:
             routed = self.merge_linear(moe(split, pool=pool))
-            shared = self.shared_down_proj(af.swiglu7_bf16(self.shared_gate_up_proj(x)))
-            specific = af.swiglu7_bf16(self.modality_gate_up_proj(x, ctx.sizes))
+            shared = self.shared_down_proj(af.swiglu7_bf16(project(self.shared_gate_up_proj)))
+            specific = af.swiglu7_bf16(project(self.modality_gate_up_proj, ctx.sizes))
             specific = self.modality_down_proj(specific, ctx.sizes)
         return routed + (shared + specific)
 

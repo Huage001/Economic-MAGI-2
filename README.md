@@ -7,9 +7,12 @@
 | 入口 | 内容 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 原始 MAGI、W4A8、UniLatent、LTX、FlashVSR，固定文本缓存 |
+| [可选 RedRoman INT4](docs/INT4.md) | 八卡 W4A16 专家、权重校验、原片和两种超分 |
 | [生成与超分](docs/USAGE.md) | 全量参数、帧数、分辨率、提前交接和 HTTP 分步调用 |
 | [官方稀疏后端](docs/SPARSE.md) | 版本、GQA 与 Sink 处理、分块、集成限制和排查 |
 | [服务管理](opt/serve_magi2.sh) | 4 卡仅生成，8 卡默认预载 LTX，支持两种超分 |
+
+默认用 W8A8。已有 RedRoman 分片时，按[八卡 INT4 说明](docs/INT4.md)设置 `MAGI2_RR_DIR`，用 `bash run.sh --quant int4 --check` 替换原始 DiT 的清单检查。服务用 `MAGI2_QUANT=int4` 启动。四卡模式仅适用于原有路径。
 
 ## 1. 安装
 
@@ -86,7 +89,7 @@ python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 2 -
 | 模块 | 默认策略 | 可调参数 |
 | --- | --- | --- |
 | MAGI | 序列并行和 MoE 专家分片，Qwen 分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
-| MoE | 动态 W8A8、Triton 分组矩阵乘、异步双缓冲与按显存部分常驻 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。此开关不控制稀疏注意力 |
+| MoE | 默认动态 W8A8，可选 RedRoman W4A16，Triton 分组矩阵乘与按需卸载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。此开关不控制稀疏注意力 |
 | 归一化 | PyTorch RMSNorm、RoPE、FP32 Sinkhorn | `MAGI2_ROPE=complex64` 对照旋转实现，`MAGI2_MHC=graph` 尝试 CUDA Graph |
 | LTX-2.5 | W8A8 TP8，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
 | Wan 2.1 | UniLatent 映射到 16 通道，FlashVSR 分块，原音封装 | 空间 ×2 或 ×4，保持源帧率。常驻服务会同时预载 LTX |

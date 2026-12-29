@@ -34,6 +34,20 @@ def prepare_dense(model):
     return count
 
 
+def dense_forward_quantized(layer, q, scales, sizes=None, out_dtype=torch.bfloat16):
+    """Apply a W8A8 projection to rows shared by several RedRoman dense branches."""
+    if not len(q):
+        return q.new_empty((0, layer.out_features), dtype=out_dtype)
+    weights = layer.packed_weight
+    sections = zip(q.split(sizes), scales.split(sizes)) if layer.num_modality > 1 else ((q, scales),)
+    outputs = []
+    for i, (rows, sx) in enumerate(sections):
+        if len(rows):
+            w_i = weights if weights.ndim == 2 else weights[i]
+            outputs.append(int8_linear(rows, w_i, sx, layer.output_scale[i], out_dtype))
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+
 def dense_forward(layer, x, sizes):
     weights = layer.packed_weight
     splits = x.split(sizes) if layer.num_modality > 1 else (x,)

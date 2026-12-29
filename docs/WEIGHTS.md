@@ -4,8 +4,9 @@
 
 | 要运行的功能 | 要准备的内容 |
 | --- | --- |
+| RedRoman INT4 八卡 | [准备 INT4 目录和检查分片](INT4.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
 | 仅生成 MAGI 原片 | 第 1、2 节。可按第 3 节改用 W4A8。启动服务时设置 `MAGI2_RESIDENT_SR=0`。 |
-| 八卡常驻 LTX 超分 | 第 1、2、4、5 节。使用原始 MAGI 权重和默认 W8A8 路径。 |
+| 八卡常驻 LTX 超分 | 第 1、2、4、5 节。可用默认 W8A8 或按上面的 INT4 路径替换 DiT。 |
 | 八卡常驻 Wan 2.1 / FlashVSR 超分 | 在 LTX 常驻环境上增加第 6 节的 5 个文件。两种后端共用 UniLatent，服务启动会先预载 LTX。 |
 
 ## 1. 设置路径与依赖
@@ -67,7 +68,7 @@ MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 [加载器](../opt/inference/infra/checkpoint.py) 通过索引的 `.comfy_quant` 键识别格式。每个量化投影的 `.weight`、`.weight_s_rel`、`.weight_s_channel`、`.weight_codebook` 和 `.comfy_quant` 需在同一分片。元数据要求 `format=asym_w4a8_int8`、`convrot=true`、`convrot_groupsize=256`。其他 INT4 格式不能直接替换，修改 W8A8 开关也不会生成这套权重。
 
-W4A8 使用独立的专家池。当前常驻超分要求标准 `ExpertPool`，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
+W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8 与 RedRoman INT4。使用 ConvRot 时，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
 
 ## 4. UniLatent 和两个 Wan VAE
 

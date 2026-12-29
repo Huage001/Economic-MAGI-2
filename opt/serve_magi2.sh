@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Persistent MAGI-2 W8A8 API service manager for NVIDIA CUDA (supports 4-card or 8-card seamlessly).
+# Persistent MAGI-2 service. W8A8 uses four or eight devices, RedRoman INT4 requires eight.
 # Usage:
-#   MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start   # 8 cards (maximum speed!)
+#   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
 #   MAGI2_DEVICES=3,4,5,6 bash opt/serve_magi2.sh start           # 4 cards (leaves GPUs 0,1,2,7 free e.g. for LTX-2.5 SR)
 #   bash opt/serve_magi2.sh status | logs | stop | restart
 set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 source env.sh
+source opt/int4_env.sh
 
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_DEVICES="${MAGI2_DEVICES:-${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}}"
@@ -93,6 +94,10 @@ case "$cmd" in
         if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
             echo "MAGI-2 API already running (PID $(cat "$PID_FILE")). Use restart or stop."
             exit 0
+        fi
+        if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
+            (( NPROC == 8 )) || { echo 'RedRoman INT4 requires eight devices' >&2; exit 64; }
+            prepare_int4
         fi
         check_devices
         echo "Starting MAGI-2 API on ${NPROC} GPUs ($MAGI2_DEVICES) -> http://${MAGI2_API_HOST}:${MAGI2_API_PORT}"
