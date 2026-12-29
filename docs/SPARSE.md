@@ -1,6 +1,6 @@
 # NVIDIA 稀疏注意力
 
-[依赖清单](../requirements-sparse.txt) 固定两个上游提交。安装时需同时安装 CUDA PyTorch、与其匹配的 CUDA Toolkit 及编译工具。选择稀疏后端后，缺少相应算子会报错。需要全注意力时显式传 `--no-sparse`，对 LTX 单独在启动前设置 `LTX_BLOCK_SPARSE=0`。Wan FlashVSR 需要官方块稀疏扩展。
+[依赖清单](../requirements-sparse.txt) 固定两个上游提交。安装时需同时安装 CUDA PyTorch、与其匹配的 CUDA Toolkit 及编译工具。选择稀疏后端后，缺少相应算子会报错。需要全注意力时显式传 `--no-sparse`，对 LTX 单独在启动前设置 `LTX_BLOCK_SPARSE=0`。Wan FlashVSR 默认使用官方块稀疏扩展，也可在服务启动前设置 [`FLASHVSR_ATTN=dense`](USAGE.md#wan-flashvsr-自注意力) 做同掩码对照。
 
 ## 调度和通信
 

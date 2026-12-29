@@ -52,7 +52,7 @@ source env.sh
 python -c 'import torch, triton, block_sparse_attn, h3_sparse_attention; print(torch.__version__, torch.version.cuda, torch.cuda.device_count())'
 ```
 
-`requirements-sparse.txt` 固定 [Spark-H3](https://github.com/zechengtang/Spark-H3) 和 [Block-Sparse-Attention](https://github.com/mit-han-lab/Block-Sparse-Attention) 的上游提交。使用源码安装需要访问 GitHub 和 CUTLASS 子模块。纯全注意力 MAGI 原片可暂时跳过该文件，用 `MAGI2_RESIDENT_SR=0` 和 `--no-sparse --no-sr`。默认 LTX 和 Wan 都依赖官方块稀疏扩展。
+`requirements-sparse.txt` 固定 [Spark-H3](https://github.com/zechengtang/Spark-H3) 和 [Block-Sparse-Attention](https://github.com/mit-han-lab/Block-Sparse-Attention) 的上游提交。使用源码安装需要访问 GitHub 和 CUTLASS 子模块。纯全注意力 MAGI 原片可暂时跳过该文件，用 `MAGI2_RESIDENT_SR=0` 和 `--no-sparse --no-sr`。默认 LTX 和 Wan 都依赖官方块稀疏扩展。Wan 另有[带同一掩码的 SDPA 对照和按阶段调用统计](docs/USAGE.md#wan-flashvsr-自注意力)。
 
 ## 2. 先用小张量验卡
 

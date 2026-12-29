@@ -88,10 +88,33 @@ bash sr/run_sr.sh post --job "$job_dir" --workers 8 --backend wan21 --scale 4
 
 LTX 输出 `sample_000.x2.mp4`，Wan 2.1 输出 `sample_000.wan21.x2.mp4` 或 `sample_000.wan21.x4.mp4`，分别保存计时。相同目录和相同模式不覆盖已有结果。`sr_start` 在生成时生效，已有导出的去噪步数无法在 post 时更改。
 
+## Wan FlashVSR 自注意力
+
+[自注意力适配器](../sr/vendor/flash/wan_sr/attention.py) 采用 `wan_flashvsr_after_mapper_bsa_20261229` 的 2 × 8 × 8 窗口掩码。服务默认使用[MIT Han Lab Block-Sparse-Attention](SPARSE.md#block-sparse-attention-适配)，保留 FlashVSR 的逐头动态 Top-K、局部窗口和流式 KV 缓存。全空查询行在计算后清零。MAGI 的 `--sparse`、`--no-sparse` 和 LTX 的 20% 保留率均不影响 Wan。固定文本交叉注意力和音轨处理沿用原流程。
+
+在**启动服务时**设置 `FLASHVSR_ATTN`。切换已运行的服务需重启，只给 `generate.py` 或 `post` 设置环境变量不会改变常驻进程。沿用已有的量化、设备与资产目录配置。
+
+```bash
+FLASHVSR_ATTN=bsa bash opt/serve_magi2.sh start
+# 等待 /health 就绪后提交请求，--sr-scale 也可设为 4
+python generate.py --prompt "A fox in autumn woods." --resolution 256p \
+  --seconds 2 --fps 12.5 --sr-backend wan21 --sr-scale 2
+```
+
+| 模式 | 行为 |
+| --- | --- |
+| `bsa`（服务默认） | 直接执行块稀疏算子，预检不通过时报错。CUDA FP16 或 BF16，使用 [requirements-sparse.txt](../requirements-sparse.txt) 固定的官方扩展。 |
+| `dense` | 使用分块 SDPA 展开相同的掩码做对照，`MASK_Q_BLOCKS` 控制一次处理的查询块数，默认 12。 |
+| `auto` | 优先 BSA，设备、形状或库加载预检不通过时可回退。算子执行失败或显存不足时直接报错。 |
+
+查看任务目录的 `result.wan21.x2.json` 或 `result.wan21.x4.json`。`stages[].attention_calls` 按阶段汇总所有卡成功调用 `bsa` 和 `dense` 的次数。×4 先生成 ×2 latent，再放大一次并解码，两个阶段独立计数。对照时请固定输入、种子和分块网格，并用不同输出目录。
+
+在已安装官方扩展的 CUDA 环境中执行 `LTX_TEST_CUDA=cuda:0 PYTHONPATH=opt:sr python -m unittest sr.test_official_bsa`，检查带缓存的 KV、空行和两种后端的数值。此分支没有引用昇腾动态库。
+
 ## 运行资源与计时
 
 - 八卡 MAGI 使用 SP8 和 MoE 分片，默认 W8A8，可选 RedRoman W4A16。LTX-2.5 使用 W8A8 TP8、20% 块稀疏注意力和默认三步联合细化。12.5 fps 的时间放大使用 LTX-2.3 模块。音频不加噪、参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
-- Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与 原始脚本的固定网格有差别。
+- Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与原始脚本的固定网格有差别。
 - Wan 2.1 需要八卡常驻服务。大尺寸、长视频和四倍放大会增加临时磁盘占用。
 - 默认 W8A8 常驻模式在启动阶段准备专家恢复所需的锁页内存，额外占用主机内存，按卡的常驻专家头数决定。可在启动前设置 `MAGI2_PREPIN_RESTORE=0` 回退。专家恢复与封装并行，`post.restore_max_s` 已包含在 `post.wall_s` 中。`post.after_mux_s` 包括等待与跨卡收尾。`generation.timings.moe_transfer_wait` 仅统计主卡计算流等待专家传输的事件。
 

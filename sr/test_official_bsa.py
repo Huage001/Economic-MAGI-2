@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 import ltx_block_sparse as bsa
+from vendor.flash.wan_sr import attention as wan
 
 
 def dense_oracle(q, k, v, cu_q, cu_k, kinds, streaming, mask, max_q, max_k, dropout,
@@ -38,6 +39,80 @@ def dense_oracle(q, k, v, cu_q, cu_k, kinds, streaming, mask, max_q, max_k, drop
         )
         output.append(result.transpose(0, 1))
     return torch.cat(output).to(q.dtype)
+
+
+class WanAttentionTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(123)
+        torch.set_num_threads(1)
+
+    def inputs(self, kv=512):
+        q = torch.randn(256, 2, 32)
+        k, v = torch.randn(2, kv, 2, 32)
+        mask = torch.ones(1, 2, 2, kv // 128, dtype=torch.bool)
+        mask[0, 0, 0] = False
+        mask[0, 1, 0, :-1] = False
+        mask[0, 0, 1, -1] = False
+        return [q, k, v, torch.tensor([0, 256], dtype=torch.int32),
+                torch.tensor([0, kv], dtype=torch.int32), torch.ones(2, dtype=torch.int32),
+                None, mask, 256, kv, 0.]
+
+    def test_dense_and_auto(self):
+        for mode, kv, scale in (("auto", 256, None), ("dense", 512, 0.045)):
+            args = self.inputs(kv)
+            before = wan.attention_counts().get("dense", 0)
+            with patch.dict(os.environ, FLASHVSR_ATTN=mode, MASK_Q_BLOCKS="1"):
+                result = wan.masked_attention(*args, softmax_scale=scale)
+            torch.testing.assert_close(result, dense_oracle(*args, softmax_scale=scale))
+            self.assertEqual(result[:128, 0].count_nonzero(), 0)
+            self.assertEqual(wan.attention_counts()["dense"], before + 1)
+
+    def test_sparse_call_contract(self):
+        args = self.inputs()
+        before = wan.attention_counts().get("bsa", 0)
+        with patch.object(wan, "_backend", return_value=dense_oracle):
+            result = wan.masked_attention(*args, softmax_scale=0.045)
+        torch.testing.assert_close(result, dense_oracle(*args, softmax_scale=0.045))
+        self.assertEqual(wan.attention_counts()["bsa"], before + 1)
+
+    def test_strict_and_auto(self):
+        args = self.inputs()
+        with patch.dict(os.environ, FLASHVSR_ATTN="bsa"), self.assertRaisesRegex(RuntimeError, "CUDA"):
+            wan.masked_attention(*args)
+        q = SimpleNamespace(is_cuda=True, device="cuda:0", dtype=torch.bfloat16, size=lambda _: 128)
+        with patch("torch.cuda.get_device_capability", return_value=(8, 0)), \
+                patch.dict("sys.modules", {"block_sparse_attn": None}), patch.dict(os.environ):
+            os.environ.pop("FLASHVSR_ATTN", None)
+            with self.assertRaisesRegex(RuntimeError, "Block-Sparse-Attention"):
+                wan._backend(q)
+            os.environ["FLASHVSR_ATTN"] = "auto"
+            wan._warn_once.cache_clear()
+            with self.assertWarnsRegex(RuntimeWarning, "tiled masked SDPA"):
+                self.assertIsNone(wan._backend(q))
+
+    def test_launch_errors_propagate(self):
+        def broken(*args, **kwargs):
+            raise RuntimeError("launch failed")
+
+        before = wan.attention_counts()
+        with patch.dict(os.environ, FLASHVSR_ATTN="auto"), patch.object(wan, "_backend", return_value=broken):
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                wan.masked_attention(*self.inputs())
+        self.assertEqual(wan.attention_counts(), before)
+
+    def test_invalid_inputs(self):
+        args = self.inputs()
+        with patch.dict(os.environ, FLASHVSR_ATTN="dense"):
+            for index, value in ((0, args[0][0]), (1, args[1][:, :1]), (2, args[2].double()),
+                                 (7, args[7].byte()), (7, args[7][..., :-1]), (8, 0), (9, 511)):
+                bad = args.copy()
+                bad[index] = value
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    wan.masked_attention(*bad)
+            with patch.dict(os.environ, MASK_Q_BLOCKS="0"), self.assertRaisesRegex(ValueError, "MASK_Q_BLOCKS"):
+                wan.masked_attention(*args)
+        with patch.dict(os.environ, FLASHVSR_ATTN="typo"), self.assertRaisesRegex(ValueError, "FLASHVSR_ATTN"):
+            wan.masked_attention(*args)
 
 
 class RoutingTests(unittest.TestCase):
@@ -120,7 +195,6 @@ class RoutingTests(unittest.TestCase):
         torch.cuda.set_device(device)
         self._parity(device)
         self._ragged_parity(device)
-        from vendor.flash.wan_sr.attention import masked_attention
         q = torch.randn(256, 2, 128, dtype=torch.bfloat16, device=device)
         k, v = torch.randn(2, 512, 2, 128, dtype=q.dtype, device=device)
         cu_q = torch.tensor([0, 256], dtype=torch.int32, device=device)
@@ -129,7 +203,12 @@ class RoutingTests(unittest.TestCase):
         mask = torch.rand(1, 2, 2, 4, device=device) > 0.25
         mask[0, 0, 0].zero_()
         args = q, k, v, cu_q, cu_k, kinds, None, mask, 256, 512, 0.
-        torch.testing.assert_close(masked_attention(*args), dense_oracle(*args), rtol=.02, atol=.005)
+        for mode in ("bsa", "dense"):
+            before = wan.attention_counts().get(mode, 0)
+            with patch.dict(os.environ, FLASHVSR_ATTN=mode, MASK_Q_BLOCKS="1"):
+                result = wan.masked_attention(*args)
+            self.assertEqual(wan.attention_counts()[mode], before + 1)
+            torch.testing.assert_close(result, dense_oracle(*args), rtol=.02, atol=.005)
 
 
 if __name__ == "__main__":

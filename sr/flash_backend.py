@@ -134,19 +134,28 @@ def run_flash(sr, job, scale):
                 intermediate = factor < scale
 
                 def render_tiles():
+                    from vendor.flash.wan_sr.attention import attention_counts
+
                     stage.mkdir(exist_ok=True)
+                    before = attention_counts()
                     local = []
                     for idx in range(sr.rank, len(tiles), sr.ws):
                         rec = compute_tile(sr.flash_net, video, tiles, idx, stage,
                                            latent_only=intermediate, seed=0)
                         local.append(rec["total_s"])
-                    return sum(local)
+                    after = attention_counts()
+                    calls = {key: after.get(key, 0) - before.get(key, 0) for key in ("bsa", "dense")}
+                    return sum(local), calls
 
-                _, times = _phase(sr, f"x{factor} tiles", render_tiles, float)
+                # Use the existing control collective. Idle ranks contribute zero.
+                _, reports = _phase(sr, f"x{factor} tiles", render_tiles, lambda x: x)
+                times, counts = zip(*reports)
+                calls = {key: sum(c[key] for c in counts) for key in ("bsa", "dense")}
                 if intermediate:
                     video, _ = _phase(sr, "latent blend", lambda: stitch_latent(tiles, stage, h, w, t))
                 metrics.append(dict(scale=factor, tiles=len(tiles), tile_hw=tiles[0].shape,
                                     elapsed_s=round(perf_counter()-begin, 3),
+                                    attention_calls=calls,
                                     compute_by_rank_s=[round(s, 3) for s in times]))
                 if not sr.rank:
                     print(f"[Wan21] {metrics[-1]}", flush=True)

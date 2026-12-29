@@ -18,6 +18,8 @@ export MAGI2_API_PORT="${MAGI2_API_PORT:-8088}"
 export MAGI2_API_OUT="${MAGI2_API_OUT:-$MAGI2_HOME/output/api_videos}"
 
 export MAGI2_ATTN="${MAGI2_ATTN:-auto}"
+# Wan SR only. Use the native kernel unless the operator explicitly opts out.
+export FLASHVSR_ATTN="${FLASHVSR_ATTN:-bsa}"
 export MAGI2_ATTN_SP="${MAGI2_ATTN_SP:-kv}"
 export MAGI2_SPARK_FANOUT="${MAGI2_SPARK_FANOUT:-4}"
 export MAGI2_SPARK_GQA_SHARED_KV="${MAGI2_SPARK_GQA_SHARED_KV:-1}"
