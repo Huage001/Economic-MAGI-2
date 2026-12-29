@@ -6,11 +6,13 @@
 
 ## 有现成权重时
 
-先按本分支 README 安装依赖。在仓库根目录的 Bash 中执行，按实际位置替换路径。
+量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。也可直接下载 [Huage001/MAGI-2-INT4-RedRoman-W4A8](https://huggingface.co/Huage001/MAGI-2-INT4-RedRoman-W4A8) 的完整权重。先按本分支 [README](../README.md) 安装依赖。在仓库根目录的 Bash 中执行，按实际位置替换路径。
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
 export MAGI2_RR_DIR=/data/MAGI-2-INT4-RedRoman/base
+# 已有权重时跳过下一行。若上次下载被中断，重新执行同一命令。
+HF_HUB_OFFLINE=0 hf download Huage001/MAGI-2-INT4-RedRoman-W4A8 --local-dir "$MAGI2_RR_DIR"
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7
 source env.sh
 bash run.sh --quant int4 --plan
