@@ -1,0 +1,2 @@
+# Install the hardware-specific PyTorch stack before this list.
+-r ../requirements-venv.txt

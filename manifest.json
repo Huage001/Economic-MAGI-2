@@ -1,0 +1,713 @@
+[
+  {
+    "repo": "earlab/EAR_VAE",
+    "revision": "5950873f1bca6d105fb873af8b68f43b05380093",
+    "folder": "ear_vae",
+    "path": "pretrained_weight/ear_vae_44k.pyt",
+    "size": 591453838,
+    "sha256": "0362dc7e96566869747dbe079b0a6d71c090b0a3a5d5077779e7be17c096d9d5",
+    "git_blob": "0892795da8b91a23acfe4859978895b7cd046b99"
+  },
+  {
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "folder": "turbo_vae",
+    "path": ".gitattributes",
+    "size": 1519,
+    "sha256": null,
+    "git_blob": "a6344aac8c09253b3b630fb776ae94478aa0275b"
+  },
+  {
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "folder": "turbo_vae",
+    "path": "LICENSE",
+    "size": 25277,
+    "sha256": null,
+    "git_blob": "26c76452498e6319c4fff97dcd8406903020e43b"
+  },
+  {
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "folder": "turbo_vae",
+    "path": "NOTICE",
+    "size": 10186,
+    "sha256": null,
+    "git_blob": "081860b826f86fb226bba3a152ee453ca5e8e74c"
+  },
+  {
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "folder": "turbo_vae",
+    "path": "README.md",
+    "size": 2256,
+    "sha256": null,
+    "git_blob": "9ea199c3f3d179c2e99b91bf9a32335bc3bbfa80"
+  },
+  {
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "folder": "turbo_vae",
+    "path": "config.json",
+    "size": 700,
+    "sha256": null,
+    "git_blob": "dbf87cd6297bc7aa911fc4e00b7b0f38bf3e8157"
+  },
+  {
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "folder": "turbo_vae",
+    "path": "model.safetensors",
+    "size": 428501176,
+    "sha256": "7cb0c2478cbfa51d34634a290cbb17b4f8225708370d0f21d3f468d20c542b94",
+    "git_blob": "08451e5ca1d3edfafc904faef94fd0291c7b7740"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": ".gitattributes",
+    "size": 1570,
+    "sha256": null,
+    "git_blob": "52373fe24473b1aa44333d318f578ae6bf04b49b"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "LICENSE",
+    "size": 11343,
+    "sha256": null,
+    "git_blob": "1d5180a42f1c3383ba7c7bd0a50f0837ef0168df"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "README.md",
+    "size": 92447,
+    "sha256": null,
+    "git_blob": "700582c8f888653dcfd400ecc164585f7a0ed705"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "chat_template.jinja",
+    "size": 7756,
+    "sha256": null,
+    "git_blob": "a585dec894e63da457d9440ec6aa7caa16d20860"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "config.json",
+    "size": 4134,
+    "sha256": null,
+    "git_blob": "bde2be7f34a16fcdf78b9050319cdb330a15fecd"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "generation_config.json",
+    "size": 244,
+    "sha256": null,
+    "git_blob": "85b45ab4f3a24f95a061c5260559471a259187cc"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "merges.txt",
+    "size": 3353259,
+    "sha256": null,
+    "git_blob": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00001-of-00011.safetensors",
+    "size": 5263851872,
+    "sha256": "9019228d172c87d5603266c2d56672d119e838facffa164de803a1ebf0d716d2",
+    "git_blob": "3d43db9217ab37dd98ffc864cac0628641633649"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00002-of-00011.safetensors",
+    "size": 5347741440,
+    "sha256": "890ef00c920b01c1c02755088c8d8ca5cdd6a1faa2a9a729eecd00857648b411",
+    "git_blob": "2cca8a780a8602f99b58db80f3d34c444cd67a8c"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00003-of-00011.safetensors",
+    "size": 5347741504,
+    "sha256": "8aca03689ad0717fb91455809a6670eecca818bea8c0b6bd3a591a8807cc3223",
+    "git_blob": "f7c4fe50d44b55058318a0020eb646bab1966e5b"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00004-of-00011.safetensors",
+    "size": 5347741504,
+    "sha256": "20f539430c60fa611b3522b8408749a080b63f1fe034e551a6539ef864ca079a",
+    "git_blob": "447d9f5abb31c8c8b9f32dbaa3925a29f3514dc8"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00005-of-00011.safetensors",
+    "size": 5347741504,
+    "sha256": "57a0c074c654f05fc2d6b5112eeec387ac04986e928e42f502993e69aa03a49d",
+    "git_blob": "c34f6ff50ffdd8c70572b06e9528b289cb7615af"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00006-of-00011.safetensors",
+    "size": 5347741504,
+    "sha256": "cfa4e6fbfc600854ef6c8e5465d0a1e43832a64b5e539f1e880333e3b1086703",
+    "git_blob": "930fbf2ed75722779a7a063141cd2e8c8ba856e4"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00007-of-00011.safetensors",
+    "size": 5347741496,
+    "sha256": "d426963325b2319cb9e1442bc8b89b9a7748a8f7a907aa4041c11531cda6b014",
+    "git_blob": "5157a50a2a303023bcee932ae7353dab1dfd6ae1"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00008-of-00011.safetensors",
+    "size": 5368714128,
+    "sha256": "fe60dbb9d25354c4eb2a9a59d9b1afd07741c8bebab5870f5eea6eadb4cf9a06",
+    "git_blob": "495a19d935745a822c305c1598cd718e9c4820b2"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00009-of-00011.safetensors",
+    "size": 5347745520,
+    "sha256": "71a153d882242734a1fc7e000734727f00f6ec8ca70b044f5e44fcf97736ef8f",
+    "git_blob": "9f7839ce1aa5b6e5f5adb8d48d6808ec91507c1b"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00010-of-00011.safetensors",
+    "size": 5347749200,
+    "sha256": "146745698b9f21940e2982beb1816a0eef3b80d77ab9cd884695b9a08c2697eb",
+    "git_blob": "68c89236caa9f661cddd19e728c0666a029e0a33"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors-00011-of-00011.safetensors",
+    "size": 2148512760,
+    "sha256": "d947ce7483c4109b55039f1359f4494d22390cf123568100abd89816802f097d",
+    "git_blob": "82c72b2b06aab1ffd1b0e9618afb4b7ee2bfbc0b"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "model.safetensors.index.json",
+    "size": 126601,
+    "sha256": null,
+    "git_blob": "a7726bc7355fa586dd0c55f3b4adc410461e9318"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "preprocessor_config.json",
+    "size": 390,
+    "sha256": null,
+    "git_blob": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "tokenizer.json",
+    "size": 12807982,
+    "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "git_blob": "a73a846725794819aa6e1c9e97d8dc9671c2006d"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "tokenizer_config.json",
+    "size": 16710,
+    "sha256": null,
+    "git_blob": "eda48d3e75a8e59a8479ee4ec8b37f76e711d9c1"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "video_preprocessor_config.json",
+    "size": 385,
+    "sha256": null,
+    "git_blob": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+  },
+  {
+    "repo": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "folder": "text_encoder",
+    "path": "vocab.json",
+    "size": 6722759,
+    "sha256": null,
+    "git_blob": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+  },
+  {
+    "repo": "Wan-AI/Wan2.2-TI2V-5B",
+    "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+    "folder": "vae",
+    "path": "Wan2.2_VAE.pth",
+    "size": 2818839170,
+    "sha256": "20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36",
+    "git_blob": "2264ad59a1f3be73cf56ff0dcf7d0a8e06efe8ed"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": ".gitattributes",
+    "size": 1519,
+    "sha256": null,
+    "git_blob": "a6344aac8c09253b3b630fb776ae94478aa0275b"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "LICENSE",
+    "size": 25277,
+    "sha256": null,
+    "git_blob": "26c76452498e6319c4fff97dcd8406903020e43b"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "NOTICE",
+    "size": 10186,
+    "sha256": null,
+    "git_blob": "081860b826f86fb226bba3a152ee453ca5e8e74c"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "README.md",
+    "size": 4473,
+    "sha256": null,
+    "git_blob": "cd7d84611aced572cc6e8eb3d2c0339f5ce4f419"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "audio_latent_stats.safetensors",
+    "size": 672,
+    "sha256": "5a8b278f115f7dc8e4ef2a3a6b3e49037e380383d6c8f2d9e715eaa44098ff2d",
+    "git_blob": "01f191f63d67dc1be21eb1eda195507f8c850d8e"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00001-of-00041.safetensors",
+    "size": 525632368,
+    "sha256": "71c00972272b8f7b0265216e2f48e9947ca7a6f970ef94448f4fdb435c3a8286",
+    "git_blob": "17bc437da8555587e96d7b1c4b49ca662ac7dc3e"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00002-of-00041.safetensors",
+    "size": 2510443448,
+    "sha256": "56e4450beb8f4b3e6557d8bd791945977d178065ef368b8be893febd6e49dd44",
+    "git_blob": "fff766f8382f99c7f17b277303175ef05c77e63a"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00003-of-00041.safetensors",
+    "size": 2510443448,
+    "sha256": "ab03c6a54ce9eb0d812ff8899c60be8b12219daeeb2d82be00bcb0ce30c785d2",
+    "git_blob": "1619edc084d0ca8b4c29513a78235090126af907"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00004-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "04f2eaf18f97c4c8f2812b36354095e8fa98287ef6e96fdb206c07747e128709",
+    "git_blob": "e38f6c6fd3dd4009b9341be5d44c1270a4ef6e36"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00005-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "0a5f044267f808db5f14473050cf8f856d6c700cde36bbb0c3dbce2277149175",
+    "git_blob": "19af40a589ef21c3989a6ef3e24a08ba0089d520"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00006-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "7b43ba237ab4187a99dc86a5dabda735d11e0256388bf51088522c457b97934f",
+    "git_blob": "263b04e95126dab9c2cd5bcb704f4c27e1d5d2fe"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00007-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "9c04e9a0fdd57656f9d47529aa05c134e7896b55665a8ba36f4b346ddbc8aaa0",
+    "git_blob": "987bb168f4258a77a22ba286828770a000981d52"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00008-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "d09839330c5fbab6847e19f74fa948dda2ad8596eff7c05b9a45af7b070f15bd",
+    "git_blob": "9d2372b7aa85695112fbb6711c915f2bba347f35"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00009-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "34082e2f55554952edeff8e8549715be8bad502c456a405e8758140207fe4806",
+    "git_blob": "1e4a7b818c4cc93ab47ca4ae37fc0c86c2d1b65a"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00010-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "0c29b43ab3ab784b322f96bcbaf8fb04be6a9dd92ba2a768dc7554af227c7d54",
+    "git_blob": "dc865f282c8ef946f2f08ea1c17dcfc6c9fc1139"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00011-of-00041.safetensors",
+    "size": 26514411376,
+    "sha256": "cde35e53667d7efe4b6a958328beb6bb0661e234c53d873dd586b2be5c49144c",
+    "git_blob": "afd30e83cb9650d5717c1a8955d9db5a48039f88"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00012-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "629654ccef9d9107b43268e277e52f08415903d72db8f0dc929d4ae930655976",
+    "git_blob": "227893678efabc5c85ef6788319e3a4694edeee9"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00013-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "1f4832f902685b11b845109c0856e438cd230f6b5264cb5fc7dde656310ab586",
+    "git_blob": "323bf0d09ab885d6b1a2e01b547944ad38c316e3"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00014-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "2c2241b0468e85f2427a5bc2aabf23c8b6daac3118a5c1d3affd316f57f7ef67",
+    "git_blob": "7041eb96101f730ed0a245c6767079608e62ea7e"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00015-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "48c00ba3a4b4f77e1145813ca1573461d38539c56207093c58855d2c11b17690",
+    "git_blob": "aa3c0032febff5b97af95323de6dfcce2b6982fd"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00016-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "a808564fad90e83eec7d7103c4c16b468904c374f34df1576039a8296f549468",
+    "git_blob": "b6e62490c1559bd57751d0cad63b7e2247629cf3"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00017-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "98a5b20caf857903a7b1fd20e7bd28b30b0d33af8de3ab45140cf65616173f96",
+    "git_blob": "b976059d7f407f52287d6b17fb820f8f668d5475"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00018-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "6e4947d31e61bbfa9882243f03f69cde78bc75e33825b932a58f7d3b4d6add3a",
+    "git_blob": "d81a7cbb59a7b82de6124e72f0c28fecf904a78d"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00019-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "898e45d1a66284954d54ea61f69affadc95fe4d4e3ffb8aa71c88fa1befefa1b",
+    "git_blob": "c29126526adb0b460673e34662b761413bc99597"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00020-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "5771d09ee9f698542cc10bba91be0e9ab9e39e5147306fefa46784e44f857335",
+    "git_blob": "55c7e5ba328631c27f959ba490319e0264b0ca94"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00021-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "b1d898892957d5fb2d41a98f66772f713afb34f7ef156d2392b9e1ff41a8cfa5",
+    "git_blob": "e75690bce03760c054cffcb42d11db3b9b9b4898"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00022-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "99b7c099ba880f398b4f243425eefda00ba463722efa4ef76f02ac7abc57a260",
+    "git_blob": "0b840fe0854f2baf8030f9d7f9327afbe330e1c7"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00023-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "8b07f43d1b7b166004baec297066a7e811a709875f5944e7d9a941b29c6688d9",
+    "git_blob": "03386abf58890963b81d4e748babd1e825e60036"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00024-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "a70085eda57673121a92edbb3bffde413a82aa2c628e309850311921ceaaaffb",
+    "git_blob": "c84e1df6b2514d33333c0b50dcb222d7c60d3019"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00025-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "361aa59887556ffdb649e99ace15b57c09adc1bdf6d3a6e216b8128315c77c3a",
+    "git_blob": "101060fdbafba4f1620f054ae9c77f0265e5b021"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00026-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "48ddd05b2fbf096b0bcc176ff95aab3728f09771e0e4941da8bc6eb69760f6b1",
+    "git_blob": "7eebf9df5608224db5f227297e7b256cbf2416b2"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00027-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "527b4d12a632be01990194ca8c03e46b76474add159a93a4f768801b97c9407b",
+    "git_blob": "fa81f37317d26195014eb000de2585c6bcb5c21d"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00028-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "767f682965e4067b2e8a515217c3b3a870a75ee35a751be4d2cb0e9eb9ded5f8",
+    "git_blob": "72aec2d58e5c1325b098b5e851612124fd828406"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00029-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "d8d5dcd568d4411206dceb541becf106a4885d682e7aa12f4e8ab6ed9401fedc",
+    "git_blob": "e13a726c814ee118b935b10689b92cf2f4585085"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00030-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "60364fcc30597132093d448cf7fc2429caf947e9f40af8563eda747f8a21407d",
+    "git_blob": "daa1e6b6aaec9a15a317bbd1966e525f86b70f86"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00031-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "3d44cdebac3e6212b205c613af28e5cf5805d5a3b6c92b87442304d3b91f6bd0",
+    "git_blob": "2130935cd4e4b57068b8998514e7262937a1a5d5"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00032-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "b6bc2bc09909508e150d5e2d0735e384179c2be4db2a5afc257deef56372b1c0",
+    "git_blob": "c6fc9c3fc6d1b401af7297822f49fd9208765ca5"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00033-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "2d557bf8135deb47c95eac2e9a8e6b0565f1ddf586d7967ce5cf7b4c443aaf67",
+    "git_blob": "14aa4b1e54161d627aa3ae7a02b3c8de85e54443"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00034-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "a4342e8a80fdea9d70f7b2550d28e2231d54bed73d2e5b48d55c273c3b736b56",
+    "git_blob": "053926419dd789fb1549fb5084b258b1defac7b2"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00035-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "91db5ad66821ee42644fb62b30c740194f564a9ab0b66386fe9cac142d2acbfe",
+    "git_blob": "e18650ce7a42db55d30a614ca2da9d78b948c48c"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00036-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "277cbe7d3608cb8fefd94181d2d9adf8a2c19a18b509a6b0ecb3571b4ed5bfdd",
+    "git_blob": "2d21ec4fbd138f7df2eb913e1fdb3aa3d0bdd33c"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00037-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "96c2db6077dc33bec1ad78114843ccc357b7068d2b198e2b26d91d96eb6f3ee6",
+    "git_blob": "3dc31817f94e819bbf11e348063b8f9bf2f868f4"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00038-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "39fd36d720abdf9a02aea2331736c9727eb9833d94ca9bf129d67dc76b21d17a",
+    "git_blob": "a7a04427c7fe56720d0283a4e15685e382c84b8a"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00039-of-00041.safetensors",
+    "size": 26514411392,
+    "sha256": "582f63f0738be07971efbc7338d9945cdf0e8e0da9896dd60f567d00278e6422",
+    "git_blob": "afb2d3ae67171b7dec4e0dc94c40510f7e282d32"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00040-of-00041.safetensors",
+    "size": 2510443464,
+    "sha256": "96dd022fc6e11f237ce0857c3b911c34f3fa194a71132631689aa30ae4aea076",
+    "git_blob": "1b92df17f73b9ff301c486adab416cd2bdacbea7"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model-00041-of-00041.safetensors",
+    "size": 2510443464,
+    "sha256": "8c7d0943572c5342144c823095bfa9393d6b8f3f92b4a91c512c17cce64a1d31",
+    "git_blob": "606dd34014f055fb66fa8a54f63118850b9f038d"
+  },
+  {
+    "repo": "sand-ai/MAGI-2",
+    "revision": "43a3c128df8df62625dde2742306ce401c3cef34",
+    "folder": "base",
+    "path": "model.safetensors.index.json",
+    "size": 70790,
+    "sha256": null,
+    "git_blob": "17c9f38160774cc9c1908d04f560f42f1cbf78c9"
+  }
+]

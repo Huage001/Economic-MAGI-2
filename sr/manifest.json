@@ -1,0 +1,110 @@
+[
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "adapters/adapter_fm_ltx23_ema.pt",
+    "size": 213988528,
+    "sha256": "5982abd16e7ba77cbb016f995c05465dfaf790506802cb6a0ccc7189bdcf8db2",
+    "git_blob": "9c0c5a796a95f6b349eb245379ad2b11049e0c91"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "adapters/adapter_fm_wan22_ema.pt",
+    "size": 172855117,
+    "sha256": "b983544acc9dca7f15cef950f031cace4fd889b7e24c107235b330703dad44c2",
+    "git_blob": "035c9d7935f7be885e7cb8b5f53b62e4c44a8bc3"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "substrate/fm_backbone_ema.pt",
+    "size": 216232087,
+    "sha256": "b370c6d3723bf2aafc2e3b12f87662c7269d6bcd5548669e6438ee5a7f5b7cac",
+    "git_blob": "495ec7d2429e62460950fec14aae08be6786faf9"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "substrate/fm_known_plugins_ema.pt",
+    "size": 155241409,
+    "sha256": "3e09b3012de94737f7247e94183d7e5ce1be3dbf2a2ee527cbb1d2b0332a6282",
+    "git_blob": "a56f0ff9f38997c85e0dbaebfcf9cff3c36ede9b"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_ltx23_T33.npz",
+    "size": 2180,
+    "sha256": "a003297b75719eacb664cbc67fd3d544daa6d824c777a65e81fa865937769e4e",
+    "git_blob": "cfff2c06c1106dd7f113e0fc75055192031dc37a"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_ltx23_T65.npz",
+    "size": 5604,
+    "sha256": "bf28ac8368d97430b64af18c1ea6c7e9bb1c0405b8236e02d6341299523a42a0",
+    "git_blob": "481aa83f4b617d5b29bef7848e0652b0d2fc5051"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_wan21_T33.npz",
+    "size": 3300,
+    "sha256": "0298ce646f741b91949c769f8eda7ee9c6acc55d073a4f2488e7e51410c9a8e3",
+    "git_blob": "04a2185c519e57e3e54c2c80f88fe8a6aef7bee5"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_wan21_T49.npz",
+    "size": 6084,
+    "sha256": "3cad2a9e37ebb5daeba317a9695c28a8773e50ee0a4c60edea25cfd064858e63",
+    "git_blob": "bde77e9e724fdbccbd01072f14b278035f430230"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_wan21_T65.npz",
+    "size": 9892,
+    "sha256": "868b6797401ec183c59c4dc853d98f1cc78801a05c3bb21c4500742089684f8c",
+    "git_blob": "6659ee17f8e6c549da337b5715ff6723f322ce1f"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_wan22_T33.npz",
+    "size": 3300,
+    "sha256": "8b483dd8553311ce16b4ced798b901d3435d07f7757dee95187d35be5e6dae6a",
+    "git_blob": "d470fef80527931e4fe5bbffb8a9b1132be630f7"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_wan22_T49.npz",
+    "size": 6084,
+    "sha256": "3064791637905e58aceacb8a468f35c1fea0f1bce235dbce2160df9a698f9d21",
+    "git_blob": "9bed13fea68d3206bf6256caa20f961f853d3e40"
+  },
+  {
+    "repo": "RedRoman/UniLatent",
+    "revision": "0d7735e908d391a38b9cea5c658025f25f93771f",
+    "folder": "UniLatent",
+    "path": "support_profiles/support_wan22_T65.npz",
+    "size": 9892,
+    "sha256": "a084a0dedf4779260364fbada882bd079f29ef3a19f258a718b10d8e07594a76",
+    "git_blob": "2f6d05b0b889b3178e4feabcb4cedf62aa80c39b"
+  }
+]
