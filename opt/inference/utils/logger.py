@@ -1,4 +1,4 @@
-# Modified for Ascend NPU and HCCL.
+# Modified for NVIDIA CUDA and NCCL.
 # Copyright (c) 2025 SandAI. All Rights Reserved.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
@@ -8,7 +8,6 @@
 import os
 
 import torch
-import torch_npu
 import torch.distributed as dist
 
 
@@ -23,7 +22,7 @@ def print_rank_0(message, *args, **kwargs):
 
 
 def print_mem_info_rank_0(prefix: str = ""):
-    """Print NPU memory stats on rank 0."""
-    alloc = torch.npu.memory_allocated() / (1024**3)
-    reserved = torch.npu.memory_reserved() / (1024**3)
-    print_rank_0(f"{prefix} NPU mem: {alloc:.1f}GB alloc, {reserved:.1f}GB reserved")
+    """Print GPU memory stats on rank 0."""
+    alloc = torch.cuda.memory_allocated() / (1024**3)
+    reserved = torch.cuda.memory_reserved() / (1024**3)
+    print_rank_0(f"{prefix} GPU mem: {alloc:.1f}GB alloc, {reserved:.1f}GB reserved")

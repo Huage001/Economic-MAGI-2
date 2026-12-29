@@ -1,16 +1,8 @@
-"""Bounded W8A8 expert residency and high-bandwidth pinned async host-to-NPU staging.
+"""Bounded CUDA W8A8 expert residency and asynchronous PCIe transfers.
 
-Extreme Ascend 910B3 W8A8 optimizations (inspired by SGLang & MindIE-SD):
-- Uniformly Interleaved Residency (MAGI2_EXPERT_RESIDENT_LAYOUT=interleave):
-  Spreads resident MoE heads evenly across all 36 MoE layers (head h=0 of every layer first,
-  then h=1 uniformly) so every layer computes resident head 0 + Attention + shared MLP while
-  streaming head 1 asynchronously over PCIe — hiding nearly 100% of PCIe transfer latency!
-- Direct Pinned Host Experts + Pure Hardware Stream Pipelining (MAGI2_PIN_EXPERTS=auto|all):
-  On 8 cards (<=48 streamed heads/rank), pins streamed INT8 weights directly once at startup
-  and schedules non-blocking DMA directly on self.stream with hardware wait_event — eliminating
-  the 0.75 GiB/head CPU memcpy AND CPU synchronize stall of staging buffers!
-- Adaptive max HBM residency (MAGI2_EXPERT_RESIDENT_GIB=auto or numeric GiB).
-- Pre-cast BF16 scales once at init (eliminating per-step CPU allocations).
+Interleave resident heads across layers. A dedicated copy stream fills a small
+ring of GPU slots either from pinned experts or through pinned host buffers.
+Each slot is reused after its compute-stream consumer event.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -97,6 +89,9 @@ def _host_head(module, span):
 class ExpertPool:
     @staticmethod
     def for_model(model, device):
+        device = torch.device(device)
+        if device.type != "cuda":
+            return False
         res_env = os.getenv("MAGI2_EXPERT_RESIDENT_GIB", "0").strip().lower()
         prefetch = os.getenv("MAGI2_PREFETCH", "0") == "1"
         if res_env in ("0", "0.0", "") and not prefetch:
@@ -107,20 +102,23 @@ class ExpertPool:
         default_res = "11" if modules[0].local_heads <= 2 else "18"
         reserve = float(os.getenv("MAGI2_HBM_RESERVE_GIB", default_res))
         if res_env == "auto":
-            free, _ = torch.npu.mem_get_info(device)
+            free, _ = torch.cuda.mem_get_info(device)
             resident = max(0.0, free / GIB - reserve)
         else:
             resident = float(res_env)
         return ExpertPool(modules, device, resident, reserve, prefetch)
 
     def __init__(self, modules, device, resident, reserve, prefetch):
-        self.device = device
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.stream = None
         self.executor = None
         self.positions, self.items, self.resident = {}, [], {}
         self.pending, self.done = {}, {}
         self.slots = []
         self._pinned_staging = []
+        self._last_dma = {}
         self._direct_async = False
         self._wait_events = []
         self._profile_wait = (
@@ -141,7 +139,7 @@ class ExpertPool:
                 size = nbytes
                 self.items.append((key, m, span, parts))
 
-        free, _ = torch.npu.mem_get_info(device)
+        free, _ = torch.cuda.mem_get_info(device)
         keep, count = limits(len(self.items), size or 1, free, resident, reserve, prefetch)
         layout = os.getenv("MAGI2_EXPERT_RESIDENT_LAYOUT", "interleave").strip().lower()
         chosen = _select_resident_indices(self.items, keep, layout)
@@ -150,7 +148,7 @@ class ExpertPool:
         for idx, item in enumerate(self.items):
             key, m, span, _ = item
             if idx in chosen:
-                self.resident[key] = stage_head(m, span, device, nz=True)
+                self.resident[key] = stage_head(m, span, device)
             else:
                 streamed.append(item)
         # Avoid page-locking GBs of host memory during the handoff after SR.
@@ -174,15 +172,15 @@ class ExpertPool:
 
         pin_env = os.getenv("MAGI2_PIN_EXPERTS", "auto").strip().lower()
         if pin_env == "auto":
-            pin_mode = "all" if len(self.items) <= 48 else "staging"
+            # Pinned copies add to the host footprint of the mapped checkpoint.
+            pin_mode = "all" if len(self.items) * (size or 0) <= 8 * GIB else "staging"
         else:
             pin_mode = pin_env
 
         pinned_direct = 0
         if count and self.items:
             if pin_mode == "all":
-                # Pin streamed host INT8 tensors directly (dedup by data_ptr for cycle40!),
-                # enabling ZERO CPU memcpy and pure hardware stream pipelining!
+                # Share pinned buffers for repeated checkpoint views.
                 pin_cache: dict[tuple[int, int], torch.Tensor] = {}
 
                 def _pin_once(t: torch.Tensor) -> torch.Tensor:
@@ -195,20 +193,20 @@ class ExpertPool:
                     return pt
 
                 new_items = []
-                all_ok = True
                 for key, m, span, parts in self.items:
                     try:
                         p_parts = [Weight(_pin_once(w.q), _pin_once(w.scale)) for w in parts]
                         pinned_direct += 1
-                    except Exception:
-                        all_ok = False
-                        p_parts = parts
+                    except RuntimeError as exc:
+                        print(f"[magi2] expert pin limit reached, using staging: {exc}", flush=True)
+                        pin_cache.clear()
+                        new_items.clear()
+                        pin_mode = "staging"
+                        break
                     new_items.append((key, m, span, p_parts))
-                self.items = new_items
-                if all_ok:
-                    self._direct_async = True
                 else:
-                    pin_mode = "staging"
+                    self.items = new_items
+                    self._direct_async = True
 
             if pin_mode == "staging" and not self._direct_async:
                 try:
@@ -225,10 +223,10 @@ class ExpertPool:
                 except Exception:
                     self._pinned_staging.clear()
 
-            self.stream = torch.npu.Stream(device=device)
+            self.stream = torch.cuda.Stream(device=device)
             if not self._direct_async:
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="magi2_h2d")
-            with torch.npu.stream(self.stream):
+            with torch.cuda.stream(self.stream):
                 for _ in range(count):
                     self.slots.append(
                         tuple(
@@ -257,15 +255,11 @@ class ExpertPool:
             raise RuntimeError("Expected an idle pool and a previously lent head")
         parts = self._restore_host.get(key)
         if parts is None:
-            self.resident[key] = stage_head(module, span, self.device, nz=True)
+            self.resident[key] = stage_head(module, span, self.device)
             return
-        use_nz = self.device.type == "npu" and os.getenv("MAGI2_MOE_RESIDENT_NZ", "1") == "1"
         weights = []
         for part in parts:
             q = part.q.to(device=self.device, non_blocking=True)
-            if use_nz:
-                import torch_npu
-                q = torch_npu.npu_format_cast(q, 29)
             weights.append(Weight(q, part.scale.to(device=self.device, non_blocking=True)))
         self.resident[key] = tuple(weights)
 
@@ -306,43 +300,47 @@ class ExpertPool:
 
     @torch.inference_mode()
     def _load(self, i, consumed):
-        torch.npu.set_device(self.device)
+        torch.cuda.set_device(self.device)
         slot_idx = i % len(self.slots)
         dest = self.slots[slot_idx]
         srcs = self.items[i][3]
         if self._pinned_staging:
             stage = self._pinned_staging[slot_idx]
-            if consumed is not None:
-                consumed.synchronize()
+            # The host buffer is safe to refill as soon as its previous H2D
+            # finishes. Compute may still be consuming the GPU copy.
+            previous = self._last_dma.get(slot_idx)
+            if previous is not None:
+                previous.synchronize()
             for st, src in zip(stage, srcs):
                 st.q.copy_(src.q)
                 st.scale.copy_(src.scale)
             srcs = stage
-            consumed = None
-        with torch.npu.stream(self.stream):
+        with torch.cuda.stream(self.stream):
             if consumed is not None:
                 self.stream.wait_event(consumed)
             for dst, src in zip(dest, srcs):
                 dst.q.copy_(src.q, non_blocking=True)
                 dst.scale.copy_(src.scale, non_blocking=True)
-            event = torch.npu.Event()
+            event = torch.cuda.Event()
             event.record(self.stream)
+            if self._pinned_staging:
+                self._last_dma[slot_idx] = event
             return event
 
     def _enqueue(self, i):
         k = i % len(self.slots)
         consumed = self.done.pop(k, None)
         if self._direct_async:
-            # Pure hardware stream pipelining: zero Python thread / GIL / CPU memcpy overhead!
+            # Direct pinned copies need no staging thread.
             dest = self.slots[k]
             srcs = self.items[i][3]
-            with torch.npu.stream(self.stream):
+            with torch.cuda.stream(self.stream):
                 if consumed is not None:
                     self.stream.wait_event(consumed)
                 for dst, src in zip(dest, srcs):
                     dst.q.copy_(src.q, non_blocking=True)
                     dst.scale.copy_(src.scale, non_blocking=True)
-                event = torch.npu.Event()
+                event = torch.cuda.Event()
                 event.record(self.stream)
             self.pending[i] = event
         else:
@@ -364,11 +362,11 @@ class ExpertPool:
             return stage_head(m, self.items[i][2], self.device)
         handle = self.pending.pop(i)
         event = handle if self._direct_async else handle.result()
-        compute = torch.npu.current_stream(self.device)
+        compute = torch.cuda.current_stream(self.device)
         if self._profile_wait:
             try:
-                start = torch.npu.Event(enable_timing=True)
-                end = torch.npu.Event(enable_timing=True)
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
                 start.record(compute)
             except Exception:
                 self._profile_wait = False
@@ -402,8 +400,8 @@ class ExpertPool:
         if not self.slots or key in self.resident:
             return
         i = self.positions[key]
-        event = torch.npu.Event()
-        event.record(torch.npu.current_stream(self.device))
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self.device))
         self.done[i % len(self.slots)] = event
         if i + len(self.slots) < len(self.items):
             self._enqueue(i + len(self.slots))
@@ -418,24 +416,25 @@ class ExpertPool:
                 tasks = list(self.pending.values())
                 wait(tasks)
                 self.pending.clear()
-                torch.npu.synchronize(self.device)
+                torch.cuda.synchronize(self.device)
                 self.done.clear()
                 if not aborted:
                     for task in tasks:
                         task.result()
             else:
                 self.pending.clear()
-                torch.npu.synchronize(self.device)
+                torch.cuda.synchronize(self.device)
                 self.done.clear()
 
     def close(self):
         if self.executor:
             self.executor.shutdown(wait=True)
             self.executor = None
-        if self.device.type == "npu":
-            torch.npu.synchronize(self.device)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
         self.slots.clear()
         self._wait_events.clear()
         self._pinned_staging.clear()
+        self._last_dma.clear()
         self.resident.clear()
         self._restore_host.clear()

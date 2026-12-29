@@ -12,15 +12,14 @@ from run_sr import SOURCE, MAPPED, mux, map_video
 
 
 def device(mapping=False):
-    import torch_npu  # noqa: F401
 
-    if not os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").isdigit() or torch.npu.device_count() != 1:
-        raise ValueError("Expose only one NPU")
-    torch.npu.set_device(0)
-    torch.npu.set_per_process_memory_fraction(0.10 if mapping else 0.05, 0)
-    if torch.npu.mem_get_info(0)[0] < (18 if mapping else 8) * 2**30:
+    if torch.cuda.device_count() != 1:
+        raise ValueError("Expose only one GPU")
+    torch.cuda.set_device(0)
+    torch.cuda.set_per_process_memory_fraction(0.10 if mapping else 0.05, 0)
+    if torch.cuda.mem_get_info(0)[0] < (18 if mapping else 8) * 2**30:
         raise RuntimeError("Insufficient free space for local test")
-    return torch.device("npu:0")
+    return torch.device("cuda:0")
 
 
 def handoff(job):
@@ -105,4 +104,4 @@ if __name__ == "__main__":
         folder.mkdir(exist_ok=True, parents=True)
         with torch.no_grad():
             {"map": handoff, "up": upsample, "decode": decode}[action](folder)
-        print("peak MiB", torch.npu.max_memory_allocated() / 2**20)
+        print("peak MiB", torch.cuda.max_memory_allocated() / 2**20)

@@ -20,7 +20,6 @@ def main():
     torch.set_num_threads(6)
     dev = device()
     enable_eager_compat()
-    from ltx_core import devices
     from ltx_int8 import make_stage, LTXModelConfigurator
 
     class FirstBlock:
@@ -36,8 +35,6 @@ def main():
         stage = make_stage(path, dtype, target)
         return stage.with_builder(replace(stage._transformer_builder, configurator=FirstBlock))
 
-    original = devices.supports_float64
-    devices.supports_float64 = lambda d: False if devices.resolve_device(d).type == "npu" else original(d)
     paths = ltx_args()
     paths["text_encoder_path"] = None
     with tempfile.TemporaryDirectory() as td:
@@ -65,7 +62,7 @@ def main():
         mux(Path(td), frames, pcm, dict(frames=10, working_frames=9, output=[192, 128],
             fps=25, temporal_factor=1, output_fps=25, output_frames=10, upscaled=[1, 128, 2, 4, 6]))
         print("PASS LTX real first W8A8 block, upscaler, audio VAE, joint Euler, decoder and mux")
-        print("peak MiB", torch.npu.max_memory_allocated() / 2**20)
+        print("peak MiB", torch.cuda.max_memory_allocated() / 2**20)
 
 
 if __name__ == "__main__":

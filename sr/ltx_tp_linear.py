@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
-from ltx_int8 import Int8ConvRotLinear, _rotation
+from ltx_int8 import Int8ConvRotLinear, _dynamic_quant, _int_mm
 
 
 def _finish(y, bias, group):
@@ -57,7 +57,6 @@ def _exchange(layer, x):
         full.in_features = world * k
         full._buffers = dict(layer._buffers, weight=full_weight)
         full._weight_kn_packed = True
-        full._lazy_w_kn = None
         y = Int8ConvRotLinear.forward(full, local)
         del full
     else:
@@ -86,7 +85,7 @@ class _ExchangeRow:
         world = dist.get_world_size(self.tp_group)
         full = local.new_empty((world * self.in_features, self.out_features))
         work = dist.all_gather_into_tensor(full, local, group=self.tp_group, async_op=async_op)
-        # Keep both HCCL buffers alive through wait(), including temporary transposes.
+        # Keep both NCCL buffers alive through wait(), including temporary transposes.
         return work, local, full
 
     def _start_prefetch(self, module, args):
@@ -129,93 +128,23 @@ class _ExchangeRowLinear(_ExchangeRow, nn.Linear):
 
 
 class _ExchangeRowInt8(_ExchangeRow, Int8ConvRotLinear):
-    """Keep only the local [K/P,N] ND shard between calls for HCCL gather."""
-
-    def pack_npu_(self, *, use_nz: bool = True) -> None:
-        super().pack_npu_(use_nz=False)
+    """Keep only the local [K/P,N] ND shard between calls for NCCL gather."""
 
     def _local_kn(self):
-        if self.weight.device.type == "npu" and not self._weight_kn_packed:
-            self.pack_npu_()
-        return self.weight if self._weight_kn_packed else self.weight.t().contiguous()
-
-
-def _rotate(layer, x):
-    size = layer.group_size
-    if size:
-        h = _rotation(size, x.device, x.dtype)
-        return (x.reshape(-1, size) @ h).reshape(-1, layer.in_features)
-    return x
-
-
-def _npu_weights(layer, x):
-    if layer._weight_kn_packed:
-        w = layer.weight
-    else:
-        if layer._lazy_w_kn is None or layer._lazy_w_kn.device != x.device:
-            layer._lazy_w_kn = layer.weight.t().contiguous()
-        w = layer._lazy_w_kn
-    scale = layer.weight_scale
-    if x.dtype == torch.bfloat16:
-        if layer._scale_bf16 is None or layer._scale_bf16.device != x.device:
-            layer._scale_bf16 = scale.to(torch.bfloat16).contiguous()
-        scale = layer._scale_bf16
-    return w, scale
-
-
-class _NarrowColumnInt8(Int8ConvRotLinear):
-    """For 4/8-wide gate shards, align N internally without changing the checkpoint layout."""
-
-    def _project(self, x):
-        if x.device.type != "npu":
-            return super()._project(x)
-        import torch_npu
-
-        x = _rotate(self, x)
-        w, scale = _npu_weights(self, x)
-        # The parent only NZ-packs widths divisible by 16. A narrow gate stays ND.
-        pad = (-self.out_features) % 16
-        w = F.pad(w, (0, pad))
-        scale = F.pad(scale, (0, pad), value=1)
-        q, sx = torch_npu.npu_dynamic_quant(x.contiguous(), dst_type=torch.int8)
-        y = torch_npu.npu_quant_matmul(
-            q, w, scale, pertoken_scale=sx.reshape(-1), output_dtype=x.dtype,
-        )[:, :self.out_features].contiguous()
-        return y if self.bias is None else y + self.bias
+        return self._weight_kn().contiguous()
 
 
 class _RowInt8(Int8ConvRotLinear):
-    """Local ConvRot blocks, global per-token quantization and reduced output."""
+    """Quantize with a global row scale, then reduce integers before rounding."""
 
     def _project(self, x):
-        x = _rotate(self, x)
+        x = self._rotate(x)
         peak = x.abs().amax(dim=-1, keepdim=True).float().contiguous()
         dist.all_reduce(peak, op=dist.ReduceOp.MAX, group=self.tp_group)
-        if x.device.type == "npu":
-            import torch_npu
-
-            # Symmetric dynamic quant depends only on the row absmax. Include the
-            # global maximum in a throwaway aligned tail so CANN uses exactly the
-            # same quantizer and rounding as the unsharded layer, even for zeros.
-            tail = peak.to(x.dtype).expand(-1, 32)
-            padded = torch.cat((x, tail), dim=1)
-            q, sx = torch_npu.npu_dynamic_quant(padded, dst_type=torch.int8)
-            q = q[:, :self.in_features].contiguous()
-            del padded
-            w, scale = _npu_weights(self, x)
-            y = torch_npu.npu_quant_matmul(
-                q, w, scale, pertoken_scale=sx.reshape(-1), output_dtype=x.dtype,
-            )
-            return _finish(y, self.bias, self.tp_group)
-        if x.device.type != "cpu":
-            raise ValueError(f"Unsupported W8A8 device {x.device}")
-        sx = peak.clamp_min_(1e-20).div_(127)
-        q = (x.float() / sx).round().clamp_(-127, 127).int()
-        w = self.weight if self._weight_kn_packed else self.weight.t()
-        accum = q @ w.int()
-        dist.all_reduce(accum, group=self.tp_group)
-        y = (accum.float() * sx * self.weight_scale).to(x.dtype)
-        return y if self.bias is None else y + self.bias
+        q, scale = _dynamic_quant(x, peak)
+        acc = _int_mm(q, self._weight_kn())
+        dist.all_reduce(acc, op=dist.ReduceOp.SUM, group=self.tp_group)
+        return self._dequant(acc, scale, x.dtype)
 
 
 def _shard(linear, group, *, split_input):
@@ -238,7 +167,7 @@ def _shard(linear, group, *, split_input):
     if quantized and linear.group_size and k % linear.group_size:
         raise ValueError(f"Local K={k} splits ConvRot groups of {linear.group_size}")
 
-    # Keep weight/bias names flat for the stream loader and pack_npu_ pass.
+    # Keep weight/bias names flat for the stream loader and pack_cuda_ pass.
     exchange = split_input and os.getenv("LTX_TP_ROW", "reduce").lower() == "exchange"
     plain = nn.Linear
     if split_input and not quantized:
@@ -251,7 +180,7 @@ def _shard(linear, group, *, split_input):
         if split_input:
             cls = _ExchangeRowInt8 if exchange else _RowInt8
         else:
-            cls = _NarrowColumnInt8 if n % 16 else Int8ConvRotLinear
+            cls = Int8ConvRotLinear
         local = cls(local, {
             "format": "int8_tensorwise",
             "convrot": bool(linear.group_size),

@@ -4,11 +4,11 @@ set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 source env.sh
-export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
+export PYTHONPATH="$MAGI2_HOME/opt:${PYTHONPATH:-}"
 case "${1:-plan}" in
     resident-start|resident-status|resident-stop)
         source sr/ltx_env.sh
-        export LTX_TEMPORAL_X2=1 LTX_BLOCK_SPARSE=1 LTX_BLOCK_KEEP=0.20
+        export LTX_TEMPORAL_X2="${LTX_TEMPORAL_X2:-1}" LTX_BLOCK_SPARSE="${LTX_BLOCK_SPARSE:-1}" LTX_BLOCK_KEEP="${LTX_BLOCK_KEEP:-0.20}"
         export LTX_PARALLEL="${LTX_PARALLEL:-tp}"
         exec python sr/resident.py "$@"
         ;;
@@ -24,7 +24,7 @@ case "${1:-plan}" in
     status)
         exec bash opt/serve_magi2.sh status
         ;;
-    refine)
+    map|refine)
         source sr/ltx_env.sh
         export LTX_TEMPORAL_X2="${LTX_TEMPORAL_X2:-1}"
         export LTX_BLOCK_SPARSE="${LTX_BLOCK_SPARSE:-1}"

@@ -3,11 +3,13 @@ import hashlib
 import os
 from pathlib import Path
 
-from models import BASE, LTX
+from models import ASSETS, BASE, LTX
 
 PROMPT = "4K, refined, high quality, cinematic detail, clean textures, natural motion."
 TAG = hashlib.sha256(PROMPT.encode()).hexdigest()
-CONTEXT = Path(os.getenv("LTX_FIXED_CONTEXT", BASE / "context_cache" / f"{TAG[:24]}.safetensors")).resolve()
+_cached = BASE / "context_cache" / f"{TAG[:24]}.safetensors"
+_shared = ASSETS / "sr/context_cache" / _cached.name
+CONTEXT = Path(os.getenv("LTX_FIXED_CONTEXT", _cached if _cached.exists() or not _shared.exists() else _shared)).resolve()
 META = dict(prompt_sha256=TAG, transformer_sha256=LTX["transformer"]["sha256"],
             text_encoder_sha256=LTX["text_encoder"]["sha256"], connector="ltx25-w8a8-convrot-v1")
 
@@ -33,8 +35,8 @@ def prepare():
     from models import locate
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--npu", type=int, choices=range(8), required=True)
-    card = parser.parse_args().npu
+    parser.add_argument("--gpu", "--npu", dest="gpu", required=True)
+    card = parser.parse_args().gpu
     CONTEXT.parent.mkdir(parents=True, exist_ok=True)
     with CONTEXT.with_suffix(".lock").open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
@@ -49,10 +51,7 @@ def prepare():
             from safetensors.torch import save_file
             from ltx_stage import _api, _contexts
             api = _api()
-            from ltx_core import devices
             from ltx_int8 import prepare_prompt_encoder
-            original = devices.supports_float64
-            devices.supports_float64 = lambda dev: False if devices.resolve_device(dev).type == "npu" else original(dev)
             paths = api.ModelPaths.from_split(transformer_path=str(locate("transformer")),
                                              text_encoder_path=str(locate("text_encoder")))
             with torch.inference_mode():

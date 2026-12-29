@@ -1,6 +1,6 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 # Modified for hybrid attention, TeaCache and dynamic W8A8.
-# Modified for Ascend: host-backed experts, bounded grouped GEMMs and Ascend attention.
+# Modified for CUDA: host-backed experts, bounded grouped GEMMs and grouped attention.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
 
@@ -27,13 +27,14 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-from inference.ascend_attention import flash_attn_func, flash_attn_with_sink
+from inference.cuda_attention import flash_attn_func, flash_attn_with_sink
 from torch import nn
 
 from inference.common.magi2_config import ModelConfig, MoEConfig
 from inference.infra import parallel
 from inference.model.hybrid_attention import AttentionPlan, sparse_attention
 from inference.model.teacache import TeaCache
+from inference.model.cuda_quant import grouped_linear
 from inference.model.w8a8_dense import dense_forward
 from inference.model.w8a8_moe import Weight, stage_head, w8a8_ffn, w8a8_ffn_quantized
 from inference.model.w4a8_convrot import W4A8MoEPool, rotate_convrot256, unpack_to_int8_kn, w4a8_dense_forward
@@ -41,7 +42,7 @@ from inference.model.moe_route import dispatch, dispatch_quant, combine, group_s
 
 _DEFAULT_FLASH_ATTN = flash_attn_func
 from inference.model.expert_pool import ExpertPool
-from inference.model import ascend_fusions as af
+from inference.model import cuda_fusions as af
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -149,7 +150,7 @@ def attention_with_sinks(
     if not q_valid:
         return torch.zeros_like(q)
     if (
-        q.device.type == "npu"
+        q.device.type == "cuda"
         and flash_attn_func is _DEFAULT_FLASH_ATTN
         and os.getenv("MAGI2_NATIVE_SINK", "1") == "1"
     ):
@@ -187,14 +188,14 @@ class Attention(nn.Module):
         rows, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
         q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
-        # LightX2V's Ascend path normalizes FP32 Q/K before the half rotation.
+        # Normalize Q/K in FP32 before applying the half rotation.
         # Undo modality grouping first so rotation tables always follow sequence order.
         if parallel.attention_sp(ctx.stage) == "kv":
             # Launch KV All-Gather early and hide it behind Q-Norm, Q-RoPE, and output-gate projection.
             k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
             v = v.reshape(rows, G, D)[ctx.inv_perm]
             use_async = (
-                k.device.type == "npu"
+                k.device.type == "cuda"
                 and parallel.overlap_enabled()
                 and parallel.world_size() > 1
             )
@@ -275,7 +276,7 @@ class MultiHeadMoE(nn.Module):
         self.W_down = nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
         self._chunk_env = os.getenv("MAGI2_MOE_CHUNK", "auto").strip().lower()
         self.chunk = 0 if self._chunk_env == "auto" else max(1, int(self._chunk_env))
-        self.grouped = os.getenv("MAGI2_ASCEND_GMM", "1") == "1"
+        self.grouped = os.getenv("MAGI2_CUDA_GMM", "1") == "1"
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """x [S, lH, d] -> per local head the top-k (probs, expert ids), each [lH, S, top_k]."""
@@ -289,37 +290,14 @@ class MultiHeadMoE(nn.Module):
         return probs, ids
 
     def _grouped_ffn(self, inputs, counts, gate_up, down):
-        if self.grouped and inputs.device.type == "npu":
-            import torch_npu
-
-            limit = max(1, int(os.getenv("MAGI2_GMM_MAX_GROUPS", "256")))
-            if counts.numel() > limit:
-                outputs = torch.empty_like(inputs)
-                for group, rows in group_slices(counts, inputs.size(0), limit=limit):
-                    outputs[rows] = self._grouped_ffn(inputs[rows], counts[group], gate_up[group], down[group])
-                return outputs
-
-            # One contiguous set of rows per expert. Zero-sized groups keep their slot.
-            ends = counts.cumsum(0).to(inputs.device)
-
-            def gmm(rows, weight):
-                return torch_npu.npu_grouped_matmul(
-                    [rows], [weight.transpose(1, 2)], group_list=ends, split_item=3, group_type=0
-                )[0]
-
-            hidden = af.swiglu7_bf16(gmm(inputs, gate_up))
-            return gmm(hidden, down)
-
-        # Portable fallback, also useful for checking the fused path.
-        outputs = torch.empty_like(inputs)
-        start = 0
-        for e, n in enumerate(counts.tolist()):
-            if n:
-                rows = inputs[start : start + n]
-                hidden = swiglu7(F.linear(rows, gate_up[e])).to(inputs.dtype)
-                outputs[start : start + n] = F.linear(hidden, down[e])
-                start += n
-        return outputs
+        limit = max(1, int(os.getenv("MAGI2_GMM_MAX_GROUPS", "256")))
+        if self.grouped and counts.numel() > limit:
+            outputs = torch.empty_like(inputs)
+            for group, rows in group_slices(counts, inputs.size(0), limit=limit):
+                outputs[rows] = self._grouped_ffn(inputs[rows], counts[group], gate_up[group], down[group])
+            return outputs
+        hidden = grouped_linear(inputs, gate_up.transpose(1, 2), counts, grouped=self.grouped)
+        return grouped_linear(af.swiglu7_bf16(hidden), down.transpose(1, 2), counts, grouped=self.grouped)
 
     def _run_head(self, x, probs, ids, h, pool=None):
         # One head at a time (1.5 GiB BF16 / 0.75 GiB W8A8 / 0.424 GiB packed W4A8).
@@ -353,7 +331,7 @@ class MultiHeadMoE(nn.Module):
         out = torch.empty_like(x)
         fused_quant = (
             quantized
-            and x.device.type == "npu"
+            and x.device.type == "cuda"
             and os.getenv("MAGI2_MOE_FUSED_QUANT", "1") == "1"
             and os.getenv("MAGI2_MOE_ROUTE", "auto") in ("auto", "init")
         )
@@ -395,7 +373,7 @@ class MultiHeadMoE(nn.Module):
         return out
 
     def _experts(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor, pool=None) -> torch.Tensor:
-        if x.device.type == "npu" and os.getenv("MAGI2_MOE_ROUTE", "auto") == "cpu":
+        if x.device.type == "cuda" and os.getenv("MAGI2_MOE_ROUTE", "auto") == "cpu":
             ids = ids.cpu().long()
         heads = []
         for h in range(self.local_heads):
@@ -484,7 +462,7 @@ class HyperConnection(nn.Module):
         pre, post, res = h.split([n, n, n * n], dim=-1)
         m = af.sinkhorn(res.view(-1, n, n), self.SINKHORN_ITERS, self.EPS)
         mixed = af.mhc_mix_pre(s, pre)
-        if af._active(s) and af._has_mhc_mix_post_ascendc():
+        if af.fp32_mix(s):
             return 2 * torch.sigmoid(post), m, mixed
         return (2 * torch.sigmoid(post)).to(s.dtype), m.to(s.dtype), mixed
 
@@ -659,7 +637,7 @@ class Magi2Transformer(nn.Module):
 
         def run_blocks(rows):
             rows = rows[ctx.perm]
-            if self._expert_pool is None and rows.device.type == "npu":
+            if self._expert_pool is None and rows.device.type == "cuda":
                 self._expert_pool = W4A8MoEPool.for_model(self, rows.device) or ExpertPool.for_model(self, rows.device)
             ctx.expert_pool = pool = self._expert_pool or None
             try:

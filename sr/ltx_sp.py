@@ -1,9 +1,4 @@
-"""8-card Ascend 910B3 HCCL Sequence Parallelism & Parallel Video VAE Decode for LTX-2.5 22B SR.
-
-Zero CUDA dependencies: implements an Ascend HCCL drop-in AttentionManager for LTX-2.5's
-built-in SequenceParallelModelWrapper (with fused QKV all_to_all_single and zero-copy BSND
-npu_fusion_attention) plus distributed multi-NPU tiled VideoDecoder.
-"""
+"""NCCL sequence parallelism and tiled multi-GPU decoding for LTX-2.5."""
 
 from __future__ import annotations
 
@@ -22,15 +17,15 @@ from ltx_stage import (
     _contexts,
     _empty_cache,
     _joint_refine,
-    _npu_attention,
+    _cuda_attention,
     _sigma_schedule,
     _temporal_x2,
     enable_eager_compat,
 )
 
 
-class _HCCLHeadExchange:
-    """Drop-in replacement for CUDA ltx_kernels.All2All using HCCL dist.all_to_all_single."""
+class _NCCLHeadExchange:
+    """Drop-in replacement for CUDA ltx_kernels.All2All using NCCL dist.all_to_all_single."""
 
     def __init__(self, group: dist.ProcessGroup | None) -> None:
         self.group = group
@@ -59,8 +54,8 @@ class _HCCLHeadExchange:
         return recv.permute(1, 2, 0, 3, 4).reshape(b, s, ws * lh, d).contiguous()
 
 
-class AscendHCCLAttentionManager:
-    """Ascend HCCL AttentionManager compatible with ltx_core.multigpu.transformer.sequence_parallel."""
+class NCCLAttentionManager:
+    """NCCL AttentionManager compatible with ltx_core.multigpu.transformer.sequence_parallel."""
 
     def __init__(self, group: dist.ProcessGroup | None = None, max_tokens: int = 131072) -> None:
         self.group = group
@@ -69,7 +64,7 @@ class AscendHCCLAttentionManager:
         self.max_tokens = max_tokens
         self.copy_out = False
         self.key_padding = 0
-        self.all2all_heads = _HCCLHeadExchange(group)
+        self.all2all_heads = _NCCLHeadExchange(group)
         self.all2all_q = self.all2all_heads
         self.all2all_k = self.all2all_heads
         self.all2all_v = self.all2all_heads
@@ -77,7 +72,7 @@ class AscendHCCLAttentionManager:
     def send_recv_qkv(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Fuse Q, K, V into ONE HCCL all_to_all_single (3x fewer collective launches per layer!).
+        # Fuse Q, K, V into ONE NCCL all_to_all_single (3x fewer collective launches per layer!).
         ws = self.world_size
         b, s, h, d = q.shape
         lh = h // ws
@@ -108,7 +103,7 @@ def _broadcast_tensor(t: torch.Tensor | None, src: int, device: torch.device) ->
 
 
 def _patch_distributed_conv_decoder(decoder_mod: torch.nn.Module, group: dist.ProcessGroup | None) -> None:
-    """Distribute spatial tiles within each temporal group across all ranks via HCCL all_reduce."""
+    """Distribute spatial tiles within each temporal group across all ranks via NCCL all_reduce."""
     rank = dist.get_rank(group)
     ws = dist.get_world_size(group)
     if ws <= 1 or not hasattr(decoder_mod, "_accumulate_temporal_group_into_buffer"):
@@ -304,7 +299,7 @@ def refine_distributed(
         audio = _broadcast_tensor(audio, 0, device).to(dtype=dtype)
     video = _broadcast_tensor(video, 0, device).to(dtype=dtype)
 
-    # Build LTX-2.5 22B W8A8 transformer in parallel on all ranks & install Veda 20% Block-Sparse + Ascend HCCL SP!
+    # Build LTX-2.5 22B W8A8 transformer in parallel on all ranks & install Veda 20% Block-Sparse + NCCL SP!
     t3 = time.perf_counter()
     grid = (t_lat, h_lat * 2, w_lat * 2)
 
@@ -313,8 +308,8 @@ def refine_distributed(
         from ltx_core.multigpu.transformer.sequence_parallel import create_video_self_attention_module_ops
 
         factory = stage_factory or api.DiffusionStage.from_checkpoint
-        stage = factory(paths.transformer(), dtype, device).with_attention(_npu_attention)
-        mgr = AscendHCCLAttentionManager(max_tokens=max(65536, t_lat * h_lat * w_lat * 4 + ws)) if ws > 1 and mode == "SP" else None
+        stage = factory(paths.transformer(), dtype, device).with_attention(_cuda_attention)
+        mgr = NCCLAttentionManager(max_tokens=max(65536, t_lat * h_lat * w_lat * 4 + ws)) if ws > 1 and mode == "SP" else None
         sp_attn_op = create_video_self_attention_module_ops(mgr) if mgr is not None else None
         sparse_op = (
             create_block_sparse_video_attn_op(grid, keep=keep_from_env(), sp_mgr=mgr)
@@ -342,7 +337,7 @@ def refine_distributed(
     dist.barrier()
     t_dit = time.perf_counter() - t3 if steps else 0.0
 
-    # Parallel multi-NPU tiled VideoDecoder!
+    # Parallel multi-GPU tiled VideoDecoder!
     t4 = time.perf_counter()
     if tiling_config == "default":
         tiling_config = api.TileSizeConfig.default()

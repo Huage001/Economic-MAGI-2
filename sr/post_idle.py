@@ -33,7 +33,7 @@ def restore(env, url):
             break
         time.sleep(4)
     if rc:
-        raise RuntimeError("Could not restart MAGI API. Check NPU occupancy and logs/magi2_api.log.")
+        raise RuntimeError("Could not restart MAGI API. Check GPU occupancy and logs/magi2_api.log.")
     for _ in range(150):
         try:
             h = health(url)
@@ -70,7 +70,7 @@ def main():
             or "torch.distributed.run" not in cmd or "inference.server.api_server" not in cmd):
         p.error("PID does not belong to the local MAGI service")
     config = dict(item.split("=", 1) for item in os.fsdecode((proc / "environ").read_bytes()).split("\0")
-                  if item.startswith(("MAGI2_", "HCCL_", "PYTORCH_NPU_")) and "=" in item)
+                  if item.startswith(("MAGI2_", "NCCL_", "PYTORCH_CUDA_", "CUDA_")) and "=" in item)
     url = f"http://127.0.0.1:{int(config['MAGI2_API_PORT'])}"
     if cmd[cmd.index("--port")+1] != config["MAGI2_API_PORT"]:
         p.error("Unexpected API port")
@@ -89,11 +89,11 @@ def main():
                     break
                 time.sleep(1)
             else:
-                raise RuntimeError("MAGI API did not release the NPUs")
+                raise RuntimeError("MAGI API did not release the GPUs")
             if int(pid_file.read_text()) != pid:
                 raise RuntimeError("API service owner changed during handoff")
             shutil.copy2(ROOT / "logs/magi2_api.log", ROOT / f"logs/magi2_api.{pid}.log")
-            env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7")
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=config["MAGI2_DEVICES"])
             for job in jobs:
                 phase = "refine" if (job / MAPPED).exists() else "post"
                 t0 = time.monotonic()

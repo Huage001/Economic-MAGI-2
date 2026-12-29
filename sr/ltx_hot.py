@@ -38,7 +38,7 @@ class HotModels:
         signature = (
             device, dtype, rank, ws, paths, str(spatial), str(temporal), factory, adapter,
             keep_from_env() if enabled_from_env() else None,
-            os.getenv("LTX_AUDIO_NPU", "1"), os.getenv("LTX_PARALLEL", "sp"),
+            os.getenv("LTX_AUDIO_CUDA", "1"), os.getenv("LTX_PARALLEL", "sp"),
             os.getenv("LTX_TP_ROW"), os.getenv("LTX_TP_NORM"),
         )
         if self._signature is not None and signature != self._signature:
@@ -154,8 +154,8 @@ class HotModels:
             "grid": self._grid,
             "sparse_blocks": len(self._sparse),
         }
-        if self._device is not None and self._device.type == "npu":
-            info["allocated_mib"] = round(torch.npu.memory_allocated(self._device) / 2**20)
+        if self._device is not None and self._device.type == "cuda":
+            info["allocated_mib"] = round(torch.cuda.memory_allocated(self._device) / 2**20)
         return info
 
     def finish(self, rank):
@@ -167,12 +167,11 @@ class HotModels:
         if self._signature is None:
             return
         from ltx_block_sparse import _plan_on_device
-        from ltx_stage import _MASK_CACHE, _empty_cache
+        from ltx_stage import _empty_cache
 
         self._models.clear()
         self._sparse = ()
         self._manager = self.contexts = self._context_key = self._grid = None
-        _MASK_CACHE.clear()
         _plan_on_device.cache_clear()
         if "ltx_int8" in sys.modules:
             sys.modules["ltx_int8"]._rotation.cache_clear()

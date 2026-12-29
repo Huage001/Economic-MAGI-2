@@ -1,69 +1,101 @@
-# Economic-MAGI-2 · 昇腾版
+# Economic-MAGI-2 · NVIDIA 版
 
-基于 Sand AI MAGI-2 修改的非官方推理工程。当前分支 `main` 对应单机 Ascend 910B3 和 HCCL。[Nvidia 分支](https://github.com/Huage001/Economic-MAGI-2/tree/Nvidia) 使用 CUDA、NCCL 和两套上游稀疏算子。两边使用相同的客户端、HTTP 接口和超分交接格式。
+基于 Sand AI MAGI-2 修改的非官方推理工程。分支名为 `Nvidia`，对应单机 CUDA、NCCL。昇腾部署见 [main](https://github.com/Huage001/Economic-MAGI-2/tree/main)。客户端、HTTP 请求、Wan latent 交接格式和超分选项在两条分支中一致。
 
-| 入口 | 适用场景 |
+**验证范围**　此分支尚未在 NVIDIA 机器上运行。已做 Python、Shell、CPU 张量、模拟稀疏接口及进程间通信检查。以下给出不加载权重的真机测试和逐步上线方式。CUDA 编译、真实 NCCL、多卡显存、成片质量与耗时仍需实测。
+
+| 入口 | 内容 |
 | --- | --- |
-| [权重与目录](docs/WEIGHTS.md) | 准备原始分片、可选 W4A8、UniLatent、LTX 和 FlashVSR |
-| [生成与超分](docs/USAGE.md) | 自定义分辨率、12.5 或 25 fps、TeaCache、稀疏注意力、提前交接、HTTP 分步调用 |
-| [启动脚本](opt/serve_magi2.sh) | 4 卡仅运行 MAGI，8 卡默认同时准备常驻超分 |
+| [权重与目录](docs/WEIGHTS.md) | 原始 MAGI、W4A8、UniLatent、LTX、FlashVSR，固定文本缓存 |
+| [生成与超分](docs/USAGE.md) | 全量参数、帧数、分辨率、提前交接和 HTTP 分步调用 |
+| [官方稀疏后端](docs/SPARSE.md) | 版本、GQA 与 Sink 处理、分块、集成限制和排查 |
+| [服务管理](opt/serve_magi2.sh) | 4 卡仅生成，8 卡默认预载 LTX，支持两种超分 |
 
-## 环境
+## 1. 安装
 
-原部署环境为 Linux aarch64、Python 3.12、PyTorch 2.7.1、匹配的 torch_npu、torchvision、torchaudio 和 CANN 9.0.1。用已安装该组合的镜像，确认 `npu-smi info`、FFmpeg 和 ffprobe 可用。预编译的 [AscendC 动态库](libexec) 依赖对应 ABI。跨设备或变更版本时需要重新验证。使用 Bash，在仓库根目录执行。
+使用 Linux、Python 3.12、FFmpeg、ffprobe、Git、C++ 编译器和匹配 PyTorch 的 CUDA Toolkit（含 nvcc）。目标硬件需支持 BF16。推荐先在同型号的 8 张大显存 GPU 上验证。GPU 资源须由调度器或操作者分配，脚本遵循 `CUDA_VISIBLE_DEVICES`，也支持用 `MAGI2_DEVICES` 显式覆盖。
+
+下方以 CUDA 12.8 为例。请在仓库根目录用 Bash 执行，先装好依赖再加载离线环境。
 
 ```bash
-python3.12 -m venv --system-site-packages .venv
-.venv/bin/python -m pip install -r requirements-venv.txt
-# 若已加载工具包的 set_env.sh，env.sh 默认使用 ASCEND_HOME_PATH
-# export MAGI2_CANN=/path/to/cann-9.0.1
-export MAGI2_ASSETS="$PWD"   # 或包含 ckpt 和 sr/ckpt 的外部目录
+git branch --show-current              # Nvidia
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip
+python -m pip install torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1 \
+    --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-venv.txt
+nvcc --version
+MAX_JOBS=4 BLOCK_SPARSE_ATTN_FORCE_BUILD=TRUE \
+    python -m pip install --no-build-isolation -r requirements-sparse.txt
+python -m pip check
+export MAGI2_ASSETS="$PWD"             # 或包含 ckpt 和 sr/ckpt 的目录
 source env.sh
-python -c 'import torch, torch_npu; print(torch.npu.device_count())'
+python -c 'import torch, triton, block_sparse_attn, h3_sparse_attention; print(torch.__version__, torch.version.cuda, torch.cuda.device_count())'
+```
+
+`requirements-sparse.txt` 固定 [Spark-H3](https://github.com/zechengtang/Spark-H3) 和 [Block-Sparse-Attention](https://github.com/mit-han-lab/Block-Sparse-Attention) 的上游提交。使用源码安装需要访问 GitHub 和 CUTLASS 子模块。纯全注意力 MAGI 原片可暂时跳过该文件，用 `MAGI2_RESIDENT_SR=0` 和 `--no-sparse --no-sr`。默认 LTX 和 Wan 都依赖官方块稀疏扩展。
+
+## 2. 先用小张量验卡
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7   # 按实际分配调整
+source env.sh
+source sr/ltx_env.sh
+bash opt/run_fast.sh --plan --prompt "A fox." --resolution 512p --fps 12.5 --seconds 10
+python -m unittest -v inference.model.test_official_spark inference.model.test_official_block
+MAGI2_TEST_DEVICE=cuda:0 MAGI2_CUDA_TRITON=1 python -m unittest -v inference.model.test_cuda_quant
+LTX_TEST_CUDA=cuda:0 python -m unittest -v sr.test_official_bsa sr.test_ltx_int8
+torchrun --standalone --nproc_per_node=8 opt/smoke_parallel.py --sparse
+torchrun --standalone --nproc_per_node=8 sr/test_tp_linear.py --device cuda
+```
+
+`opt/smoke_parallel.py` 用 64 个 Q 头、8 个 KV 头和逐头 Sink，对比 KV All-Gather、单独换头及合并 QKV 的 Ulysses。加 `--sparse` 后，分别测试两种官方算子的全保留率和 10% 路由，检查 padding 行和数值。CPU 机器可运行 `torchrun --standalone --nproc_per_node=4 opt/smoke_parallel.py --cpu` 检查 Gloo 布局。测试中若显示 skipped，须核对对应依赖与硬件。
+
+## 3. 加载权重和运行服务
+
+按[权重清单](docs/WEIGHTS.md)准备授权文件。默认使用原始权重动态 W8A8，清单约 954 GiB，完整专家缓存另需约 435 GiB，超分另计。预留足够的主机内存供专家卸载和预取。首次加载会生成缓存并编译算子。服务仅在本机监听 8088，后台启动后需等待 `/health` 可用。
+
+```bash
+source env.sh
 sha256sum -c --quiet SHA256SUMS
 python fetch.py --check
 python opt/preflight.py --complete
-bash sr/run_sr.sh check     # 需要 LTX 权重
-```
-
-服务默认开启 W8A8，首次生成专家缓存需要大量磁盘、主机内存与时间。原始文件约 954 GiB，完整专家缓存约 435 GiB，超分权重另计。目录里仅附固定的 LTX 文本条件，不包含模型分片。仅有 MAGI 权重时跳过最后一行，并在启动前设置 `export MAGI2_RESIDENT_SR=0`。
-
-## 启动和验证
-
-```bash
-export MAGI2_DEVICES=0,1,2,3,4,5,6,7
+bash sr/run_sr.sh check                       # 已准备 LTX
 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh logs
 bash opt/serve_magi2.sh status
 curl -fsS http://127.0.0.1:8088/health
-
-python generate.py --prompt "A fox in autumn woods." --resolution 256p \
-  --seconds 2 --fps 12.5 --no-sparse --no-teacache --no-sr
-python generate.py --prompt "A fox in autumn woods." --resolution 512p \
-  --seconds 10 --fps 12.5 --sparse --teacache --sr-start 75% --sr-backend ltx
 ```
 
-启动在后台执行，等待健康检查返回再提交请求。默认仅监听本机 8088。进程记录与日志在 `logs/`，生成结果在 `output/api_videos/`。停止和重启分别使用 `bash opt/serve_magi2.sh stop`、`bash opt/serve_magi2.sh restart`。仅跑四卡时用 `MAGI2_DEVICES=0,1,2,3 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start`。请使用分配给当前任务的空闲卡。
-
-## 推理策略
-
-- MAGI 使用 16 步、序列并行和 MoE 专家分片，Qwen 分段运行。全注意力默认只做一次合并的 KV All-Gather，保留 64 个 Q 头、8 个 KV 头和逐头 Sink。`MAGI2_ATTN_SP=ulysses` 可切换回双 All-to-All。
-- 稀疏注意力走 Ulysses，沿用 [Ascend-H3](https://github.com/Huage001/Ascend-H3) 的昇腾实现。显式 `--sparse` 前 4 步走 Spark-H3，余下 12 步走 128 token 块稀疏。默认各保留约 10%，非目标视频部分保持全注意力。自动策略在视频 token 数少于 14337 时选全注意力。
-- LTX 使用同一组八卡 TP8 和 W8A8，块保留比例为 20%。固定文本条件直接读缓存。12.5 fps 时追加时间 ×2，25 fps 只做空间 ×2。音频不加噪，细化时参与前向。Wan 2.1 可做空间 ×2 或 ×4，保留原帧率和音轨。
-- 若本机预编译稀疏或 mHC 库不兼容，可先设置 `MAGI2_SPARSE_ASCENDC=0 MAGI2_MHC=eager MAGI2_MHC_MIX_ASCENDC=0` 并导出后排查。W4A8 的解包库有独立的硬件要求。分辨率、时长和显存余量都影响可行性。
-
-## 离线测试
+先测原片，再逐项打开稀疏、TeaCache 和超分。下方参数可加 `--dry-run` 离线预览。
 
 ```bash
-python -m unittest test_generate
-PYTHONPATH=opt:sr python -m unittest sr.test_bundle sr.test_ltx_stage sr.test_flash_grid
-python generate.py --dry-run --prompt "A fox." --resolution 656x368 --fps 25 --sr-backend wan21 --sr-scale 4
+base=(--prompt "A red fox in autumn woods." --seconds 2 --resolution 256p --fps 12.5 --seed 42)
+python generate.py "${base[@]}" --no-sparse --no-teacache --no-sr
+python generate.py "${base[@]}" --sparse --no-teacache --no-sr
+python generate.py "${base[@]}" --sparse --teacache --sr-start 75% --sr-backend ltx --ltx-noise 0.6 --ltx-steps 2
+python generate.py "${base[@]}" --sparse --teacache --sr-backend wan21 --sr-scale 4
+python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 2 --sr
 ```
 
-这些测试检查参数和数据交接。真机验证应分别保留原片和超分任务的 JSON、耗时与输出视频，区分首次启动和热请求。
+原片和成片默认存入 `output/api_videos/`。日志位于 `logs/magi2_api.log`。用 `bash opt/serve_magi2.sh stop` 停止或 `bash opt/serve_magi2.sh restart` 重启。仅在四卡测试原片时，启动前设置 `export MAGI2_DEVICES=0,1,2,3 MAGI2_RESIDENT_SR=0`。切回八卡前清除或更新这两个变量。
+
+## 4. 并行与调试
+
+| 模块 | 默认策略 | 可调参数 |
+| --- | --- | --- |
+| MAGI | 序列并行和 MoE 专家分片，Qwen 分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
+| MoE | 动态 W8A8、Triton 分组矩阵乘、异步双缓冲与按显存部分常驻 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。此开关不控制稀疏注意力 |
+| 归一化 | PyTorch RMSNorm、RoPE、FP32 Sinkhorn | `MAGI2_ROPE=complex64` 对照旋转实现，`MAGI2_MHC=graph` 尝试 CUDA Graph |
+| LTX-2.5 | W8A8 TP8，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
+| Wan 2.1 | UniLatent 映射到 16 通道，FlashVSR 分块，原音封装 | 空间 ×2 或 ×4，保持源帧率。常驻服务会同时预载 LTX |
+| 显存 | 专家按各卡可用显存自动调节，超分时让出空间并恢复 | `MAGI2_HBM_RESERVE_GIB` 设置预留量，`MAGI2_EXPERT_RESIDENT_GIB` 限制驻留预算，`MAGI2_PIN_EXPERTS=auto` 控制锁页 |
+
+在八卡模式下 MAGI 和 LTX 复用同一组 GPU。控制消息与部分 CPU 数据走 Gloo。不同 GPU 的可用内存、互联与主机带宽会影响是否能运行和实际速度。请将首次加载时间、首次编译时间与连续请求的 `wall_s` 分开记录。
 
 ## 来源与修改
 
 Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved.
 
-以 [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2/tree/bb7cae9e853ea0e598c585470ec6cc4bbeffaffe) 为基础。`opt/inference/**`、`opt/configs/**` 与启动入口为本项目修改版，涉及并行、量化、注意力、采样、导出和服务。根目录工具、`opt/native/`、`libexec/` 与 `sr/` 为新增或集成适配。请查阅 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[第三方说明](opt/THIRD_PARTY_LICENSES.md) 以及 [UniLatent](sr/vendor/uni/LICENSE)、[LTX](sr/vendor/ltx/LICENSE)、[FlashVSR](sr/vendor/flash/LICENSE-FlashVSR) 各自许可。
+以 [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2/tree/bb7cae9e853ea0e598c585470ec6cc4bbeffaffe) 为基础。`opt/inference/**`、`opt/configs/**`、启动脚本和服务为本项目修改版，涉及并行、CUDA 算子、量化、注意力、采样、导出和接口。根目录工具、`opt/smoke_parallel.py` 与 `sr/**` 为新增或集成适配。请查阅 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[第三方说明](opt/THIRD_PARTY_LICENSES.md)、[UniLatent](sr/vendor/uni/LICENSE)、[LTX](sr/vendor/ltx/LICENSE) 和 [FlashVSR](sr/vendor/flash/LICENSE-FlashVSR)。

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
-# Modified for Ascend: limit accelerator residency of the auxiliary models and use host audio processing.
+# Modified for CUDA: limit accelerator residency of the auxiliary models and use host audio processing.
 
 """MAGI-2 end to end: prompt (+ first frame, + references) -> video and audio latents -> mp4.
 
@@ -246,8 +246,8 @@ class Magi2Pipeline:
         self.sr_export = os.environ.get("MAGI2_SR_EXPORT") == "1"
 
         self.turbo_vae = None
-        if os.getenv("MAGI2_WARMUP", "0") == "1" and device.type == "npu":
-            from inference.model.ascend_warmup import warmup
+        if os.getenv("MAGI2_WARMUP", "0") == "1" and device.type == "cuda":
+            from inference.model.cuda_warmup import warmup
 
             warmup(device)
             print_rank_0("[magi2] kernel and collective warmup complete")
@@ -256,19 +256,19 @@ class Magi2Pipeline:
         print_mem_info_rank_0("[magi2] after DiT load")
         self.last_timings: dict = {}
 
-        # Select Text Encoder mode: PP4/PP8 NPU resident (46x faster!) when world_size in (4, 8) on NPU.
+        # Pipeline parallel text encoding on four or eight GPUs.
         default_text_mode = (
             "pp_w8a8"
-            if (device.type == "npu" and parallel.world_size() in (4, 8))
-            else ("stream" if device.type == "npu" else "cpu")
+            if (device.type == "cuda" and parallel.world_size() in (4, 8))
+            else ("stream" if device.type == "cuda" else "cpu")
         )
         text_mode = os.getenv("MAGI2_TEXT_MODE", default_text_mode).strip().lower()
         self.pp_text_encoder = None
         self.text_encoder = None
-        if text_mode in ("pp_w8a8", "pp_bf16") and device.type == "npu":
+        if text_mode in ("pp_w8a8", "pp_bf16") and device.type == "cuda":
             from inference.model.text_encoder import DistributedPPTextEncoder
 
-            print_rank_0(f"[magi2] loading Qwen3.5-27B in {text_mode} across {parallel.world_size()} NPUs")
+            print_rank_0(f"[magi2] loading Qwen3.5-27B in {text_mode} across {parallel.world_size()} GPUs")
             self.pp_text_encoder = DistributedPPTextEncoder(ec.txt_model_path, device, mode=text_mode)
             print_mem_info_rank_0("[magi2] after Qwen PP load")
 
@@ -287,7 +287,7 @@ class Magi2Pipeline:
             with _host_threads():
                 self.video_device = torch.device(os.getenv("MAGI2_VIDEO_DEVICE", str(device)))
                 self.turbo_dtype = torch.float32 if self.video_device.type == "cpu" else torch.bfloat16
-                audio_dev_env = os.getenv("MAGI2_AUDIO_DEVICE", str(device) if device.type == "npu" else "cpu")
+                audio_dev_env = os.getenv("MAGI2_AUDIO_DEVICE", str(device) if device.type == "cuda" else "cpu")
                 self.audio_device = torch.device(audio_dev_env)
                 self.vae = None
                 if self.pp_text_encoder is None:
@@ -308,13 +308,13 @@ class Magi2Pipeline:
                 else:
                     self._wan_vae()
                 self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, self.audio_device)
-        self._offload_non_dit = os.getenv("MAGI2_OFFLOAD_NON_DIT", "0") == "1" and device.type == "npu"
+        self._offload_non_dit = os.getenv("MAGI2_OFFLOAD_NON_DIT", "0") == "1" and device.type == "cuda"
         if self._offload_non_dit:
             if self.turbo_vae is not None:
                 self.turbo_vae.cpu()
-            if parallel.is_main() and getattr(self, "audio_vae", None) is not None and self.audio_device.type == "npu":
+            if parallel.is_main() and getattr(self, "audio_vae", None) is not None and self.audio_device.type == "cuda":
                 self.audio_vae.to(torch.device("cpu"))
-            torch.npu.empty_cache()
+            torch.cuda.empty_cache()
         parallel.barrier()
         print_mem_info_rank_0("[magi2] models loaded")
 
@@ -367,7 +367,7 @@ class Magi2Pipeline:
     def _encode_ref_audios(self, audios: list[str], own_track: list[bool]) -> list[torch.Tensor]:
         if not audios:
             return []
-        if getattr(self, "_offload_non_dit", False) and self.audio_device.type == "npu":
+        if getattr(self, "_offload_non_dit", False) and self.audio_device.type == "cuda":
             self.audio_vae.to(self.audio_device)
         try:
             return [
@@ -375,9 +375,9 @@ class Magi2Pipeline:
                 for path, own in zip(audios, own_track)
             ]
         finally:
-            if getattr(self, "_offload_non_dit", False) and self.audio_device.type == "npu":
+            if getattr(self, "_offload_non_dit", False) and self.audio_device.type == "cuda":
                 self.audio_vae.to(torch.device("cpu"))
-                torch.npu.empty_cache()
+                torch.cuda.empty_cache()
 
     def _turbo_for_window(self):
         if self.turbo_vae is None:
@@ -399,7 +399,7 @@ class Magi2Pipeline:
             finally:
                 if self._offload_non_dit:
                     self.turbo_vae.cpu()
-                    torch.npu.empty_cache()
+                    torch.cuda.empty_cache()
         else:
             video = self._wan_vae().decode(latent[None].to(self.video_device, torch.float32))[0]
         chunks = []
@@ -454,8 +454,8 @@ class Magi2Pipeline:
             with _host_threads():
                 cond = self._encode_conditions(request, width, height, pre_text=pre_text)
         cond = parallel.broadcast_object(cond)
-        if dev.type == "npu":
-            torch.npu.synchronize()
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
         t_enc = time.perf_counter() - t_enc0
 
         def to(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -491,8 +491,8 @@ class Magi2Pipeline:
             audio_shift=ec.audio_shift,
             sr_start=request.sr_start,
         )
-        if dev.type == "npu":
-            torch.npu.synchronize()
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
         t_den = time.perf_counter() - t_den0
         opt_trace = list(getattr(seq, "optimization_trace", []))
         handoff = seq.handoff
@@ -501,8 +501,8 @@ class Magi2Pipeline:
         del seq
         print_mem_info_rank_0("[magi2] denoising done")
 
-        if dev.type == "npu":
-            torch.npu.empty_cache()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
         t_vvae0 = time.perf_counter()
         frames = None
         try:
@@ -511,27 +511,27 @@ class Magi2Pipeline:
                 from inference.model.parallel_decode import decode_turbo_parallel
 
                 frames = decode_turbo_parallel(self._turbo_for_window, video, tail_frames(request.fps))
-            if dev.type == "npu":
-                torch.npu.synchronize()
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
         finally:
             if self._offload_non_dit and self.turbo_vae is not None:
                 self.turbo_vae.cpu()
-                torch.npu.empty_cache()
+                torch.cuda.empty_cache()
         t_vvae = time.perf_counter() - t_vvae0
         if not parallel.is_main():
             return None
         with _host_threads():
             t_avae0 = time.perf_counter()
-            if self._offload_non_dit and self.audio_device.type == "npu":
+            if self._offload_non_dit and self.audio_device.type == "cuda":
                 self.audio_vae.to(self.audio_device)
             try:
                 waveform = self._decode_audio(audio)
-                if dev.type == "npu":
-                    torch.npu.synchronize()
+                if dev.type == "cuda":
+                    torch.cuda.synchronize()
             finally:
-                if self._offload_non_dit and self.audio_device.type == "npu":
+                if self._offload_non_dit and self.audio_device.type == "cuda":
                     self.audio_vae.to(torch.device("cpu"))
-                    torch.npu.empty_cache()
+                    torch.cuda.empty_cache()
             t_avae = time.perf_counter() - t_avae0
             if sr_path is not None:
                 from .sr_bundle import save_wan
@@ -543,8 +543,8 @@ class Magi2Pipeline:
             if frames is None:
                 t_vvae0 = time.perf_counter()
                 frames = self._decode_video(video, tail_frames(request.fps))
-                if dev.type == "npu":
-                    torch.npu.synchronize()
+                if dev.type == "cuda":
+                    torch.cuda.synchronize()
                 t_vvae = time.perf_counter() - t_vvae0
             self.last_timings = {
                 **handoff,

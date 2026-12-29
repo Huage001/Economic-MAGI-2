@@ -16,7 +16,7 @@
 # The Wan2.2 VAE, from https://github.com/Wan-Video/Wan2.2 (wan/modules/vae2_2.py). Modified by SandAI: the blocks
 # are compiled with torch.compile, encode / decode take one tensor, some names are changed and the training-only
 # code is removed.
-# Modified for Ascend: eager execution, explicit device placement and 2x nearest interpolation.
+# Modified for CUDA: eager execution, explicit device placement and 2x nearest interpolation.
 
 import gc
 
@@ -276,12 +276,10 @@ class AttentionBlock(nn.Module):
         )
 
         # apply attention
-        if x.device.type == "npu":
-            # The Wan attention head is wider than the fused Ascend attention kernel allows.
-            attn = torch.matmul(q, k.transpose(-1, -2)) * (q.shape[-1] ** -0.5)
-            x = torch.matmul(torch.softmax(attn, dim=-1), v)
-        else:
-            x = F.scaled_dot_product_attention(q, k, v)
+        # Wan has a single wide head. SDPA may use the math backend, so limit
+        # its query workspace without changing the key/value receptive field.
+        x = torch.cat([F.scaled_dot_product_attention(part, k, v)
+                       for part in q.split(1024, dim=-2)], dim=-2)
         x = x.squeeze(1).permute(0, 2, 1).reshape(b * t, c, h, w)
 
         # output

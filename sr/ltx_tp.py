@@ -70,7 +70,7 @@ class _ExchangeRMSNorm(nn.Module):
         flat = x.reshape(rows, width)
         if pad:
             flat = F.pad(flat, (0, 0, 0, pad))
-        # Equal splits for HCCL, including short text and audio sequences.
+        # Equal splits for NCCL, including short text and audio sequences.
         n = (rows + pad) // self.size
         send = flat.reshape(self.size, n, width).contiguous()
         recv = torch.empty_like(send)

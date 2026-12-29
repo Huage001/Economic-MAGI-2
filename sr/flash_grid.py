@@ -258,8 +258,8 @@ def compute_tile(net, video, tiles, index, folder, *, latent_only=False, seed=0)
         tmp.unlink(missing_ok=True)
     info = dict(index=index, roi=[tile.top,tile.bottom,tile.left,tile.right], steps=steps,
                 frames=4*steps-3, latent_only=latent_only, total_s=round(time.perf_counter()-begin, 3))
-    if device.type == "npu":
-        info["peak_gib"] = round(torch.npu.max_memory_allocated(device)/2**30, 3)
+    if device.type == "cuda":
+        info["peak_gib"] = round(torch.cuda.max_memory_allocated(device)/2**30, 3)
     return info
 
 

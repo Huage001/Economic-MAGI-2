@@ -1,10 +1,7 @@
-"""Dynamic, symmetric W8A8 for MAGI-2's routed FFNs on Ascend 910B.
+"""Dynamic W8A8 for MAGI-2's routed FFNs on CUDA.
 
-Follows the INT8 recipe of vLLM Ascend's llm-compressor example. MAGI stores
-experts as 3D parameters rather than nn.Linear modules, so we quantize their
-output rows explicitly after slicing off the rank's heads. Routing, attention
-sinks, clamps, the SwiGLU7 function and the weighted sum stay in floating point.
-No llm-compressor, vLLM runtime, or calibration dataset is required.
+Expert parameters are quantized after slicing off this rank's heads. Routing,
+SwiGLU7 and weighted reductions remain in floating point.
 """
 
 from __future__ import annotations
@@ -18,6 +15,7 @@ from typing import Callable, NamedTuple
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+from .cuda_quant import grouped_linear
 from .moe_route import group_slices
 
 
@@ -31,17 +29,19 @@ def quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """2D inputs, dynamic symmetric rowwise INT8 and FP32 dequantization multipliers."""
     if x.ndim != 2 or not x.is_floating_point():
         raise ValueError("W8A8 needs a floating point matrix")
-    if x.device.type == "npu" and x.numel():
-        import torch_npu
-
-        if x.dtype not in (torch.float16, torch.bfloat16):
-            x = x.bfloat16()
-        q, s = torch_npu.npu_dynamic_quant(x.contiguous(), dst_type=torch.int8)
-        return q, s.float().view(-1)
-    rows = x.float()
-    scale = rows.abs().amax(-1) / 127.0
-    scale = torch.where(scale == 0, 1.0, scale)
-    return (rows / scale[:, None]).round().clamp_(-127, 127).to(torch.int8), scale
+    q = torch.empty(x.shape, device=x.device, dtype=torch.int8)
+    scales = torch.empty(x.size(0), device=x.device, dtype=torch.float32)
+    # Bound FP32 scratch when projecting all tokens of a long clip.
+    batch = max(1, (8 << 20) // max(1, x.size(1)))
+    for start in range(0, x.size(0), batch):
+        region = slice(start, start + batch)
+        rows = x[region].to(torch.float32, copy=True)
+        scale = rows.abs().amax(-1).div_(127.0)
+        scale.masked_fill_(scale == 0, 1.0)
+        scales[region].copy_(scale)
+        q[region].copy_(rows.div_(scale[:, None]).round_().clamp_(-127, 127))
+        del rows
+    return q, scales
 
 
 @torch.no_grad()
@@ -141,24 +141,19 @@ def quantize_module(layer: torch.nn.Module, device: torch.device) -> None:
 
 
 def stage_head(module, span: slice, device: torch.device, *, nz: bool = False) -> tuple[Weight, Weight]:
-    """Copy one head's packed int8 weights and scales to the compute device (optionally FRACTAL_NZ for resident heads)."""
-    use_nz = nz and torch.device(device).type == "npu" and os.getenv("MAGI2_MOE_RESIDENT_NZ", "1") == "1"
+    """Stage one head in [E,K,N] order. The legacy nz keyword is accepted for callers."""
     weights = []
     for name in ("W_gate_up", "W_down"):
         q = getattr(module, name)[span].transpose(1, 2)
         if not q.is_contiguous():
             q = q.contiguous()
         q_dev = q.to(device)
-        if use_nz:
-            import torch_npu
-            q_dev = torch_npu.npu_format_cast(q_dev, 29)
         scale = getattr(module, name + "_scale")[span].to(device=device, dtype=torch.bfloat16)
         weights.append(Weight(q_dev, scale))
     return tuple(weights)
 
 
 def _max_groups() -> int:
-    # CANN 9.0.1 natively handles 256 expert groups in a single GMM (eliminating 128-split CPU sync).
     return max(1, int(os.getenv("MAGI2_GMM_MAX_GROUPS", "256")))
 
 
@@ -167,51 +162,10 @@ def _project_q(
     sx: torch.Tensor,
     w: Weight,
     counts: torch.Tensor,
-    ends: torch.Tensor | None,
+    grouped: bool,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """INT8 x INT8 accumulation from pre-quantized rows and FP32 per-token scales."""
-    npu = q.device.type == "npu"
-    if npu and ends is not None:
-        import torch_npu
-
-        return torch_npu.npu_grouped_matmul(
-            [q],
-            [w.q],
-            scale=[w.scale],
-            per_token_scale=[sx],
-            group_list=ends,
-            group_type=0,
-            split_item=3,
-            output_dtype=out_dtype,
-        )[0]
-    out = q.new_empty((q.shape[0], w.q.shape[2]), dtype=out_dtype)
-    offset = 0
-    for expert, size in enumerate(counts.tolist()):
-        if not size:
-            continue
-        rows = slice(offset, offset + size)
-        if npu:
-            import torch_npu
-
-            out[rows] = torch_npu.npu_quant_matmul(
-                q[rows],
-                w.q[expert],
-                w.scale[expert],
-                pertoken_scale=sx[rows],
-                output_dtype=out_dtype,
-            )
-        else:
-            acc = q[rows].int() @ w.q[expert].int()
-            out[rows] = (acc.float() * sx[rows, None] * w.scale[expert].float()).to(out_dtype)
-        offset += size
-    return out
-
-
-def _project(x: torch.Tensor, w: Weight, counts: torch.Tensor, ends: torch.Tensor | None) -> torch.Tensor:
-    """INT8 x INT8 accumulation, with per-token and per-output scales."""
-    q, sx = quantize_rows(x)
-    return _project_q(q, sx, w, counts, ends, out_dtype=x.dtype)
+    return grouped_linear(q, w.q, counts, sx=sx, sw=w.scale, dtype=out_dtype, grouped=grouped)
 
 
 def w8a8_ffn(
@@ -227,27 +181,11 @@ def w8a8_ffn(
     """Expert-sorted rows. Quantize twice, including after the clamped SwiGLU7."""
     if inputs.numel() == 0:
         return torch.empty_like(inputs)
-    limit = _max_groups()
-    if grouped and inputs.device.type == "npu" and counts.numel() > limit:
-        out = torch.empty_like(inputs)
-        for g, rows in group_slices(counts, inputs.size(0), limit=limit):
-            out[rows] = w8a8_ffn(
-                inputs[rows],
-                counts[g],
-                Weight(gate_up.q[g], gate_up.scale[g]),
-                Weight(down.q[g], down.scale[g]),
-                swiglu7,
-                grouped=True,
-                pre_down_transform=pre_down_transform,
-            )
-        return out
-    ends = counts.cumsum(0).to(inputs.device) if grouped and inputs.device.type == "npu" else None
-    hidden = swiglu7(_project(inputs, gate_up, counts, ends))
-    if hidden.dtype != inputs.dtype:
-        hidden = hidden.to(inputs.dtype)
-    if pre_down_transform is not None:
-        hidden = pre_down_transform(hidden)
-    return _project(hidden, down, counts, ends)
+    q, sx = quantize_rows(inputs)
+    return w8a8_ffn_quantized(
+        q, sx, counts, gate_up, down, swiglu7, grouped=grouped, out_dtype=inputs.dtype,
+        pre_down_transform=pre_down_transform,
+    )
 
 
 def w8a8_ffn_quantized(
@@ -266,7 +204,7 @@ def w8a8_ffn_quantized(
     if q_inputs.numel() == 0:
         return q_inputs.new_empty((0, down.q.shape[2]), dtype=out_dtype)
     limit = _max_groups()
-    if grouped and q_inputs.device.type == "npu" and counts.numel() > limit:
+    if grouped and q_inputs.device.type == "cuda" and counts.numel() > limit:
         out = q_inputs.new_empty((q_inputs.shape[0], down.q.shape[2]), dtype=out_dtype)
         for g, rows in group_slices(counts, q_inputs.size(0), limit=limit):
             out[rows] = w8a8_ffn_quantized(
@@ -281,10 +219,11 @@ def w8a8_ffn_quantized(
                 pre_down_transform=pre_down_transform,
             )
         return out
-    ends = counts.cumsum(0).to(q_inputs.device) if grouped and q_inputs.device.type == "npu" else None
-    hidden = swiglu7(_project_q(q_inputs, sx_inputs, gate_up, counts, ends, out_dtype=out_dtype))
+    hidden = swiglu7(_project_q(q_inputs, sx_inputs, gate_up, counts, grouped, out_dtype=out_dtype))
     if hidden.dtype != out_dtype:
         hidden = hidden.to(out_dtype)
     if pre_down_transform is not None:
         hidden = pre_down_transform(hidden)
-    return _project(hidden, down, counts, ends)
+    q_hidden, sx_hidden = quantize_rows(hidden)
+    del hidden
+    return _project_q(q_hidden, sx_hidden, down, counts, grouped, out_dtype=out_dtype)

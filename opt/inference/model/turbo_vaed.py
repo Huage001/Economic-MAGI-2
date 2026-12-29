@@ -18,7 +18,7 @@
 # from diffusers' autoencoder_kl_ltx.py), with WanUpsample / WanResample from diffusers' autoencoder_kl_wan.py and
 # RMSNorm from diffusers. Modified by SandAI: decoder only, for the latents of the Wan2.2 VAE, decoded in
 # overlapping temporal windows.
-# Modified for Ascend: use the supplied device and plain nearest interpolation for integer 2x upsampling.
+# Modified for CUDA: use the supplied device and plain nearest interpolation for integer 2x upsampling.
 
 from typing import Optional, Tuple, Union
 

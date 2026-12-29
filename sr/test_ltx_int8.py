@@ -1,4 +1,4 @@
-"""Run python test_ltx_int8.py. LTX_TEST_NPU=npu:0 enables the Ascend parity test."""
+"""Run python test_ltx_int8.py. LTX_TEST_CUDA=cuda:0 enables the CUDA parity test."""
 
 import json
 import os
@@ -11,6 +11,8 @@ import torch
 from torch import nn
 from safetensors.torch import save_file
 
+from ltx_stage import enable_eager_compat
+enable_eager_compat()
 from ltx_core.loader.sd_ops import SDOps
 from ltx_core.model.transformer.attention import Attention
 from ltx_int8 import ConvRotBuilder, Int8ConvRotLinear, SimpleBuilder, prepare_prompt_encoder
@@ -86,6 +88,16 @@ class Int8Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid INT8 scale"):
             self.build()
 
+    def test_exact_w8a8_fallback(self):
+        from ltx_int8 import _chunked_int_mm
+        q = torch.randint(-127, 128, (9, 4099), dtype=torch.int8)
+        w = torch.randint(-127, 128, (4099, 7), dtype=torch.int8)
+        q[0].fill_(127)
+        w[:, 0].fill_(127)
+        ref = q.int() @ w.int()
+        self.assertGreater(ref[0, 0].item(), 2**24)
+        self.assertTrue(torch.equal(_chunked_int_mm(q, w), ref))
+
     def test_prompt_connectors_and_split_projection(self):
         state = TinyPrompt.from_metadata({}).state_dict()
         for name in ("video_connector.to_q", "audio_connector"):
@@ -108,13 +120,12 @@ class Int8Tests(unittest.TestCase):
         self.assertEqual(model.feature_extractor.weight.dtype, torch.bfloat16)
         self.assertEqual(model.audio_connector(torch.ones(8, dtype=torch.bfloat16)).shape, (8,))
 
-    @unittest.skipUnless(os.environ.get("LTX_TEST_NPU"), "set LTX_TEST_NPU=npu:0 for hardware parity")
+    @unittest.skipUnless(os.environ.get("LTX_TEST_CUDA"), "set LTX_TEST_CUDA=cuda:0 for hardware parity")
     @torch.inference_mode()
-    def test_npu_parity(self):
-        import torch_npu
+    def test_cuda_parity(self):
 
-        device = torch.device(os.environ["LTX_TEST_NPU"])
-        torch_npu.npu.set_device(device)
+        device = torch.device(os.environ["LTX_TEST_CUDA"])
+        torch.cuda.set_device(device)
         x = torch.randn(2, 19, 512, dtype=torch.bfloat16)
         x[0, 0].zero_()
         layer = Int8ConvRotLinear(nn.Linear(512, 256), {
@@ -128,7 +139,7 @@ class Int8Tests(unittest.TestCase):
         reference = layer(x).float()
         actual = layer.to(device)(x.to(device)).cpu().float()
         rel = float((actual - reference).norm() / reference.norm())
-        print(f"[LTX] NPU W8A8 ConvRot relative L2 {rel:.6f}")
+        print(f"[LTX] GPU W8A8 ConvRot relative L2 {rel:.6f}")
         self.assertLess(rel, 0.02)
 
 

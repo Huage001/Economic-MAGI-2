@@ -15,18 +15,14 @@ DIT_FILE = "diffusion_pytorch_model_streaming_dmd.safetensors"
 
 
 def resolve_device(device):
-    if str(device).startswith("npu"):
-        import torch_npu  # noqa: F401
     dev = torch.device(device)
-    if dev.type not in ("cpu", "cuda", "npu"):
-        raise ValueError("device must be npu:N, cuda:N or cpu")
+    if dev.type not in ("cpu", "cuda"):
+        raise ValueError("device must be cuda:N or cpu")
     if dev.type != "cpu":
         backend = getattr(torch, dev.type)
         if dev.index is None:
             dev = torch.device(dev.type, backend.current_device())
         backend.set_device(dev)
-        if dev.type == 'npu':
-            backend.set_compile_mode(jit_compile=False)
     return dev
 
 
@@ -47,7 +43,7 @@ class WanFlashVSR:
     """Load once. Each call starts fresh self-attention and decoder caches."""
 
     @torch.no_grad()
-    def __init__(self, device="npu:0", weights=WEIGHTS):
+    def __init__(self, device="cuda:0", weights=WEIGHTS):
         self.device = resolve_device(device)
         self.dtype = torch.float32 if self.device.type == "cpu" else torch.bfloat16
         root = Path(weights)

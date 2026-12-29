@@ -13,7 +13,7 @@ import torch
 
 def load_sampler():
     # Keep the actual pipeline source, shifts, attention plan, TeaCache and SR
-    # parser. Isolate imports of the NPU models, I/O and distributed runtime.
+    # parser. Isolate imports of the GPU models, I/O and distributed runtime.
     opt = Path(__file__).resolve().parents[1] / "opt"
     spec = spec_from_file_location("inference.pipeline._cpu_sampler", opt / "inference/pipeline/pipeline.py")
     mod = module_from_spec(spec)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +33,51 @@ def _rotation(size, device, dtype):
     return (h / size**0.5).to(device=device, dtype=dtype)
 
 
+def _dynamic_quant(x, peak=None):
+    """One symmetric activation scale per token, including all TP channels."""
+    if peak is None:
+        peak = x.abs().amax(-1, keepdim=True)
+    scale = peak.float().clamp_min(1e-20).div_(127.0)
+    # Do not mutate the caller's tensor when it is already FP32.
+    q = (x.float() / scale).round_().clamp_(-127, 127).to(torch.int8)
+    return q.contiguous(), scale
+
+
+def _chunked_int_mm(q, w):
+    # Each slice has an exact integer sum below 2**24. INT32 accumulation
+    # between slices keeps long FFN reductions exact, even above this bound.
+    acc = torch.zeros((len(q), w.size(1)), device=q.device, dtype=torch.int32)
+    with torch.autocast(q.device.type, enabled=False):
+        for a, b in zip(q.split(512, dim=1), w.split(512, dim=0)):
+            acc.add_((a.float() @ b.float()).int())
+    return acc
+
+
+def _int_mm(q, w):
+    """INT8 [M,K] @ [K,N] -> INT32. Small gates and tail rows are padded locally."""
+    if q.device.type == "cpu":
+        return q.int() @ w.int()
+    if q.device.type != "cuda":
+        raise ValueError(f"Unsupported W8A8 device {q.device}")
+    if hasattr(torch, "_int_mm") and os.getenv("LTX_INT8_MM", "1") != "0":
+        m, k = q.shape
+        n = w.shape[1]
+        # Align to tensor-core dimensions and handle M<=16 on older builds.
+        pm, pk, pn = max(32, (m+15)//16*16)-m, (-k)%16, (-n)%16
+        a = torch.nn.functional.pad(q, (0, pk, 0, pm)) if pm or pk else q
+        b = torch.nn.functional.pad(w, (0, pn, 0, pk)) if pn or pk else w
+        try:
+            return torch._int_mm(a, b)[:m, :n].contiguous()
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except (NotImplementedError, RuntimeError) as exc:
+            if not any(word in str(exc).lower() for word in ("support", "cublas_status_invalid_value", "not implemented")):
+                raise
+            warnings.warn("CUDA INT8 GEMM unavailable, using chunked FP32 products with INT32 accumulation",
+                          RuntimeWarning, stacklevel=2)
+    return _chunked_int_mm(q, w)
+
+
 class Int8ConvRotLinear(nn.Module):
     """INT8 weights in checkpoint order and one FP32 scale per output channel."""
 
@@ -50,64 +96,42 @@ class Int8ConvRotLinear(nn.Module):
         self.register_buffer("weight", torch.empty_like(linear.weight, device="meta", dtype=torch.int8))
         self.register_buffer("weight_scale", torch.empty(self.out_features, device="meta", dtype=torch.float32))
         self.bias = linear.bias
-        # NPU pre-packed [K, N] contiguous / FRACTAL_NZ weight & BF16 scale cache (zero extra HBM when built via ConvRotBuilder).
         self._weight_kn_packed = False
-        self._scale_bf16 = None
-        self._lazy_w_kn = None
 
-    def pack_npu_(self, *, use_nz: bool = True) -> None:
-        """Convert NPU weight [N, K] -> contiguous [K, N] (optionally FRACTAL_NZ) in-place & cache BF16 scale."""
-        if self.weight.device.type != "npu":
-            return
-        if not self._weight_kn_packed:
-            w_kn = self.weight.t().contiguous()
-            if use_nz and self.in_features % 32 == 0 and self.out_features % 16 == 0:
-                import torch_npu
-                w_kn = torch_npu.npu_format_cast(w_kn, 29)
-            self._buffers["weight"] = w_kn
+    def pack_cuda_(self):
+        """Keep a single contiguous [K,N] INT8 copy for GEMM and NCCL."""
+        if self.weight.is_cuda and not self._weight_kn_packed:
+            self._buffers["weight"] = self.weight.t().contiguous()
             self._weight_kn_packed = True
-            self._lazy_w_kn = None
-        if self.weight_scale.device.type == "npu":
-            self._scale_bf16 = self.weight_scale.to(torch.bfloat16).contiguous()
+
+    def pack_npu_(self, *, use_nz=False):
+        """Compatibility for older callers. CUDA always uses a dense matrix."""
+        self.pack_cuda_()
+
+    def _weight_kn(self):
+        return self.weight if self._weight_kn_packed else self.weight.t()
+
+    def _rotate(self, x):
+        if not self.group_size:
+            return x
+        h = _rotation(self.group_size, x.device, x.dtype)
+        return (x.reshape(-1, self.group_size) @ h).reshape(-1, self.in_features)
+
+    def _dequant(self, acc, scale, dtype):
+        y = acc.float().mul_(scale).mul_(self.weight_scale).to(dtype)
+        return y if self.bias is None else y + self.bias
 
     def _project(self, x):
-        if self.group_size:
-            h = _rotation(self.group_size, x.device, x.dtype)
-            x = (x.reshape(-1, self.group_size) @ h).reshape(-1, self.in_features)
-        if x.device.type == "npu":
-            import torch_npu
-
-            if self._weight_kn_packed:
-                w_kn = self.weight
-            else:
-                if self._lazy_w_kn is None or self._lazy_w_kn.device != x.device:
-                    self._lazy_w_kn = self.weight.t().contiguous()
-                w_kn = self._lazy_w_kn
-            w_scale = (
-                self._scale_bf16
-                if (self._scale_bf16 is not None and x.dtype == torch.bfloat16 and self._scale_bf16.device == x.device)
-                else (self.weight_scale.to(torch.bfloat16) if x.dtype == torch.bfloat16 else self.weight_scale)
-            )
-            q, scale = torch_npu.npu_dynamic_quant(x.contiguous(), dst_type=torch.int8)
-            y = torch_npu.npu_quant_matmul(
-                q, w_kn, w_scale,
-                pertoken_scale=scale.reshape(-1), output_dtype=x.dtype,
-            )
-        elif x.device.type == "cpu":
-            # Small reference models and parity tests only.
-            scale = x.float().abs().amax(1, keepdim=True).clamp_min(1e-20) / 127
-            q = (x.float() / scale).round().clamp_(-127, 127).int()
-            w_t = self.weight.int() if self._weight_kn_packed else self.weight.int().t()
-            y = ((q @ w_t).float() * scale * self.weight_scale).to(x.dtype)
-        else:
-            raise ValueError(f"Unsupported W8A8 device {x.device}")
-        return y if self.bias is None else y + self.bias
+        q, scale = _dynamic_quant(self._rotate(x))
+        return self._dequant(_int_mm(q, self._weight_kn()), scale, x.dtype)
 
     def forward(self, x):
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected input width {self.in_features}, got {x.shape[-1]}")
         rows = x.reshape(-1, self.in_features)
-        chunk = int(os.getenv("LTX_INT8_CHUNK", "32768" if x.device.type == "npu" else "8192"))
+        chunk = int(os.getenv("LTX_INT8_CHUNK", "4096" if x.is_cuda else "8192"))
+        if chunk < 1:
+            raise ValueError("LTX_INT8_CHUNK must be positive")
         # Bound the rotated BF16 and dynamic INT8 temporaries for large video FFNs.
         if 0 < len(rows) <= chunk:
             y = self._project(rows)
@@ -179,8 +203,8 @@ class ConvRotBuilder(SimpleBuilder):
             raise ValueError("Use distilled ConvRot weights without extra LoRAs or shared storage")
         device = torch.device(device or "cpu")
         dtype = dtype or self.compute_dtype
-        if device.type == "npu" and dtype != torch.bfloat16:
-            raise ValueError("The Ascend LTX W8A8 stage expects torch.bfloat16")
+        if device.type == "cuda" and dtype != torch.bfloat16:
+            raise ValueError("The CUDA LTX W8A8 stage expects torch.bfloat16")
         with CheckpointReader.open(self.paths) as reader:
             meta = reader.read_checkpoint_metadata()
             model = create_shell(self.configurator, meta, self.module_ops).shell.requires_grad_(False)
@@ -226,16 +250,15 @@ class ConvRotBuilder(SimpleBuilder):
         del state  # Let prepack release the unpacked weights one linear at a time.
         materialize_nonpersistent_buffers(model, device)
         validate_bound_model(model)
-        prepack = device.type == "npu" and os.getenv("LTX_INT8_PREPACK", "1") == "1"
-        use_nz = prepack and os.getenv("LTX_INT8_NZ", "1") == "1"
+        prepack = device.type == "cuda" and os.getenv("LTX_INT8_PREPACK", "1") == "1"
         if prepack:
             for mod in model.modules():
                 if isinstance(mod, Int8ConvRotLinear):
-                    mod.pack_npu_(use_nz=use_nz)
-            torch.npu.empty_cache()
+                    mod.pack_cuda_()
+            torch.cuda.empty_cache()
         print(
             f"[LTX] {type(model).__name__} on {device}, {count} W8A8 linears, {rotated} ConvRot"
-            f" (prepack={prepack}, nz={use_nz})",
+            f" (prepack={prepack})",
             flush=True,
         )
         return model.eval()
@@ -247,7 +270,8 @@ def make_stage(transformer_path, dtype, device):
 
     builder = ConvRotBuilder(
         LTXModelConfigurator, (Path(transformer_path),), (LTXV_MODEL_COMFY_RENAMING_MAP,),
-        compute_dtype=dtype, tensor_parallel=os.getenv("LTX_PARALLEL", "sp").lower() == "tp",
+        compute_dtype=dtype, tensor_parallel=(os.getenv("LTX_PARALLEL", "sp").lower() == "tp"
+                         and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1),
     )
     return DiffusionStage(builder, dtype, torch.device(device))
 

@@ -1,9 +1,8 @@
 """Compare TP projections against a complete layer on identical inputs.
 
-From MAGI-2 after sourcing env.sh and sr/ltx_env.sh:
-  torchrun --standalone --nproc_per_node=8 test_tp_linear.py --device npu --checkpoint auto
-From the local workspace:
-  torchrun --standalone --nproc_per_node=2 work/test_tp_linear.py --device cpu
+From MAGI-2 after sourcing env.sh and sr/ltx_env.sh
+  torchrun --standalone --nproc_per_node=8 sr/test_tp_linear.py --device cuda --checkpoint auto
+  torchrun --standalone --nproc_per_node=2 sr/test_tp_linear.py --device cpu
 """
 
 import argparse
@@ -17,14 +16,7 @@ import torch.distributed as dist
 from torch import nn
 
 HERE = Path(__file__).resolve().parent
-for sr in (HERE, HERE / "live30207/sr", HERE / "sr"):
-    if (sr / "ltx_tp_linear.py").is_file():
-        sys.path.insert(0, str(sr))
-    core = sr / "vendor/ltx/packages/ltx-core/src"
-    if (core / "ltx_core/__init__.py").is_file():
-        sys.path.append(str(core))
-if (HERE / "encoder-deps/einops").is_dir():
-    sys.path.append(str(HERE / "encoder-deps"))
+sys.path.append(str(HERE / "vendor/ltx/packages/ltx-core/src"))
 if not hasattr(torch.compiler, "nested_compile_region"):
     torch.compiler.nested_compile_region = lambda fn: fn
 
@@ -38,6 +30,7 @@ def random_layers(ws, dtype):
         ("float", 0, 4, True, column),
         ("float", 0, 64, True, row),
         ("int8", 256, 4, True, column),
+        ("int8", 256, 4, False, column),
         ("int8", 256, 8, False, column),
         ("int8", 256, 64, True, column),
         ("int8", 256, 64, True, row),
@@ -105,9 +98,9 @@ def compare(name, state, cfg, direction, device, dtype, tokens, group):
         local[key] = value.contiguous().to(device)
     shard.load_state_dict(local, assign=True)
     full.load_state_dict({key: value.to(device) for key, value in state.items()}, assign=True)
-    if cfg is not None and device.type == "npu" and os.getenv("LTX_INT8_PREPACK", "1") == "1":
+    if cfg is not None and device.type == "cuda" and os.getenv("LTX_INT8_PREPACK", "1") == "1":
         for layer in (shard, full):
-            layer.pack_npu_(use_nz=os.getenv("LTX_INT8_NZ", "1") == "1")
+            layer.pack_cuda_()
     x = torch.randn(1, tokens, k)
     x[:, 0] = 0
     # Different shards own the largest activations in different rows.
@@ -130,28 +123,27 @@ def compare(name, state, cfg, direction, device, dtype, tokens, group):
     rel, peak, zero = metrics.cpu().tolist()
     if rank == 0:
         print(f"{name} {direction.__name__} TP{ws} rel_L2={rel:.7g} max_abs={peak:.7g} zero_row={zero:.7g}", flush=True)
-    if not rel < (0.02 if device.type == "npu" else 2e-6) or zero != 0:
+    if not rel < (0.02 if device.type == "cuda" else 2e-6) or zero != 0:
         raise AssertionError(f"{name} {direction.__name__} parity failed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "npu"), default="cpu")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--tokens", type=int, default=35)
     parser.add_argument("--checkpoint", help="Comfy LTX-2.5 INT8 safetensors path, or auto for sr/models.py")
     args = parser.parse_args()
     if args.tokens < 2 or int(os.getenv("WORLD_SIZE", "1")) < 2:
         parser.error("Use torchrun with at least two ranks and two tokens")
     torch.set_num_threads(1)
-    if args.device == "npu":
-        import torch_npu  # noqa: F401
+    if args.device == "cuda":
         index = int(os.environ["LOCAL_RANK"])
-        torch.npu.set_device(index)
-        device, dtype = torch.device("npu", index), torch.bfloat16
+        torch.cuda.set_device(index)
+        device, dtype = torch.device("cuda", index), torch.bfloat16
     else:
         device, dtype = torch.device("cpu"), torch.float32
     torch.manual_seed(42)
-    dist.init_process_group("hccl" if args.device == "npu" else "gloo")
+    dist.init_process_group("nccl" if args.device == "cuda" else "gloo")
     try:
         group = dist.group.WORLD
         for layer in random_layers(dist.get_world_size(), dtype):

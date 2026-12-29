@@ -1,4 +1,4 @@
-# Modified for Ascend NPU and HCCL.
+# Modified for NVIDIA CUDA and NCCL.
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
@@ -16,19 +16,26 @@ import os
 from typing import Any
 
 import torch
-import torch_npu  # noqa: F401
 import torch.distributed as dist
 
 
 def init_distributed() -> torch.device:
-    """Join the torchrun world (if any) and pick this rank's NPU."""
+    """Join the torchrun world (if any) and pick this rank's GPU."""
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    torch.npu.set_device(local_rank)
+    if not torch.cuda.is_available() or local_rank >= torch.cuda.device_count():
+        raise RuntimeError(f"LOCAL_RANK={local_rank} requires a visible NVIDIA GPU")
+    torch.cuda.set_device(local_rank)
+    if torch.cuda.get_device_capability(local_rank)[0] < 8:
+        raise RuntimeError("This BF16 pipeline requires SM80 or newer")
+    if world_size() > 1 and dist.get_backend() != "nccl":
+        raise RuntimeError("MAGI expects an NCCL process group for CUDA workers")
     if "WORLD_SIZE" in os.environ and not dist.is_initialized():
+        if not dist.is_nccl_available():
+            raise RuntimeError("Install the Linux CUDA PyTorch build with NCCL support")
         from datetime import timedelta
 
-        dist.init_process_group(backend="hccl", timeout=timedelta(minutes=45))
-    return torch.device("npu", local_rank)
+        dist.init_process_group(backend="nccl", timeout=timedelta(minutes=45))
+    return torch.device("cuda", local_rank)
 
 
 def world_size() -> int:
@@ -53,7 +60,7 @@ def broadcast_object(obj: Any) -> Any:
     if world_size() == 1:
         return obj
     box = [obj]
-    dist.broadcast_object_list(box, src=0, device=torch.device("npu", torch.npu.current_device()))
+    dist.broadcast_object_list(box, src=0, device=torch.device("cuda", torch.cuda.current_device()))
     return box[0]
 
 
@@ -143,7 +150,7 @@ def gather_kv(k: torch.Tensor, v: torch.Tensor):
 
 
 def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
-    """Non-blocking KV All-Gather so HCCL overlaps with Q-Norm, Q-RoPE, and gate projection.
+    """Non-blocking KV All-Gather so NCCL overlaps with Q-Norm, Q-RoPE, and gate projection.
 
     Returns a zero-argument ``finish()`` callable yielding ``(k_global, v_global)``.
     Default keeps BF16 (exact, zero quantization error, faster on 448x256/896x512).
@@ -154,10 +161,11 @@ def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
     ws = world_size()
     if ws == 1:
         return lambda: (k, v)
-    if k.device.type == "npu" and os.getenv("MAGI2_KV_COMM_INT8", "0") == "1":
+    if k.device.type == "cuda" and os.getenv("MAGI2_KV_COMM_INT8", "0") == "1":
         rows, g, d = k.shape
         packed = torch.stack((k, v), dim=1).contiguous()
-        q_kv, s_kv = torch_npu.npu_dynamic_quant(packed.view(-1, d), dst_type=torch.int8)
+        from inference.model.w8a8_moe import quantize_rows
+        q_kv, s_kv = quantize_rows(packed.view(-1, d))
         q_kv = q_kv.view(rows, 2, g, d).contiguous()
         s_kv = s_kv.float().view(rows, 2, g).contiguous()
         q_all = q_kv.new_empty(ws * rows, 2, g, d)
@@ -168,7 +176,7 @@ def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
         def finish_int8():
             w_q.wait()
             w_s.wait()
-            deq = (q_all.to(k.dtype) * s_all.to(k.dtype).unsqueeze(-1))
+            deq = (q_all.float() * s_all.unsqueeze(-1)).to(k.dtype)
             return deq.unbind(1)
 
         return finish_int8
@@ -181,7 +189,7 @@ def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
     work = dist.all_gather_into_tensor(gathered, packed, async_op=True)
 
     def finish():
-        # Keep packed and gathered buffers live until the stream has waited for HCCL.
+        # Keep packed and gathered buffers live until the stream has waited for NCCL.
         work.wait()
         return gathered.unbind(1)
 
@@ -209,7 +217,7 @@ def _exchange(send, unpack):
     work = dist.all_to_all_single(recv, send, async_op=True)
 
     def finish():
-        # Keep both buffers live until the consuming stream has waited for HCCL.
+        # Keep both buffers live until the consuming stream has waited for NCCL.
         work.wait()
         return unpack(recv, send)
 

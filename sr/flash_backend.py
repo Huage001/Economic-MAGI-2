@@ -40,7 +40,8 @@ def _phase(sr, stage, fn, report=lambda _: None):
     except Exception as exc:
         error = f"rank {sr.rank} {type(exc).__name__}: {exc}"
     reports = [None] * sr.ws
-    dist.all_gather_object(reports, (error, info), group=sr.ctrl)
+    with torch.inference_mode(False):
+        dist.all_gather_object(reports, (error, info), group=sr.ctrl)
     errors = [err for err, _ in reports if err]
     if errors:
         raise RuntimeError(f"Wan2.1 {stage}: " + " | ".join(errors))
@@ -55,7 +56,7 @@ def _activate(sr):
         sr.flash_loads += 1
     else:
         sr.flash_net.dit.to(sr.device)
-    torch.npu.synchronize(sr.device)
+    torch.cuda.synchronize(sr.device)
     return sr.flash_loads
 
 
@@ -108,7 +109,7 @@ def run_flash(sr, job, scale):
     # Preserve the original 7-token short clip in one pass when it fits.
     window = int(os.getenv("WAN21_MAP_TOKENS", "7" if h*w <= 2000 else "5"))
     target = 21 if h*w > 2000 else 17
-    torch.npu.reset_peak_memory_stats(sr.device)
+    torch.cuda.reset_peak_memory_stats(sr.device)
     _, free = _phase(sr, "workspace", lambda: sr.lend_experts(target), float)
     if min(free) < target - 3:
         raise RuntimeError(f"Not enough free HBM for Wan2.1: {min(free):.2f} GiB")
@@ -161,7 +162,7 @@ def run_flash(sr, job, scale):
 
         mux_s = sr.overlap_mux(encode)
         sr.flash_calls += 1
-        _, peak = _phase(sr, "memory", lambda: torch.npu.max_memory_allocated(sr.device), int)
+        _, peak = _phase(sr, "memory", lambda: torch.cuda.max_memory_allocated(sr.device), int)
     if sr.rank:
         return {}
     sr.last = dict(job=str(job), backend="wan21", scale=scale, video=output, source=geo["size"],

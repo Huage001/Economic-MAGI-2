@@ -21,6 +21,7 @@ from ltx_hot import HotModels
 
 
 Pair = namedtuple("Pair", "video audio")
+HAS_LTX = all(find_spec(dep) is not None for dep in ("ltx_pipelines", "torchaudio"))
 SIGMAS = [0.909375, 0.725, 0.421875, 0.0]
 KW = dict(
     fps=12.5,
@@ -279,14 +280,16 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.stub.samples[0].size(-1), 88200)
         self.assertFalse(self.stub.samples[0][..., 87654:].count_nonzero())
 
-    def test_ascend_mask(self):
+    def test_cuda_mask(self):
         mask = torch.tensor([[[[0.0, 0.0, -torch.inf]]]])
-        expected = torch.tensor([False, False, True]).expand(2, 1, 4, 3)
-        self.assertTrue(torch.equal(ltx._npu_mask(mask, 2, 4, 3), expected))
-        self.assertTrue(torch.equal(ltx._npu_mask(mask == 0, 2, 4, 3), expected))
-        self.assertIsNone(ltx._npu_mask(torch.zeros_like(mask), 2, 4, 3))
+        self.assertIs(ltx._cuda_mask(mask, 2, 4, 3), mask)
+        q = torch.randn(2, 4, 16)
+        k, v = torch.randn(2, 2, 3, 16)
+        expected = ltx._cuda_attention(q, k[:, :2], v[:, :2], 2)
+        for bias in (mask, mask == 0, mask.view(1, 3), mask.view(1, 1, 3)):
+            torch.testing.assert_close(ltx._cuda_attention(q, k, v, 2, bias), expected)
         with self.assertRaises(ValueError):
-            ltx._npu_mask(torch.tensor([[0.0, -1.0, -3.0]]), 2, 4, 3)
+            ltx._cuda_mask(mask, 2, 4, 7)
 
     def test_prompt_adapter(self):
         calls = []
@@ -311,7 +314,7 @@ class StageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sigmas"):
                 ltx._joint_refine(None, None, None, None, None, 12.5, s, None)
 
-    @unittest.skipUnless(find_spec("ltx_pipelines") is not None, "optional LTX 1.6.3 integration")
+    @unittest.skipUnless(HAS_LTX, "optional LTX 1.6.3 and torchaudio integration")
     def test_real_ltx_euler_loop(self):
         # Real state creation, patchification, noise, SimpleDenoiser, Euler and unpatchification.
         # Only checkpoint construction and the transformer itself are substituted.
@@ -348,20 +351,19 @@ class StageTests(unittest.TestCase):
                     self.assertIs(result, video)
                     self.assertTrue(torch.equal(generator.get_state(), initial))
 
-    @unittest.skipUnless(find_spec("ltx_pipelines") is not None, "optional LTX 1.6.3 integration")
+    @unittest.skipUnless(HAS_LTX, "optional LTX 1.6.3 and torchaudio integration")
     @torch.inference_mode()
     def test_ltx_audio_affects_video(self):
         # Test actual cross-attention on a one-layer LTX transformer with synthetic weights.
         tag = os.getenv("LTX_SMOKE_DEVICE", "cpu")
-        if tag.startswith("npu"):
-            import torch_npu  # noqa: F401
+        if tag.startswith("cuda"):
 
-            if not os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").isdigit() or torch.npu.device_count() != 1:
+            if torch.cuda.device_count() != 1:
                 self.fail("Expose only one device for this optional test")
-            torch.npu.set_device(0)
-            torch.npu.set_per_process_memory_fraction(0.05, 0)
-            if torch.npu.mem_get_info(0)[0] < 8 * 2**30:
-                self.skipTest("Less than 8 GiB free on selected NPU")
+            torch.cuda.set_device(0)
+            torch.cuda.set_per_process_memory_fraction(0.05, 0)
+            if torch.cuda.mem_get_info(0)[0] < 8 * 2**30:
+                self.skipTest("Less than 8 GiB free on selected GPU")
         api = ltx._api()
         from ltx_core.model.transformer.model import LTXModel, X0Model
         from ltx_core.model.transformer.attention import AttentionOps
@@ -370,7 +372,7 @@ class StageTests(unittest.TestCase):
         dtype = torch.bfloat16
         torch.manual_seed(74)
         stage = api.DiffusionStage.from_checkpoint("unused.safetensors", dtype, device)
-        fused = AttentionOps(ltx._npu_attention, ltx._npu_attention) if device.type == "npu" else None
+        fused = AttentionOps(ltx._cuda_attention, ltx._cuda_attention) if device.type == "cuda" else None
         model = LTXModel(
             num_layers=1,
             num_attention_heads=2,

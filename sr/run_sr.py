@@ -8,6 +8,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -84,20 +86,22 @@ def arguments():
     p.add_argument("--image", type=Path)
     p.add_argument("--context", type=Path, default=CONTEXT, help="Precomputed SoL-H3 conditioning for LTX-2.5")
     p.add_argument(
-        "--npu", type=int, choices=range(8), default=7, help="Physical NPU for mapping and LTX only"
+        "--gpu", "--npu", dest="gpu", default=None, help="GPU ordinal or UUID for standalone mapping or LTX"
     )
     p.add_argument("--map-cpu", action="store_true", help="Use FP32 CPU for the VAE mapping")
     p.add_argument(
         "--workers",
         type=int,
         default=int(os.getenv("SR_WORKERS", "1")),
-        help="Number of NPUs for parallel map/refine (1=single --npu, 4 or 8=distributed HCCL SP)",
+        help="Number of GPUs for parallel map/refine (1=single --gpu, 4 or 8=distributed NCCL SP)",
     )
     p.add_argument("--backend", choices=("ltx", "wan21"), default="ltx")
     p.add_argument("--scale", choices=(2, 4), type=int, default=2)
     add_ltx_options(p)
     args = p.parse_args()
     args.schedule = check_ltx_options(p, args)
+    if args.workers < 1:
+        p.error("--workers must be positive")
     if args.backend == "ltx" and args.scale != 2:
         p.error("LTX supports x2 only")
     if args.backend == "wan21" and args.task not in ("post", "plan"):
@@ -142,42 +146,51 @@ def preflight(phases, context):
     print("PASS required files for", ", ".join(phases), flush=True)
 
 
+def _visible_devices():
+    spec = os.environ.get("CUDA_VISIBLE_DEVICES", os.environ.get("MAGI2_DEVICES"))
+    if spec is None:
+        return None
+    devices = [v.strip() for v in spec.split(",") if v.strip()]
+    if not devices or "-1" in devices:
+        raise SystemExit("No CUDA devices are visible")
+    return devices
+
+
 @contextmanager
 def reserve_card(card):
-    locks = []
-    try:
-        for d in (Path("/cache/songhua/device_locks"), Path("/cache/lr_sr_device_leases_30207"), Path("/cache/lr_sr_device_leases_30533")):
-            path = d / f"npu{card}.lock"
-            if path.is_file():
-                handle = path.open("rb")
-                locks.append(handle)
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    print(f"NPU {card} is reserved", file=sys.stderr)
-                    raise SystemExit(75)
-        status = subprocess.check_output(["npu-smi", "info", "-t", "proc-mem", "-i", str(card)], text=True)
-        if "No process in device." not in status or "Process id:" in status:
-            print(f"NPU {card} busy or idle status unavailable. For an idle 8-card MAGI API use "
-                  "bash sr/run_sr.sh post-idle --job <job_dir> --workers 8", file=sys.stderr)
-            raise SystemExit(75)
+    """Respect the allocation and serialize local users of this SR launcher."""
+    card = str(card)
+    allowed = _visible_devices()
+    if not re.fullmatch(r"(?:[0-9]+|GPU-[A-Za-z0-9-]+|MIG-[A-Za-z0-9/-]+)", card):
+        raise SystemExit(f"Invalid CUDA device {card!r}")
+    if allowed is not None and card not in allowed:
+        raise SystemExit(f"GPU {card} is outside the visible allocation {allowed}")
+    locks = ROOT / "logs" / "sr_gpu_locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (locks / ("gpu-" + card.replace("/", "-") + ".lock")).open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"GPU {card} is already reserved by SR") from None
+        if shutil.which("nvidia-smi") and not card.startswith("MIG-"):
+            status = subprocess.check_output(["nvidia-smi", "-i", card, "--query-compute-apps=pid",
+                                              "--format=csv,noheader,nounits"], text=True)
+            if any(line.strip().isdecimal() for line in status.splitlines()):
+                raise SystemExit(f"GPU {card} is busy. Use the resident service for shared MAGI workers.")
         yield
-    finally:
-        for f in locks:
-            f.close()
 
 
 @contextmanager
 def reserve(card):
+    if card is None:
+        card = (_visible_devices() or ["0"])[0]
     with reserve_card(card):
-        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = str(card)
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(card)
         import torch
-        import torch_npu  # noqa: F401
-
-        if torch.npu.device_count() != 1:
-            raise RuntimeError("Expected one visible NPU")
-        torch.npu.set_device(0)
-        yield torch.device("npu:0")
+        if torch.cuda.device_count() != 1:
+            raise RuntimeError("Expected one visible GPU")
+        torch.cuda.set_device(0)
+        yield torch.device("cuda:0")
 
 
 def map_video(job, device):
@@ -328,13 +341,6 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
 
     schedule = ltx_schedule(ltx_noise, ltx_steps)
     enable_eager_compat()
-    from ltx_core import devices
-
-    # On 910B rotary positions and scheduler calculations should use FP32.
-    original = devices.supports_float64
-    devices.supports_float64 = lambda dev: (
-        False if devices.resolve_device(dev).type == "npu" else original(dev)
-    )
     from ltx_int8 import make_stage
 
     torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))
@@ -457,10 +463,7 @@ def main():
             map_video(job, "cpu")
         elif args.workers > 1:
             env = dict(os.environ)
-            env.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
-            env.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "auto")
-            if "ASCEND_RT_VISIBLE_DEVICES" not in env:
-                env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(args.workers))
+            visible = _visible_devices() or [str(i) for i in range(args.workers)]
             script = str(BASE / ("uni_sp.py" if task == "map" else "ltx_sp_cli.py"))
             cmd = [
                 sys.executable, "-m", "torch.distributed.run",
@@ -471,10 +474,10 @@ def main():
                 if args.context:
                     cmd.append(str(args.context))
                 cmd.extend(ltx_flags(args))
-            visible = [int(i) for i in env["ASCEND_RT_VISIBLE_DEVICES"].split(",")]
             cards = visible[:args.workers]
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(cards)
             if len(set(cards)) != args.workers:
-                raise SystemExit("Insufficient distinct visible NPUs for the requested worker count")
+                raise SystemExit("Insufficient distinct visible GPUs for the requested worker count")
             with ExitStack() as stack:
                 for card in sorted(cards):
                     stack.enter_context(reserve_card(card))
@@ -482,7 +485,7 @@ def main():
             if rc:
                 raise SystemExit(rc)
         else:
-            with reserve(args.npu) as device:
+            with reserve(args.gpu) as device:
                 if task == "map":
                     map_video(job, device)
                 else:

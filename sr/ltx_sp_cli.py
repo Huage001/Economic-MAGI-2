@@ -1,4 +1,4 @@
-"""Multi-NPU HCCL SP CLI entry point for LTX-2.5 stage-2 spatial x2 refinement + mux."""
+"""Multi-GPU NCCL SP CLI entry point for LTX-2.5 stage-2 spatial x2 refinement + mux."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401
 
 from inference.pipeline.sr_bundle import ltx_schedule, read
 from ltx_stage import enable_eager_compat
@@ -24,11 +23,6 @@ from fixed_sr import PROMPT, TAG, CONTEXT, validate
 
 def prepare_runtime():
     enable_eager_compat()
-    from ltx_core import devices
-    original = devices.supports_float64
-    devices.supports_float64 = lambda dev: (
-        False if devices.resolve_device(dev).type == "npu" else original(dev)
-    )
     torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))
 
 
@@ -145,9 +139,9 @@ def main() -> None:
     job, context = args.job.resolve(), args.context.resolve()
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    torch.npu.set_device(local_rank)
-    device = torch.device(f"npu:{local_rank}")
-    dist.init_process_group(backend="hccl")
+    torch.cuda.set_device(local_rank)
+    device = torch.device(f"cuda:{local_rank}")
+    dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     try:
         prepare_runtime()

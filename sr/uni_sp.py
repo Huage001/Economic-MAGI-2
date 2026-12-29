@@ -1,4 +1,4 @@
-"""Multi-NPU UniLatent Wan2.2 -> LTX-2.5 mapper for resident and CLI jobs."""
+"""Multi-GPU UniLatent Wan2.2 -> LTX-2.5 mapper for resident and CLI jobs."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class ResidentMapper:
         self.root = dist.get_global_rank(group, 0) if group is not None else 0
 
         args = uni_args()
-        self.dtype = dtype = torch.bfloat16 if device.type == "npu" else torch.float32
+        self.dtype = dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         fm = _api(args["repo"])
         src, enc, dst, dec = _plugins(fm, Path(args["weights"]))
         wan = _wan(args["wan_vae"], args["repo"], anchor=False)
@@ -74,7 +74,7 @@ class ResidentMapper:
                 continue
             part = raw[:, :, span].contiguous()
             frames = 4 * (part.size(2) - 1) + 1
-            with torch.autocast(self.device.type, enabled=self.device.type == "npu", dtype=self.dtype, cache_enabled=False):
+            with torch.autocast(self.device.type, enabled=self.device.type == "cuda", dtype=self.dtype, cache_enabled=False):
                 u = self.src.encode(self.enc, part, t_phys=frames, align_ctx=None)
                 self.src.interface._last_f_mid = None
                 y = self.dst.decode(self.dec, u, t_phys=frames, align_ctx=None)
@@ -90,9 +90,9 @@ class ResidentMapper:
         self.src.interface._cached_state = None
         self.wan.clear_cache()
         self.anchor.clear_cache()
-        if self.device.type == "npu":
-            torch.npu.synchronize(self.device)
-            torch.npu.empty_cache()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
 
     @torch.inference_mode()
     def run(self, job: Path, max_wan_tokens: int = 7) -> None:
@@ -111,10 +111,12 @@ class ResidentMapper:
         except Exception as exc:
             packet = (f"rank {self.rank}: {type(exc).__name__}: {exc}", [])
 
-        # Gloo handles CPU tensors independently of the DiT's default HCCL group.
+        # Gloo handles CPU tensors independently of the DiT's default NCCL group.
         # Also synchronize failures so no rank enters refinement before the file exists.
         gathered = [None] * self.ws if self.rank == 0 else None
-        dist.gather_object(packet, gathered, dst=self.root, group=self.group)
+        # Gloo may fill receive buffers on a worker outside inference mode.
+        with torch.inference_mode(False):
+            dist.gather_object(packet, gathered, dst=self.root, group=self.group)
         status = [None]
         if self.rank == 0:
             try:
@@ -134,7 +136,8 @@ class ResidentMapper:
                 )
             except Exception as exc:
                 status[0] = f"{type(exc).__name__}: {exc}"
-        dist.broadcast_object_list(status, src=self.root, group=self.group)
+        with torch.inference_mode(False):
+            dist.broadcast_object_list(status, src=self.root, group=self.group)
         if status[0]:
             raise RuntimeError(f"UniLatent mapping failed: {status[0]}")
 
@@ -142,13 +145,12 @@ class ResidentMapper:
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit("Usage: uni_sp.py <job_dir> [max_wan_tokens]")
-    import torch_npu  # noqa: F401
 
     job = Path(sys.argv[1]).resolve()
     max_wan_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else int(os.getenv("UNI_MAX_WAN_TOKENS", "7"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    torch.npu.set_device(local_rank)
-    device = torch.device(f"npu:{local_rank}")
+    torch.cuda.set_device(local_rank)
+    device = torch.device(f"cuda:{local_rank}")
     dist.init_process_group(backend="gloo")
     try:
         torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))

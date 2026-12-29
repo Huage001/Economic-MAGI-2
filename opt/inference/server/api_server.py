@@ -1,11 +1,11 @@
-"""MAGI-2 Persistent Multi-Rank API Server for Ascend 910B (4-card SP4/EP4 or 8-card SP8/EP8).
+"""MAGI-2 Persistent Multi-Rank API Server for NVIDIA CUDA (4-card SP4/EP4 or 8-card SP8/EP8).
 
-Architecture (inspired by SGLang-Diffusion & MindIE-SD):
-- Persistent torchrun HCCL worker pool keeps DiT (W8A8+FRACTAL_NZ Dense + Pinned Async ExpertPool),
-  PP4/PP8 resident Qwen3.5-27B (W8A8+NZ + LRU prompt cache), Parallel TurboVAED, and NPU AudioVAE
-  permanently warm across requests (zero cold-start reload overhead).
+Architecture:
+- Persistent torchrun NCCL worker pool keeps DiT (W8A8 dense + Pinned Async ExpertPool),
+  PP4/PP8 resident Qwen3.5-27B (W8A8 + LRU prompt cache), Parallel TurboVAED, and GPU AudioVAE
+  available across requests. Selected modules may be staged from host memory.
 - Rank 0 runs an async aiohttp HTTP server with a serialized GPU job queue, broadcasting each job
-  descriptor to peer ranks via HCCL broadcast_object.
+  descriptor to peer ranks via NCCL broadcast_object.
 - Supports both synchronous and asynchronous (/v1/videos/generations -> /v1/jobs/{id}/video) calls,
   per-request resolution/fps/seconds/seed/cache tuning, and live latency telemetry.
 """
@@ -175,13 +175,13 @@ def _prepare_large_request(pipeline, req):
 
     device = pipeline.device
     model = pipeline.model
-    if device.type != "npu" or not isinstance(model._expert_pool, ExpertPool):
+    if device.type != "cuda" or not isinstance(model._expert_pool, ExpertPool):
         return
 
     def min_free():
-        torch.npu.synchronize(device)
-        torch.npu.empty_cache()
-        free = torch.npu.mem_get_info(device)[0] / 2**30
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        free = torch.cuda.mem_get_info(device)[0] / 2**30
         value = torch.tensor([free], dtype=torch.float32, device=device)
         if parallel.world_size() > 1:
             dist.all_reduce(value, op=dist.ReduceOp.MIN)
@@ -214,7 +214,7 @@ def _prepare_large_request(pipeline, req):
     model._expert_pool.close()
     model._expert_pool = None
     gc.collect()
-    torch.npu.empty_cache()
+    torch.cuda.empty_cache()
     model._expert_pool = ExpertPool.for_model(model, device)
     free = min_free()
     print_rank_0(f"[magi2-api] recalculated expert residency, min free HBM {free:.2f} GiB")
@@ -272,7 +272,7 @@ def _execute_task(pipeline: Magi2Pipeline, task: dict[str, Any]) -> dict[str, An
 
 
 def _worker_loop_non_main(pipeline: Magi2Pipeline) -> None:
-    """Peer ranks wait passively on HCCL broadcast_object and execute each job in lockstep."""
+    """Peer ranks wait passively on NCCL broadcast_object and execute each job in lockstep."""
     while True:
         task = parallel.broadcast_object(None)
         if task is None or task.get("cmd") == "shutdown":
@@ -281,14 +281,14 @@ def _worker_loop_non_main(pipeline: Magi2Pipeline) -> None:
             _execute_task(pipeline, task)
         except Exception as exc:
             print(f"[magi2-api][rank{parallel.rank()}] task error: {exc}", flush=True)
-            if torch.npu.is_available():
-                torch.npu.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         finally:
             parallel.barrier()
 
 
 class MasterDispatcher:
-    """Rank-0 worker thread coordinating HTTP requests with the distributed NPU pool."""
+    """Rank-0 worker thread coordinating HTTP requests with the distributed GPU pool."""
 
     def __init__(self, pipeline: Magi2Pipeline, output_dir: Path, loop: asyncio.AbstractEventLoop):
         self.pipeline = pipeline
@@ -363,7 +363,7 @@ class MasterDispatcher:
         return rec
 
     def _run(self):
-        torch.npu.set_device(self.pipeline.device)
+        torch.cuda.set_device(self.pipeline.device)
         while not self._stop:
             rec, fut = self.q.get()
             if rec is None:
@@ -405,7 +405,7 @@ class MasterDispatcher:
                         fut = None
                 if dispatched:
                     gc.collect()
-                    torch.npu.empty_cache()
+                    torch.cuda.empty_cache()
             finally:
                 try:
                     if dispatched:
@@ -435,7 +435,7 @@ def _post_options(req, backends):
 
 @asynccontextmanager
 async def _resident_socket(dispatcher: MasterDispatcher):
-    """Accept one private JSON request per connection. The existing queue owns all NPU work."""
+    """Accept one private JSON request per connection. The existing queue owns all GPU work."""
     if getattr(dispatcher.pipeline, "resident_sr", None) is None:
         yield
         return
@@ -494,8 +494,8 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
                     zero_mode="upscale_only", scope="post")
 
     async def health(_req: web.Request) -> web.Response:
-        alloc = torch.npu.memory_allocated(pipeline.device) / 2**30
-        free, total = torch.npu.mem_get_info(pipeline.device)
+        alloc = torch.cuda.memory_allocated(pipeline.device) / 2**30
+        free, total = torch.cuda.mem_get_info(pipeline.device)
         layer_info = getattr(pipeline.model, "_loaded_layer_info", {"total_layers": 40, "real_layers": 40, "partial": False})
         pool = getattr(pipeline.model, "_expert_pool", None)
         if pool is None:
@@ -520,12 +520,14 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
             {
                 "status": "restart_required" if dispatcher.needs_restart else "ok",
                 "chain_version": 1,
+                "accelerator": "cuda",
+                "gpu_name": torch.cuda.get_device_name(pipeline.device),
                 "sr_start": True,
                 "sr_backends": sr_backends(),
                 "ltx_controls": ltx_controls(),
                 "model": "MAGI-2",
                 "world_size": parallel.world_size(),
-                "devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""),
+                "devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
                 "startup_seconds": round(load_sec, 2),
                 "uptime_seconds": round(time.time() - dispatcher.started_ts, 1),
                 "layers": layer_info,
@@ -554,7 +556,7 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
                     {
                         "id": "magi-2",
                         "object": "model",
-                        "owned_by": "SandAI/Ascend-Opt",
+                        "owned_by": "SandAI/CUDA-Opt",
                         "resolutions": API_SIZES,
                         "resolution_aliases": RESOLUTION_ALIASES,
                         "custom_resolution": {"format": "WIDTHxHEIGHT", "multiple_of": 16},
@@ -696,7 +698,7 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MAGI-2 Persistent Multi-Rank Ascend API Server")
+    parser = argparse.ArgumentParser(description="MAGI-2 Persistent Multi-Rank CUDA API Server")
     parser.add_argument("--config", default=str(Path(__file__).resolve().parents[2] / "configs/magi2.json"))
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8088)
@@ -725,7 +727,7 @@ def main():
         )
     parallel.barrier()
     load_sec = time.perf_counter() - t0
-    print_rank_0(f"[magi2-api] READY on {parallel.world_size()} NPUs ({os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}) in {load_sec:.1f}s -> http://{args.host}:{args.port}")
+    print_rank_0(f"[magi2-api] READY on {parallel.world_size()} GPUs ({os.environ.get('CUDA_VISIBLE_DEVICES')}) in {load_sec:.1f}s -> http://{args.host}:{args.port}")
 
     try:
         if not parallel.is_main():

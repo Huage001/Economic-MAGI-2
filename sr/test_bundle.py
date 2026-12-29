@@ -1,7 +1,7 @@
 """CPU-only checks for MAGI-2's Wan and LTX safetensors handoff.
 
 Run with PYTHONPATH=opt python3 sr/test_bundle.py from the project root.
-No weights, encoder, decoder, NPU, or network are required.
+No weights, encoder, decoder, GPU, or network are required.
 """
 
 import tempfile

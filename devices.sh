@@ -1,14 +1,20 @@
-# Acquire the node's existing advisory locks without modifying their contents.
-for root in /cache/songhua/device_locks /cache/lr_sr_device_leases_30207 /cache/lr_sr_device_leases_30533; do
-    [[ -d "$root" ]] || continue
-    for ((i=0;i<8;i++)); do
-        [[ -f "$root/npu$i.lock" ]] || continue
-        exec {fd}<"$root/npu$i.lock"
-        flock -n "$fd" || { echo "NPU $i is reserved by another task."; exit 75; }
-    done
-done
-snapshot="$(LC_ALL=C npu-smi info)"
-if [[ "$(grep -c 'No running processes found in NPU' <<<"$snapshot")" != 8 ]]; then
-    echo 'NPUs are busy or npu-smi could not verify that all eight are free.'
-    exit 75
-fi
+# Run before torchrun. Do not rewrite scheduler-provided GPU UUIDs or ordinals.
+export MAGI2_DEVICES="${MAGI2_DEVICES:-${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}}"
+export CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES"
+IFS=, read -r -a dev_ids <<< "$MAGI2_DEVICES"
+NPROC="${#dev_ids[@]}"
+python - "$NPROC" <<'PY'
+import os, sys
+import torch
+ids = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+n = int(sys.argv[1])
+if n not in (4, 8) or len(set(ids)) != n or len(ids) != n or not all(ids):
+    raise SystemExit("Set MAGI2_DEVICES to four or eight distinct physical IDs or GPU UUIDs")
+if not torch.cuda.is_available() or torch.cuda.device_count() != n or not torch.distributed.is_nccl_available():
+    raise SystemExit(f"Expected {n} CUDA devices and NCCL, found {torch.cuda.device_count()} GPUs")
+for i in range(n):
+    prop = torch.cuda.get_device_properties(i)
+    if prop.major < 8:
+        raise SystemExit(f"{prop.name} lacks the requested native BF16 path")
+    print(f"cuda:{i}  {prop.name}  sm_{prop.major}{prop.minor}  {prop.total_memory / 2**30:.1f} GiB")
+PY

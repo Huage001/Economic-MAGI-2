@@ -1,21 +1,35 @@
-"""Veda 3D-tile 128x128 Block-Sparse Attention for LTX-2.5 video self-attention (attn1).
-
-Uses the prebuilt Ascend 910B3 AscendC kernel (`$MAGI2_HOME/libexec/libveda_spark128.so`)
-with default 20% keep rate (`LTX_BLOCK_SPARSE=1`, `LTX_BLOCK_KEEP=0.20`), supporting
-both 1-NPU (32 heads) and 8-NPU HCCL Sequence Parallel (4 local heads per rank).
-"""
+"""Veda routing over 128-token video tiles, using MIT Han Lab Block-Sparse-Attention on CUDA."""
 
 from __future__ import annotations
 
 import math
 import os
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
-_VEDA_LOADED: bool | None = None
+
+def _official_bsa(device):
+    if device.type != "cuda":
+        raise RuntimeError("LTX block-sparse attention requires CUDA")
+    try:
+        from block_sparse_attn import block_sparse_attn_func
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "LTX sparse attention needs mit-han-lab/Block-Sparse-Attention built "
+            "for this CUDA/PyTorch environment. Set LTX_BLOCK_SPARSE=0 for dense attention."
+        ) from exc
+    return block_sparse_attn_func
+
+
+def _run_bsa(op, q, k, v, cu_q, cu_k, mask, max_q, max_k):
+    # The official wrapper numbers the sparse heads from an all-ones vector.
+    # Streaming heads are disabled. Its torch.library op expects Tensor arguments.
+    heads = q.size(1)
+    kinds = torch.ones(heads, dtype=torch.int32, device=q.device)
+    streaming = torch.zeros(heads * 2, dtype=torch.int32, device=q.device)
+    return op(q, k, v, cu_q, cu_k, kinds, streaming, mask, max_q, max_k, 0., is_causal=False)
 
 
 def enabled_from_env() -> bool:
@@ -27,25 +41,6 @@ def keep_from_env() -> float:
     if not (0.0 < keep <= 1.0):
         raise ValueError(f"LTX_BLOCK_KEEP must lie in (0, 1], got {keep}")
     return keep
-
-
-def _load_veda(device: torch.device) -> bool:
-    global _VEDA_LOADED
-    if device.type != "npu" or os.getenv("LTX_BLOCK_SPARSE_ASCENDC", "1") == "0":
-        return False
-    if _VEDA_LOADED is not None:
-        return _VEDA_LOADED
-    root = Path(os.getenv("MAGI2_HOME", str(Path(__file__).resolve().parents[1])))
-    lib = root / "libexec" / "libveda_spark128.so"
-    if not lib.is_file():
-        _VEDA_LOADED = False
-        return False
-    try:
-        torch.ops.load_library(str(lib))
-        _VEDA_LOADED = True
-    except Exception:
-        _VEDA_LOADED = False
-    return _VEDA_LOADED
 
 
 @lru_cache(maxsize=24)
@@ -137,6 +132,48 @@ def _strip_restore_indices(q_len: int, world_size: int, padding: int, device: to
     return torch.cat(idx, dim=0)
 
 
+def _partial_tiles(op, q, k, v, ids, slots, tile_valid, workspace):
+    """Pack ragged KV selections for the official varlen kernel.
+
+    Invalid cells can occur in the middle of the 3D tile sequence. They
+    must not participate in the softmax, even as zero-valued keys. Treat
+    each (query tile, head) as a separate sequence with its own cu_k.
+    """
+    heads, rows, width = ids.shape
+    device = q.device
+    # The last, partially occupied packed block is masked by cu_k.
+    offsets = torch.arange(128, device=device)
+    block_starts = torch.arange(width, device=device) * 128
+    # Memory bound for K, V, gathered indices, and their temporary copies.
+    chunk = max(1, min(1024, workspace // (width * 128 * (2 * 128 * k.element_size() + 64))))
+    ids = ids.reshape(heads * rows, width)
+    if slots is not None:
+        slots = slots.reshape(heads * rows, width)
+    queries = q.transpose(0, 1).contiguous().view(heads * rows, 128, 128)
+    output = torch.empty_like(queries)
+    for first in range(0, len(ids), chunk):
+        last = min(len(ids), first + chunk)
+        count = last - first
+        selected = ids[first:last]
+        valid = tile_valid.index_select(0, selected.flatten()).view(count, width, 128)
+        if slots is not None:
+            valid.logical_and_(slots[first:last, :, None])
+        lengths = valid.sum((1, 2), dtype=torch.int32)
+        head = torch.arange(first, last, device=device) // rows
+        tokens = selected[..., None] * 128 + offsets
+        packed = (tokens * heads + head[:, None, None])[valid]
+        keys = k.view(-1, 128).index_select(0, packed).unsqueeze(1)
+        values = v.view(-1, 128).index_select(0, packed).unsqueeze(1)
+        cu_q = torch.arange(count + 1, device=device, dtype=torch.int32) * 128
+        cu_k = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
+        mask = (block_starts[None] < lengths[:, None]).view(count, 1, 1, width)
+        out = _run_bsa(op, queries[first:last].view(-1, 1, 128), keys, values,
+                       cu_q, cu_k, mask, 128, width * 128)
+        output[first:last] = out.view(count, 128, 128)
+        del keys, values, out
+    return output.view(heads, rows * 128, 128).transpose(0, 1)
+
+
 class LtxBlockSparseAttention:
     """Drop-in LTX AttentionCallable applying Veda 3D-tile Block-Sparse Attention to video attn1."""
 
@@ -169,11 +206,12 @@ class LtxBlockSparseAttention:
         n, m = plan["n"], plan["m"]
         order, inv = plan["order"], plan["inv"]
 
-        q_t = q_n.view(n, heads, 128).index_select(0, order).transpose(0, 1).contiguous()
-        k_t = k_n.view(n, heads, 128).index_select(0, order).transpose(0, 1).contiguous()
-        v_t = v_n.view(n, heads, 128).index_select(0, order).transpose(0, 1).contiguous()
-        qa = q_t.view(heads, m, 128, 128)
-        ka = k_t.view(heads, m, 128, 128)
+        op = _official_bsa(device)
+        q_t = q_n.view(n, heads, 128).index_select(0, order)
+        k_t = k_n.view(n, heads, 128).index_select(0, order)
+        v_t = v_n.view(n, heads, 128).index_select(0, order)
+        qa = q_t.view(m, 128, heads, 128).permute(2, 0, 1, 3)
+        ka = k_t.view(m, 128, heads, 128).permute(2, 0, 1, 3)
 
         if plan["all_full"]:
             qm = qa.mean(2, dtype=torch.float32)
@@ -184,63 +222,43 @@ class LtxBlockSparseAttention:
         else:
             mf = plan["mask_f"]
             ic = plan["inv_cnt_f"]
-            qf = qa.float().mul_(mf)
+            qf = qa.float() * mf
             qm = qf.sum(2).mul_(ic)
             q2 = qf.square_().sum(2).mul_(ic)
-            kf = ka.float().mul_(mf)
+            del qf
+            kf = ka.float() * mf
             km = kf.sum(2).mul_(ic)
             var = kf.square_().sum(2).mul_(ic).sub_(km.square()).clamp_min_(0.0)
+            del kf
 
-        scores = torch.bmm(qm, km.transpose(1, 2)).mul_(128**-0.5)
-        scores.add_(plan["log_cnt_t"]).add_(torch.bmm(q2, var.transpose(1, 2)), alpha=0.5 / 128)
-        diag = plan["diag"]
-        scores[:, diag, diag] = float("inf")
-
+        # Bound routing scores and the official wrapper's sort temporaries.
+        workspace = max(1, int(os.getenv("LTX_SPARSE_WORKSPACE_MIB", "256"))) * 2**20
+        block_rows = max(1, min(m, workspace // (heads * m * 32)))
         ks = plan["keep_slot"]
-        ids = scores.topk(plan["size"], dim=2, sorted=(ks is not None)).indices
-        route = torch.zeros((1, heads, m, m), dtype=torch.int8, device=device)
-        if ks is None:
-            route[0].scatter_(2, ids, 1)
-        else:
-            route[0].scatter_(2, ids, ks.expand(heads, -1, -1))
-
-        if _load_veda(device) and m <= 4096:
-            vo, _, _ = torch.ops.veda_spark128_ext.forward(
-                q_t.unsqueeze(0),
-                k_t.unsqueeze(0),
-                v_t.unsqueeze(0),
-                route,
-                plan["tile_counts"],
-                [128, 128],
-                None,
-                None,
-                "BNSD",
-                heads,
-                128**-0.5,
-                0,
-                True,
-                128,
-                4,
+        y = torch.empty_like(q_t)
+        cu_k = torch.tensor([0, n], dtype=torch.int32, device=device)
+        for start in range(0, m, block_rows):
+            end = min(start + block_rows, m)
+            rows = end - start
+            scores = torch.bmm(qm[:, start:end], km.transpose(1, 2)).mul_(128**-0.5)
+            scores.add_(plan["log_cnt_t"]).add_(
+                torch.bmm(q2[:, start:end], var.transpose(1, 2)), alpha=0.5 / 128
             )
-            return vo[0].index_select(1, inv).transpose(0, 1).contiguous().view(n, heads * 128)
-
-        # Portable exact reference fallback (CPU / non-AscendC)
-        q_f = qa.float().reshape(heads, m * 128, 128)
-        k_f = ka.float().reshape(heads, m * 128, 128)
-        v_f = v_t.float()
-        tv = plan["tile_valid"]
-        out_f = torch.empty_like(q_f)
-        for bi in range(m):
-            q_blk = q_f[:, bi * 128 : (bi + 1) * 128]
-            for hi in range(heads):
-                kept = torch.nonzero(route[0, hi, bi], as_tuple=False).squeeze(-1)
-                k_sel = ka[hi].index_select(0, kept).float().reshape(-1, 128)
-                v_sel = v_t[hi].view(m, 128, 128).index_select(0, kept).float().reshape(-1, 128)
-                vm = tv.index_select(0, kept).reshape(-1)
-                att = torch.matmul(q_blk[hi], k_sel.T) * (128**-0.5)
-                att.masked_fill_(~vm[None, :], float("-inf"))
-                out_f[hi, bi * 128 : (bi + 1) * 128] = torch.matmul(att.softmax(-1), v_sel)
-        return out_f.index_select(1, inv).transpose(0, 1).contiguous().to(q_n.dtype).view(n, heads * 128)
+            scores[:, plan["diag"][:rows], plan["diag"][start:end]] = float("inf")
+            ids = scores.topk(plan["size"], dim=2, sorted=(ks is not None)).indices
+            del scores
+            slots = None if ks is None else ks[:, start:end].bool().expand_as(ids)
+            qs = q_t[start * 128:end * 128]
+            if plan["all_full"]:
+                mask = torch.zeros((heads, rows, m), device=device, dtype=torch.bool)
+                mask.scatter_(2, ids, True if slots is None else slots)
+                cu_q = torch.tensor([0, rows * 128], device=device, dtype=torch.int32)
+                result = _run_bsa(op, qs, k_t, v_t, cu_q, cu_k, mask[None], rows * 128, n)
+            else:
+                result = _partial_tiles(op, qs, k_t, v_t, ids, slots, plan["tile_valid"], workspace)
+            y[start * 128:end * 128] = result
+            del result
+        return y.index_select(0, inv).view(n, heads*128)
 
     def __call__(
         self,
@@ -251,18 +269,14 @@ class LtxBlockSparseAttention:
         mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, q_len, d = q.shape
-        k_len = k.shape[1]
-        dim_head = d // heads
         dtype = v.dtype
-        if (
-            mask is not None
-            or self.keep >= 1.0
-            or k_len != self.n
-            or dim_head != 128
-            or self.n <= 128
-            or dtype != torch.bfloat16
-        ):
+        if mask is not None or self.keep >= 1.0:
             return self._call_fallback(q, k, v, heads, mask)
+
+        if k.shape != v.shape or k.shape != (b, self.n, d):
+            raise ValueError(f"Expected LTX video KV of shape {(b, self.n, d)} for grid {self.grid}, got {k.shape}, {v.shape}")
+        if d != heads * 128 or dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("LTX block sparse requires head_dim=128 and BF16 or FP16")
 
         q_in = q if q.dtype == dtype else q.to(dtype)
         k_in = k if k.dtype == dtype else k.to(dtype)
@@ -275,7 +289,7 @@ class LtxBlockSparseAttention:
                 pad_idx = _strip_restore_indices(q_len, ws, pad, q_in.device)
                 q_in = q_in.index_select(1, pad_idx)
             else:
-                return self._call_fallback(q, k, v, heads, mask)
+                raise ValueError(f"Expected {self.n} LTX queries plus {pad} SP padding, got {q_len}")
 
         if b == 1:
             y = self._sparse_one(q_in[0], k_in[0], v[0], heads).unsqueeze(0)
@@ -312,13 +326,13 @@ def create_block_sparse_video_attn_op(grid: tuple[int, int, int], keep: float | 
                     sp_mgr=sp_mgr,
                 )
                 patched += 1
+        if not patched:
+            raise RuntimeError("LTX block sparse requested but no video self-attention module matched")
         rank = dist.get_rank() if (dist.is_available() and dist.is_initialized()) else 0
         if rank == 0:
-            dev = next(module.parameters()).device if any(True for _ in module.parameters()) else torch.device("cpu")
-            ascendc = _load_veda(dev)
             print(
                 f"[LTX] video attn1 Veda block-sparse active: {patched} blocks, "
-                f"grid={tuple(grid)} (N={math.prod(grid)}), keep={keep_ratio:.0%}, ascendc={ascendc}",
+                f"grid={tuple(grid)} (N={math.prod(grid)}), keep={keep_ratio:.0%}, backend=mit-han-lab/Block-Sparse-Attention",
                 flush=True,
             )
         return module

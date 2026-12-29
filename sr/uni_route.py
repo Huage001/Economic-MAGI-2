@@ -167,8 +167,7 @@ def _wan(path, repo, *, anchor):
         model.load_state_dict(state, strict=True, assign=True)
     if model.config.z_dim != (16 if anchor else 48):
         raise ValueError(f"Wrong Wan latent width at {path}")
-    # Exactly identical for integer 2x, including at boundaries. Ascend kernels
-    # may be missing the nearest-exact variant.
+    # Preserve the integer 2x nearest-neighbor interpolation used by the original graft.
     for layer in model.modules():
         if (
             isinstance(layer, torch.nn.Upsample)

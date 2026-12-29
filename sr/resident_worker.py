@@ -1,4 +1,4 @@
-"""All HCCL ranks persist across jobs. CPU Gloo handles control and mapping traffic."""
+"""All NCCL ranks persist across jobs. CPU Gloo handles control and mapping traffic."""
 import fcntl
 import os
 from pathlib import Path
@@ -10,7 +10,6 @@ from datetime import timedelta
 
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401
 
 from fixed_sr import CONTEXT, TAG, validate
 from inference.pipeline.sr_bundle import ltx_schedule, read
@@ -51,7 +50,7 @@ def check_job(job):
 def work(device, ctrl, start):
     rank = dist.get_rank()
     hot = HotModels()
-    devices = [int(x) for x in os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")]
+    devices = [int(x) if x.isdecimal() else x for x in os.environ["CUDA_VISIBLE_DEVICES"].split(",")]
     mode = os.environ["LTX_PARALLEL"].lower()
     config = dict(devices=devices, mode=mode, fixed_prompt_sha256=TAG, start=start)
     if not rank:
@@ -62,19 +61,19 @@ def work(device, ctrl, start):
         for layer in real_layers("auto", torch.bfloat16):
             compare(*layer, device, torch.bfloat16, 129, dist.group.WORLD)
         del layer
-        torch.npu.empty_cache()
+        torch.cuda.empty_cache()
     mapper = ResidentMapper(device, ctrl)
     dist.barrier(group=ctrl)
 
     def run(job, ltx_noise=None, ltx_steps=None):
         t0 = time.perf_counter()
-        torch.npu.reset_peak_memory_stats(device)
+        torch.cuda.reset_peak_memory_stats(device)
         mapper.run(job, int(os.getenv("UNI_MAX_WAN_TOKENS", "7")))
         t1 = time.perf_counter()
         result = run_job(job, device, CONTEXT, hot, ltx_noise=ltx_noise, ltx_steps=ltx_steps)
         hbm = [None] * len(devices)
-        torch.npu.synchronize(device)
-        dist.all_gather_object(hbm, dict(rank=rank, peak_mib=round(torch.npu.max_memory_allocated(device)/2**20),
+        torch.cuda.synchronize(device)
+        dist.all_gather_object(hbm, dict(rank=rank, peak_mib=round(torch.cuda.max_memory_allocated(device)/2**20),
                                          **hot.stats()), group=ctrl)
         if rank == 0:
             metrics = dict(job=str(job), map_s=round(t1-t0, 3), wall_s=round(time.perf_counter()-t0, 3),
@@ -155,9 +154,9 @@ def work(device, ctrl, start):
 def main():
     start = time.time()
     idx = int(os.environ["LOCAL_RANK"])
-    torch.npu.set_device(idx)
-    device = torch.device(f"npu:{idx}")
-    dist.init_process_group("hccl", timeout=timedelta(minutes=30))
+    torch.cuda.set_device(idx)
+    device = torch.device(f"cuda:{idx}")
+    dist.init_process_group("nccl", timeout=timedelta(minutes=30))
     try:
         ctrl = dist.new_group(backend="gloo", timeout=timedelta(minutes=30))
         prepare_runtime()

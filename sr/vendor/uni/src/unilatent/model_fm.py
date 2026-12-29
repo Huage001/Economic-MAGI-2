@@ -1872,7 +1872,7 @@ class FMGraft4xEndpoint(nn.Module):
             zw = z_wan21_4d[i0 : i0 + 4].unsqueeze(2).to(device=device, dtype=torch.bfloat16)
             xb = x_rgb_4d[i0 : i0 + 4].unsqueeze(2).to(device=device, dtype=ad.dtype)
             u = wan21_to_u(zw)
-            with torch.amp.autocast("npu", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 _, _, f4_b = f_dec(u, return_aux=False, return_f4=True)
             gt_f4, _ = e_kl_split_at_4x(ad, xb)
             h4, w4 = gt_f4.shape[-2], gt_f4.shape[-1]
@@ -1893,7 +1893,7 @@ class FMGraft4xEndpoint(nn.Module):
         zw = z_wan21_4d[: min(4, n)].unsqueeze(2).to(device=device, dtype=torch.bfloat16)
         xb = x_rgb_4d[: min(4, n)].unsqueeze(2).to(device=device, dtype=ad.dtype)
         u = wan21_to_u(zw)
-        with torch.amp.autocast("npu", dtype=torch.bfloat16):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             _, _, f4_b = f_dec(u, return_aux=False, return_f4=True)
         gt_f4, _ = e_kl_split_at_4x(ad, xb)
         u_up = F.interpolate(u[:, :, 0].float(), size=gt_f4.shape[-2:], mode="bilinear", align_corners=False)
@@ -2893,7 +2893,7 @@ def d_h3_vit_trunk(h3_ad, z_h3_5d: torch.Tensor, k_layers: int = 18, max_tile_ba
     n_blk = min(k_layers, len(dec.transformer_blocks))
 
     def _run_batch(tb: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast("npu", dtype=torch.bfloat16):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             z = m.post_quant_conv(tb.to(device=dev, dtype=w_dt))
             nb, cc, tt, hh, ww = z.shape
             hs = z.permute(0, 2, 3, 4, 1).reshape(nb, tt * hh * ww, cc)
@@ -5298,10 +5298,10 @@ class FMGraft3DWan4xInterface(nn.Module):
         f_in = self._run_src_trunk(z)  # [B, 2048, T_mid, H/4, W/4]
         b, _, t_mid, h4, w4 = f_in.shape
 
-        # Local Ascend inference path. Keep a single normalized allocation in
+        # Local CUDA inference path. Keep a single normalized allocation in
         # frame-major layout so both 2-D convolutions can consume it directly.
         # The normalization is still FP32 and retains all temporal positions.
-        if f_in.device.type == "npu" and not torch.is_grad_enabled() and h4 * w4 >= 16384:
+        if f_in.device.type == "cuda" and not torch.is_grad_enabled() and h4 * w4 >= 16384:
             by_frame = torch.empty((b, t_mid, self.f_in_ch, h4, w4), device=z.device, dtype=z.dtype)
             for k in range(t_mid):
                 avg = self.f_in_mean_m if k else self.f_in_mean_0

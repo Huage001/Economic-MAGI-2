@@ -4,7 +4,7 @@ import os
 
 import torch
 from inference.infra import parallel
-from . import ascend_fusions as af
+from . import cuda_fusions as af
 from .magi2 import attention_with_sinks, rms_norm, swiglu7
 from .moe_route import dispatch, combine
 from .w8a8_moe import Weight, w8a8_ffn
@@ -16,12 +16,12 @@ def warmup(device):
     ws, rows, width = parallel.world_size(), 32, 128
     x = torch.ones((rows, ws, width), dtype=torch.bfloat16, device=device)
     norm = rms_norm(x, None, [rows], 1e-6, torch.bfloat16)
-    # Fail early on a bad local operator build before reading any large shard.
-    if os.getenv("MAGI2_MHC", "eager") in ("ascendc", "official", "auto"):
+    # Check the configured Sinkhorn implementation before checkpoint loading.
+    if os.getenv("MAGI2_MHC", "eager") != "eager":
         res = af.sinkhorn(torch.zeros((rows, 4, 4), device=device), 20, 1e-12)
         if not (res - 0.25).abs().max().item() < 1e-6:
             raise RuntimeError("Incorrect mHC kernel output on a uniform input")
-    if parallel.attention_sp(os.getenv("MAGI2_ATTN", "full")) == "kv":
+    if parallel.attention_sp("full") == "kv":
         k, v = parallel.gather_kv(norm, x)
         sink = torch.zeros(2 * ws, device=device, dtype=torch.float32)
         y = attention_with_sinks(norm.repeat(1, 2, 1), k, v, sink, len(k), q_start=parallel.rank() * rows)
@@ -45,7 +45,7 @@ def warmup(device):
             )
 
         routed = w8a8_ffn(sorted_rows, counts, pack(width * 2), pack(width), swiglu7,
-                          grouped=os.getenv("MAGI2_ASCEND_GMM", "1") == "1")
+                          grouped=os.getenv("MAGI2_CUDA_GMM", "1") == "1")
         heads = combine(routed, probs, inv).unsqueeze(1)
     back = parallel.head_to_seq_async(heads)()
     if not (torch.isfinite(back).all() & torch.isfinite(y).all()).item():

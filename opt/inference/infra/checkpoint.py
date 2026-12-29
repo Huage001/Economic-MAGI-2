@@ -1,5 +1,5 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
-# Modified for Ascend: stream expert slices from the host, dynamic W8A8, and native W4A8-ConvRot HBM residency.
+# Modified for CUDA: stream expert slices from the host, dynamic W8A8, and native W4A8-ConvRot HBM residency.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
 
@@ -280,7 +280,7 @@ def _load_dummy_model(config: ModelConfig, device: torch.device) -> Magi2Transfo
                 setattr(module, attr, torch.nn.Parameter(t, requires_grad=False))
                 mapped_bytes += t.numel() * t.element_size()
         elif dense8 and isinstance(module, GroupedLinear) and attr == "weight" and target.dtype == torch.bfloat16:
-            # Build W8A8 packed GroupedLinear directly on NPU (exact ND layout, zero BF16 transient!)
+            # Build W8A8 packed GroupedLinear directly on GPU (exact ND layout, zero BF16 transient!)
             m_mod, out_f, in_f = module.num_modality, module.out_features, module.in_features
             q_shape = (in_f, out_f) if m_mod == 1 else (m_mod, in_f, out_f)
             qt = torch.randint(-30, 31, q_shape, dtype=torch.int8, device=device)

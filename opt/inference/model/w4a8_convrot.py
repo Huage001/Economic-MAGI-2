@@ -1,51 +1,23 @@
-"""Native W4A8-ConvRot (mesmertech/MAGI-2-W4A8-ConvRot, asym_w4a8_int8) runtime for Ascend 910B.
+"""CUDA runtime for mesmertech/MAGI-2-W4A8-ConvRot (asym_w4a8_int8).
 
-Enables 100% HBM residency of the full 482B MAGI-2 transformer on 8x 910B3 (512 GiB HBM):
-  - Dense weights (packed W4A8): ~10.1 GiB / rank
-  - MoE experts (EP8, 72 heads/rank packed W4A8): ~30.53 GiB / rank -> 100% HBM-resident, ZERO PCIe streaming!
-  - Reusable double-buffered INT8 unpack workspace: ~1.50 GiB / rank
-  - Overlapped on-chip NPU unpack stream hides W4->INT8 unpack behind npu_grouped_matmul.
-
-Mathematical equivalence (verified against MAGI-2-W4A8-ConvRot/smoke.py):
-  - Weights in checkpoint are pre-rotated by block-256 normalized Hadamard H (H @ H == I).
-  - Activations are rotated online via x_rot = (x.reshape(-1, 256) @ H).reshape(x.shape).
-  - Packed 4-bit codebook indices + FP8 E4M3FN group-16 s_rel unpack directly to the exact
-    INT8 grid [-127, 127], executed via CANN npu_quant_matmul / 256-expert npu_grouped_matmul.
+Activations use the checkpoint's normalized block-256 Hadamard rotation.
+Packed 4-bit codes and group-16 FP8 relative scales reconstruct INT8 weights.
+Two reusable GPU workspaces overlap unpacking and expert computation.
 """
 
 from __future__ import annotations
 
 import os
 from functools import lru_cache
-from pathlib import Path
 from typing import NamedTuple
 
 import torch
 
+from .cuda_quant import int8_linear, try_unpack
 from .w8a8_moe import Weight, quantize_rows
 
 GIB = 1 << 30
-_ASCENDC_UNPACK_LOADED = None
 _DENSE_SCRATCH: dict[torch.device, torch.Tensor] = {}
-
-
-def _load_ascendc_unpack() -> bool:
-    global _ASCENDC_UNPACK_LOADED
-    if _ASCENDC_UNPACK_LOADED is not None:
-        return _ASCENDC_UNPACK_LOADED
-    if os.getenv("MAGI2_W4A8_ASCENDC", "1") != "1":
-        _ASCENDC_UNPACK_LOADED = False
-        return False
-    lib = Path(__file__).resolve().parents[3] / "libexec/libw4a8_unpack_910b3.so"
-    if not lib.is_file():
-        _ASCENDC_UNPACK_LOADED = False
-        return False
-    try:
-        torch.ops.load_library(str(lib))
-        _ASCENDC_UNPACK_LOADED = hasattr(torch.ops, "magi2_w4a8")
-    except Exception:
-        _ASCENDC_UNPACK_LOADED = False
-    return _ASCENDC_UNPACK_LOADED
 
 
 @lru_cache(maxsize=8)
@@ -60,14 +32,16 @@ def rotate_convrot256(x: torch.Tensor) -> torch.Tensor:
     """Apply block-256 ConvRot Hadamard rotation along the last dimension."""
     if x.numel() == 0:
         return x
+    if x.size(-1) % 256:
+        raise ValueError("ConvRot requires a multiple of 256 input channels")
     h = hadamard_256(x.device, x.dtype)
     return (x.reshape(-1, 256) @ h).reshape(x.shape)
 
 
 @lru_cache(maxsize=8)
 def fp8_e4m3fn_lut(device: torch.device) -> torch.Tensor:
-    """256-entry exact FP8 E4M3FN byte -> FP32 lookup table (works on any NPU without native FP8 cast)."""
-    u8 = torch.arange(256, dtype=torch.uint8)
+    """256-entry exact FP8 E4M3FN byte -> FP32 lookup table (no GPU FP8 cast required)."""
+    u8 = torch.arange(256, dtype=torch.uint8, device="cpu")
     vals = u8.view(torch.float8_e4m3fn).float()
     vals = torch.where(torch.isfinite(vals), vals, torch.zeros_like(vals))
     return vals.to(device).contiguous()
@@ -99,7 +73,7 @@ def pack_from_raw(
     q_u8 = q.view(torch.uint8).contiguous().to(device)
     sr_u8 = s_rel.view(torch.uint8).contiguous().to(device)
     sc_bf = s_channel.to(device=device, dtype=torch.bfloat16).contiguous()
-    cb_f32 = codebook.to(device=device, dtype=torch.float32).contiguous()
+    cb_f32 = codebook.to(device=device, dtype=torch.float32).reshape(16).contiguous()
     pair = make_pair_lut(cb_f32)
     return PackedW4A8(q_u8, sr_u8, sc_bf, cb_f32, pair)
 
@@ -123,31 +97,38 @@ def unpack_to_int8_kn(
     """Unpack [..., N, K//2] uint8 + [..., N, K//16] fp8_u8 -> [..., K, N] int8 contiguous."""
     dev = q_u8.device
     fp8 = fp8_e4m3fn_lut(dev)
-    if dev.type == "npu" and _load_ascendc_unpack():
-        is_2d = q_u8.ndim == 2
-        q3 = q_u8.unsqueeze(0) if is_2d else q_u8
-        sr3 = s_rel_u8.unsqueeze(0) if is_2d else s_rel_u8
-        e, n, half_k = q3.shape
-        k = half_k * 2
-        if n % 128 == 0 and k % 512 == 0:
-            if out is None:
-                out3 = torch.empty((e, k, n), dtype=torch.int8, device=dev)
-            else:
-                out3 = out.unsqueeze(0) if is_2d else out
-            torch.ops.magi2_w4a8.unpack_transpose(
-                q3.contiguous(), sr3.contiguous(), codebook.contiguous(), fp8, out3
-            )
-            return out3[0] if is_2d else out3
-
-    # Portable vectorized LUT unpack (matches smoke.py bit-for-bit!)
-    vals = pair_lut.index_select(0, q_u8.reshape(-1).long()).view(*q_u8.shape[:-1], -1, 16)
-    sr = fp8.index_select(0, s_rel_u8.reshape(-1).long()).view(*s_rel_u8.shape, 1)
-    q_i8 = (vals * sr).round().clamp_(-127.0, 127.0).to(torch.int8).view(*q_u8.shape[:-1], -1)
-    wt = q_i8.transpose(-1, -2).contiguous()
-    if out is not None:
-        out.copy_(wt)
+    n, half_k = q_u8.shape[-2:]
+    k = half_k * 2
+    if k % 16 or s_rel_u8.shape != (*q_u8.shape[:-1], k // 16):
+        raise ValueError("Expected one W4A8 relative scale per group of 16 weights")
+    if q_u8.dtype != torch.uint8 or s_rel_u8.dtype != torch.uint8 or codebook.numel() != 16:
+        raise ValueError("Expected packed uint8 weights, raw FP8 bytes and a 16-entry codebook")
+    shape = (*q_u8.shape[:-2], k, n)
+    if out is None:
+        out = torch.empty(shape, device=dev, dtype=torch.int8)
+    elif out.shape != shape or out.dtype != torch.int8 or out.device != dev or not out.is_contiguous():
+        raise ValueError("Expected contiguous INT8 unpack workspace in K,N order")
+    if not out.numel() or try_unpack(q_u8, s_rel_u8, codebook, fp8, out) is not None:
         return out
-    return wt
+
+    # Avoid whole-bank INT64 indices and FP32 lookup temporaries. Chunk both
+    # expert and dense output dimensions to cap scratch independently of width.
+    q = q_u8.reshape(-1, n, half_k)
+    rel = s_rel_u8.reshape(-1, n, k // 16)
+    dest = out.view(-1, k, n)
+    chunk_n = min(n, max(1, (8 << 20) // k))
+    chunk_e = max(1, (8 << 20) // (chunk_n * k))
+    for e in range(0, len(q), chunk_e):
+        group = slice(e, e + chunk_e)
+        for i in range(0, n, chunk_n):
+            cols = slice(i, i + chunk_n)
+            codes, scales = q[group, cols], rel[group, cols]
+            vals = pair_lut.index_select(0, codes.flatten().long()).view(*scales.shape, 16)
+            sr = fp8.index_select(0, scales.flatten().long()).view(*scales.shape, 1)
+            vals.mul_(sr).round_().clamp_(-127, 127)
+            dest[group, :, cols].copy_(vals.flatten(-2).transpose(-1, -2))
+            del vals, sr
+    return out
 
 
 def w4a8_dense_forward(layer, x: torch.Tensor, sizes: list[int] | None) -> torch.Tensor:
@@ -161,29 +142,16 @@ def w4a8_dense_forward(layer, x: torch.Tensor, sizes: list[int] | None) -> torch
         xr = rotate_convrot256(rows)
         qx, sx = quantize_rows(xr)
         n, half_k = w.q[i].shape
-        scratch = _get_dense_scratch(rows.device, half_k * 2, n) if rows.device.type == "npu" else None
+        scratch = _get_dense_scratch(rows.device, half_k * 2, n) if rows.device.type == "cuda" else None
         w_kn = unpack_to_int8_kn(w.q[i], w.s_rel[i], w.codebook, w.pair_lut, out=scratch)
-        if rows.device.type == "npu":
-            import torch_npu
-
-            y = torch_npu.npu_quant_matmul(
-                qx, w_kn, w.s_channel[i], pertoken_scale=sx, output_dtype=torch.bfloat16
-            )
-        else:
-            y = (qx.int() @ w_kn.int()).float() * sx[:, None] * w.s_channel[i].float()
-        outputs.append(y.to(x.dtype))
+        outputs.append(int8_linear(qx, w_kn, sx, w.s_channel[i], x.dtype))
     if not outputs:
         return x.new_empty((0, layer.out_features))
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
 
 class W4A8MoEPool:
-    """100% HBM-resident W4A8-ConvRot MoE pool on 8 cards (with automatic pinned-host overflow on 4 cards).
-
-    On 8 cards (72 local heads/rank x 0.424 GiB = 30.53 GiB), EVERY MoE expert bank resides
-    permanently in HBM with ZERO PCIe traffic. A dedicated NPU unpack stream double-buffers
-    head h+1 -> INT8 [256, K, N] workspace in parallel while head h runs npu_grouped_matmul!
-    """
+    """Keep packed experts resident up to the CUDA budget and stream overflow from host RAM."""
 
     @staticmethod
     def for_model(model, device: torch.device):
@@ -194,8 +162,7 @@ class W4A8MoEPool:
         ]
         if not modules:
             return None
-        # Default reserve: 9.5 GiB on 8 cards (local_heads <= 2 -> fits 72/72 = 100% HBM-resident!),
-        # 14.0 GiB on 4 cards (local_heads == 4 -> ~75-85/144 resident + pinned overflow).
+        # Reserve space for activation tensors and CUDA runtime workspaces.
         default_res = "9.5" if modules[0].local_heads <= 2 else "14.0"
         reserve = float(os.getenv("MAGI2_W4A8_RESERVE_GIB", default_res))
         return W4A8MoEPool(modules, device, reserve)
@@ -206,7 +173,7 @@ class W4A8MoEPool:
         self.positions: dict[tuple[int, int], int] = {}
         self.hbm_count = 0
         self.host_count = 0
-        self.unpack_stream = torch.npu.Stream(device=self.device) if self.device.type == "npu" else None
+        self.unpack_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         self.slots: list[tuple[Weight, Weight]] = []
         self.ready_events: dict[int, object] = {}
         self.done_events: dict[int, object] = {}
@@ -240,7 +207,7 @@ class W4A8MoEPool:
                 raw_heads.append(((id(m), h), gu_h, dn_h))
 
         # Pre-allocate 2 reusable INT8 unpack workspace slots in HBM (~1.50 GiB total)
-        if raw_heads and self.device.type == "npu":
+        if raw_heads and self.device.type == "cuda":
             for _ in range(self.num_slots):
                 self.slots.append(
                     (
@@ -255,8 +222,8 @@ class W4A8MoEPool:
                     )
                 )
 
-        if self.device.type == "npu":
-            free, _ = torch.npu.mem_get_info(self.device)
+        if self.device.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(self.device)
             max_hbm_heads = max(0, int((free - reserve_gib * GIB) // max(1, head_packed_bytes or 1)))
         else:
             max_hbm_heads = len(raw_heads)
@@ -265,7 +232,7 @@ class W4A8MoEPool:
         unique_hbm_bytes = 0
 
         def place(p: PackedW4A8, on_hbm: bool) -> PackedW4A8:
-            nonlocal unique_hbm_bytes
+            nonlocal unique_hbm_bytes, pin_overflow
             if on_hbm:
                 ck = (p.q.data_ptr(), p.q.nbytes)
                 if dedup and ck in moved_cache:
@@ -284,10 +251,12 @@ class W4A8MoEPool:
             q_cpu = p.q.contiguous()
             sr_cpu = p.s_rel.contiguous()
             sc_cpu = p.s_channel.contiguous()
-            if pin_overflow and self.device.type == "npu":
-                q_cpu = q_cpu.pin_memory()
-                sr_cpu = sr_cpu.pin_memory()
-                sc_cpu = sc_cpu.pin_memory()
+            if pin_overflow and self.device.type == "cuda":
+                try:
+                    q_cpu, sr_cpu, sc_cpu = (t.pin_memory() for t in (q_cpu, sr_cpu, sc_cpu))
+                except RuntimeError as exc:
+                    print(f"[magi2] W4A8 pin limit reached, using pageable host memory: {exc}", flush=True)
+                    pin_overflow = False
             return PackedW4A8(
                 q_cpu, sr_cpu, sc_cpu,
                 p.codebook.contiguous().to(self.device),
@@ -295,7 +264,7 @@ class W4A8MoEPool:
             )
 
         for idx, (key, gu_h, dn_h) in enumerate(raw_heads):
-            on_hbm = idx < max_hbm_heads or gu_h.q.device.type == "npu"
+            on_hbm = idx < max_hbm_heads or gu_h.q.device.type == "cuda"
             gu_p = place(gu_h, on_hbm)
             dn_p = place(dn_h, on_hbm)
             self.positions[key] = idx
@@ -305,16 +274,22 @@ class W4A8MoEPool:
             else:
                 self.host_count += 1
 
-        if self.host_count == 0 and self.device.type == "npu":
+        if self.host_count == 0 and self.device.type == "cuda":
             for m in modules:
                 m.W_gate_up_w4a8 = None
                 m.W_down_w4a8 = None
 
+        if self.unpack_stream is not None:
+            # Initial weights, lookup tables and unpack slots were created on the
+            # current stream. Fence those writes before the first unpack.
+            fp8_e4m3fn_lut(self.device)
+            self.unpack_stream.wait_stream(torch.cuda.current_stream(self.device))
         self.unique_hbm_gib = unique_hbm_bytes / GIB
+        workspace = sum(w.q.nbytes + w.scale.nbytes for slot in self.slots for w in slot)
         print(
             f"[magi2][W4A8-ConvRot] MoE heads HBM-resident={self.hbm_count}/{len(raw_heads)} "
             f"(host_overflow={self.host_count}), unique_packed={self.unique_hbm_gib:.2f} GiB, "
-            f"unpack_slots={len(self.slots)} (~1.50 GiB), reserve={reserve_gib:g} GiB",
+            f"unpack_slots={len(self.slots)} ({workspace / GIB:.2f} GiB), reserve={reserve_gib:g} GiB",
             flush=True,
         )
 
@@ -325,24 +300,26 @@ class W4A8MoEPool:
         _, gu_p, dn_p = self.items[idx]
         dst_gu, dst_dn = self.slots[slot_id]
         consumed = self.done_events.pop(slot_id, None)
-        with torch.npu.stream(self.unpack_stream):
+        with torch.cuda.stream(self.unpack_stream):
             if consumed is not None:
                 self.unpack_stream.wait_event(consumed)
             for p, dst in ((gu_p, dst_gu), (dn_p, dst_dn)):
-                q_dev = p.q if p.q.device.type == "npu" else p.q.to(self.device, non_blocking=True)
-                sr_dev = p.s_rel if p.s_rel.device.type == "npu" else p.s_rel.to(self.device, non_blocking=True)
-                sc_dev = p.s_channel if p.s_channel.device.type == "npu" else p.s_channel.to(self.device, non_blocking=True)
+                q_dev = p.q if p.q.device.type == "cuda" else p.q.to(self.device, non_blocking=True)
+                sr_dev = p.s_rel if p.s_rel.device.type == "cuda" else p.s_rel.to(self.device, non_blocking=True)
+                sc_dev = p.s_channel if p.s_channel.device.type == "cuda" else p.s_channel.to(self.device, non_blocking=True)
                 unpack_to_int8_kn(q_dev, sr_dev, p.codebook, p.pair_lut, out=dst.q)
                 dst.scale.copy_(sc_dev, non_blocking=True)
-            ev = torch.npu.Event()
+                del q_dev, sr_dev, sc_dev
+            ev = torch.cuda.Event()
             ev.record(self.unpack_stream)
             self.ready_events[idx] = ev
 
     def begin(self) -> None:
         if not self.slots:
             return
-        self.ready_events.clear()
-        self.done_events.clear()
+        if self.ready_events:
+            raise RuntimeError("A previous W4A8 forward is still active")
+        # Keep the previous pass's consumer events until each slot is reused.
         for i in range(min(self.num_slots, len(self.items))):
             self._schedule_unpack(i)
 
@@ -357,27 +334,27 @@ class W4A8MoEPool:
         if ev is None:
             self._schedule_unpack(idx)
             ev = self.ready_events.pop(idx)
-        torch.npu.current_stream(self.device).wait_event(ev)
+        torch.cuda.current_stream(self.device).wait_event(ev)
         return self.slots[idx % self.num_slots]
 
     def release(self, m, head: int) -> None:
         if not self.slots:
             return
         idx = self.positions[(id(m), head)]
-        ev = torch.npu.Event()
-        ev.record(torch.npu.current_stream(self.device))
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(self.device))
         self.done_events[idx % self.num_slots] = ev
         if idx + self.num_slots < len(self.items):
             self._schedule_unpack(idx + self.num_slots)
 
     def end(self, *, aborted: bool = False) -> None:
-        if self.device.type == "npu" and (self.ready_events or aborted):
-            torch.npu.synchronize(self.device)
+        if self.device.type == "cuda" and (self.ready_events or aborted):
+            torch.cuda.synchronize(self.device)
             self.ready_events.clear()
             self.done_events.clear()
 
     def close(self) -> None:
-        if self.device.type == "npu":
-            torch.npu.synchronize(self.device)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
         self.slots.clear()
         self.items.clear()

@@ -474,7 +474,7 @@ def get_or_cache_video_oracle(
     rec = decode_video_latents_bs1(ad, z_all, t_phys=t_phys)
     del ad
     gc.collect()
-    torch.npu.empty_cache()
+    torch.cuda.empty_cache()
     tmp = p.with_suffix(f".pt.pid{os.getpid()}.partial")
     torch.save(rec.half(), tmp)
     tmp.rename(p)
@@ -496,7 +496,7 @@ def get_or_cache_2d_oracle(
     rec = decode_latents_batched(ad, z_all_4d, batch_size=1)
     del ad
     gc.collect()
-    torch.npu.empty_cache()
+    torch.cuda.empty_cache()
     tmp = p.with_suffix(f".pt.pid{os.getpid()}.partial")
     torch.save(rec.half(), tmp)
     tmp.rename(p)

@@ -1,7 +1,7 @@
 """Run a single real UniLatent translation without a MAGI backbone or an LTX DiT.
 
 UNI_TEST_SIZE is 'tiny', '448x256', or '896x512'. Expose a single device
-with ASCEND_RT_VISIBLE_DEVICES and set UNI_TEST_DEVICE=npu:0 for an NPU test.
+with CUDA_VISIBLE_DEVICES and set UNI_TEST_DEVICE=cuda:0 for a GPU test.
 """
 import os
 import torch
@@ -21,22 +21,21 @@ def main():
     torch.set_num_threads(6 if tiny else 4)
     torch.manual_seed(81 if tiny else 73)
     device = os.getenv("UNI_TEST_DEVICE", "cpu")
-    if device.startswith("npu"):
-        import torch_npu  # noqa: F401
+    if device.startswith("cuda"):
 
-        if not os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").isdigit() or torch.npu.device_count() != 1:
-            raise RuntimeError("Expose only one NPU for the smoke test")
-        torch.npu.set_device(0)
-        torch.npu.set_per_process_memory_fraction(limit, 0)
-        if torch.npu.mem_get_info(0)[0] < free * 2**30:
+        if torch.cuda.device_count() != 1:
+            raise RuntimeError("Expose only one GPU for the smoke test")
+        torch.cuda.set_device(0)
+        torch.cuda.set_per_process_memory_fraction(limit, 0)
+        if torch.cuda.mem_get_info(0)[0] < free * 2**30:
             raise RuntimeError("Insufficient free memory for test")
 
     x = torch.randn(1, 48, t, h, w)
     z = uni_route.convert(x, **uni_args(), device=device).cpu()
     assert z.shape == (1, 128, 1 + t // 2, h // 2, w // 2) and z.isfinite().all() and z.std() > 0
     print("PASS real UniLatent", size, device, list(x.shape), list(z.shape), z.std().item())
-    if device.startswith("npu"):
-        print("peak MiB", torch.npu.max_memory_allocated() / 2**20)
+    if device.startswith("cuda"):
+        print("peak MiB", torch.cuda.max_memory_allocated() / 2**20)
 
 
 if __name__ == "__main__":

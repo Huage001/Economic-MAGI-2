@@ -1,8 +1,11 @@
-"""CPU-only FlashVSR tests with tiny random weights, no checkpoints or NPU needed."""
+"""CPU-only FlashVSR tests with tiny random weights, no checkpoints or GPU needed."""
 import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from test_official_bsa import dense_oracle
 
 import numpy as np
 import torch
@@ -43,6 +46,11 @@ class GridTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
         torch.set_num_threads(1)
+        # The tiny CPU network uses float32 and head_dim 24. Its purpose is
+        # to verify grid scheduling, noise and stitching independently of CUDA.
+        bsa = patch("vendor.flash.wan_sr.wan_video_dit.block_sparse_attn_func", dense_oracle)
+        bsa.start()
+        self.addCleanup(bsa.stop)
 
     def test_plan(self):
         for h,w in [(1,1), (6,95), (32,56), (64,112), (90,160), (180,320), (321,31)]:

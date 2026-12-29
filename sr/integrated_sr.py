@@ -1,4 +1,4 @@
-"""One eight-rank HCCL pool. Keep LTX packed and lend MAGI expert memory to SR."""
+"""One eight-rank NCCL pool. Keep LTX packed and lend MAGI expert memory to SR."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -55,12 +55,12 @@ class IntegratedSR:
             prepare_runtime()
             if os.getenv("LTX_TP_CHECK") == "1":
                 from test_tp_linear import real_layers, compare
-                with torch.random.fork_rng(devices=[self.device.index], device_type="npu"):
+                with torch.random.fork_rng(devices=[self.device.index], device_type="cuda"):
                     torch.manual_seed(42)
                     for layer in real_layers("auto", torch.bfloat16):
                         compare(*layer, self.device, torch.bfloat16, 129, dist.group.WORLD)
                 del layer
-                torch.npu.empty_cache()
+                torch.cuda.empty_cache()
             self.mapper = ResidentMapper(self.device, self.ctrl)
             with tempfile.TemporaryDirectory(dir=ROOT / "logs") as tmp:
                 if self.rank == 0:
@@ -92,9 +92,9 @@ class IntegratedSR:
                    seed=42, frames=geo["frames"], fps=geo["fps"], audio_rate=RATE))
 
     def release_cache(self):
-        torch.npu.synchronize(self.device)
-        torch.npu.empty_cache()
-        return torch.npu.mem_get_info(self.device)[0] / GIB
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        return torch.cuda.mem_get_info(self.device)[0] / GIB
 
     def backends(self):
         from flash_backend import available
@@ -148,7 +148,7 @@ class IntegratedSR:
         if self.parked:
             pool.demote_parked(self.pipeline.model, self.parked)
             self.parked.clear()
-        torch.npu.synchronize(self.device)
+        torch.cuda.synchronize(self.device)
         elapsed = time.perf_counter() - start
         if not self.rank:
             print(f"[SR8] MAGI restored {can_restore} heads in {elapsed:.3f}s, "
@@ -156,7 +156,7 @@ class IntegratedSR:
         return can_restore
 
     def overlap_mux(self, encode):
-        # All NPU operations stay on this rank's original worker thread. RGB
+        # All GPU operations stay on this rank's original worker thread. RGB
         # frames and PCM are on CPU at this point. Only rank 0 runs FFmpeg.
         def timed_mux():
             start = time.perf_counter()
@@ -180,7 +180,8 @@ class IntegratedSR:
                 except Exception as exc:
                     error = f"mux: {type(exc).__name__}: {exc}"
         reports = [None]*self.ws
-        dist.all_gather_object(reports, (error, restore_s, recovered), group=self.ctrl)
+        with torch.inference_mode(False):
+            dist.all_gather_object(reports, (error, restore_s, recovered), group=self.ctrl)
         if any(r[0] for r in reports):
             raise RuntimeError(f"SR handoff failed: {reports}")
         if not self.rank:
@@ -195,7 +196,7 @@ class IntegratedSR:
         return mux_s
 
     def render(self, job, *, ltx_noise=None, ltx_steps=None):
-        torch.npu.reset_peak_memory_stats(self.device)
+        torch.cuda.reset_peak_memory_stats(self.device)
         start = time.perf_counter()
         self.mapper.run(job, int(os.getenv("UNI_MAX_WAN_TOKENS","7")))
         mapped = time.perf_counter()
@@ -231,7 +232,7 @@ class IntegratedSR:
                 raise RuntimeError(f"Insufficient SR workspace after offload: {min(minima):.2f} GiB")
             t0, t1, result = self.render(job, ltx_noise=ltx_noise, ltx_steps=ltx_steps)
             self.release_cache()
-            local = dict(rank=self.rank, peak_mib=round(torch.npu.max_memory_allocated(self.device)/2**20),
+            local = dict(rank=self.rank, peak_mib=round(torch.cuda.max_memory_allocated(self.device)/2**20),
                          parked=self.offloaded, **self.hot.stats())
             metrics = [None]*self.ws
             dist.all_gather_object(metrics, local, group=self.ctrl)

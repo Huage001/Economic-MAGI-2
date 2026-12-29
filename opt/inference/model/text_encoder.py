@@ -1,7 +1,7 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
-# Modified for Ascend: stream individual Qwen linear projections to the NPU, keeping the rest on the host.
+# Modified for CUDA: stream individual Qwen linear projections to the GPU, keeping the rest on the host.
 
 """Joint prompt / reference encoder: Qwen3.5-27B reads the reference images and videos and the prompt in one chat
 message, and the DiT is conditioned on the hidden states (two layers below the top) of the prompt part.
@@ -131,7 +131,7 @@ class JointTextEncoder:
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
         target = torch.device(device)
-        mode = os.getenv("MAGI2_TEXT_MODE", "stream" if target.type == "npu" else "cpu")
+        mode = os.getenv("MAGI2_TEXT_MODE", "stream" if target.type == "cuda" else "cpu")
         if mode not in ("stream", "cpu"):
             raise ValueError("MAGI2_TEXT_MODE must be 'stream' or 'cpu'")
         # Never put the full encoder on rank 0 alongside the DiT, even if a custom config disables offload.
@@ -266,41 +266,36 @@ class JointTextEncoder:
         return feature
 
 
-class _W8LinearNPU(torch.nn.Module):
-    """Dynamic W8A8 + FRACTAL_NZ linear for Qwen3.5-27B PP resident layers on Ascend 910B3."""
+class _W8LinearCUDA(torch.nn.Module):
+    """Symmetric per-output W8 plus per-token dynamic A8 for the Qwen PP shard."""
 
     def __init__(self, layer: torch.nn.Linear):
         super().__init__()
-        import torch_npu
         from .w8a8_moe import quantize_rows
 
-        q, scale = quantize_rows(layer.weight.data)
-        wq = torch_npu.npu_format_cast(q.T.contiguous(), 29) if os.getenv("MAGI2_W8A8_NZ", "0") == "1" else q.T.contiguous()
-        self.register_buffer("wq", wq)
+        q, scale = quantize_rows(layer.weight.detach())
+        self.register_buffer("wq", q.T.contiguous())
         self.register_buffer("ws", scale.to(torch.bfloat16).contiguous())
         self.bias = layer.bias
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        import torch_npu
+        from .cuda_quant import int8_linear
         from .w8a8_moe import quantize_rows
 
-        orig_shape = x.shape
-        qx, sx = quantize_rows(x.reshape(-1, orig_shape[-1]))
-        y = torch_npu.npu_quant_matmul(
-            qx, self.wq, self.ws, pertoken_scale=sx, output_dtype=torch.bfloat16
-        )
+        qx, sx = quantize_rows(x.reshape(-1, x.shape[-1]))
+        y = int8_linear(qx, self.wq, sx, self.ws, x.dtype)
         if self.bias is not None:
             y = y + self.bias
-        return y.view(*orig_shape[:-1], -1)
+        return y.reshape(*x.shape[:-1], self.wq.shape[1])
 
 
 def _quantize_qwen_mlp_attn(module: torch.nn.Module) -> None:
-    """Quantize MLP and full-attention projections to W8A8+NZ while keeping GatedDeltaNet in BF16 for high cosine."""
+    """Quantize MLP and full-attention projections to W8A8 while keeping GatedDeltaNet in BF16 for high cosine."""
     for name, child in list(module.named_children()):
         if name == "linear_attn":
             continue
         if isinstance(child, torch.nn.Linear) and child.weight.shape[0] >= 512 and child.weight.shape[1] >= 512:
-            setattr(module, name, _W8LinearNPU(child))
+            setattr(module, name, _W8LinearCUDA(child))
         else:
             _quantize_qwen_mlp_attn(child)
 
@@ -323,7 +318,7 @@ def _prompt_cache_key(prompt: str, groups: list[dict]) -> str:
 
 
 class DistributedPPTextEncoder:
-    """4-card / 8-card Pipeline-Parallel resident Qwen3.5-27B encoder (~1.1s cold, ~0.1ms cached).
+    """4-card / 8-card Pipeline-Parallel resident Qwen3.5-27B encoder.
 
     Shards the 64 Qwen3.5 decoder layers evenly across all ranks (16 layers/rank on 4 cards,
     8 layers/rank on 8 cards). Supports pp_w8a8 (~8.5 GiB/rank on 4 cards, ~4.3 GiB on 8 cards)
@@ -379,8 +374,7 @@ class DistributedPPTextEncoder:
         self._cpu_shadow: list[tuple[torch.nn.Module, str, bool, torch.Tensor]] = []
         if self._offload:
             self.layers.cpu()
-            # Keep a permanent pinned CPU shadow copy so stage-in uses parallel fast H2D DMA
-            # and offload simply rebinds to CPU with ZERO D2H copy!
+            # Reuse host storage between requests, releasing the CUDA copy after PP.
             for mod in self.layers.modules():
                 for pname, param in list(mod._parameters.items()):
                     if param is not None:
@@ -413,8 +407,8 @@ class DistributedPPTextEncoder:
             self._visual_shell = None
             del qmodel, lm
         gc.collect()
-        if self.device.type == "npu":
-            torch.npu.empty_cache()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def _build_inputs_rank0(self, prompt: str, groups: list[dict]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         helper = object.__new__(JointTextEncoder)
@@ -447,7 +441,8 @@ class DistributedPPTextEncoder:
             pos_ids = pos_ids[0]
         if pos_ids is None:
             pos_ids = torch.arange(ids.shape[1]).view(1, 1, -1).expand(3, 1, -1)
-        return embeds, pos_ids.to(self.device), inputs["attention_mask"].to(self.device), pstart
+        return (embeds, pos_ids.to(self.device, dtype=torch.long).contiguous(),
+                inputs["attention_mask"].to(self.device, dtype=torch.long).contiguous(), pstart)
 
     @torch.inference_mode()
     def encode_distributed(self, prompt: str, groups: list[dict]) -> torch.Tensor | None:
@@ -507,14 +502,14 @@ class DistributedPPTextEncoder:
                 dist.send(h.contiguous(), dst=self.rank + 1)
         finally:
             if self._offload:
-                # Zero-copy offload: rebind directly back to permanent pinned CPU shadow (0.00s D2H)!
+                # Restore the CPU shadow without copying GPU data back.
                 for mod, name, is_param, cpu_t in self._cpu_shadow:
                     if is_param:
                         mod._parameters[name].data = cpu_t
                     else:
                         mod._buffers[name] = cpu_t
-                if self.device.type == "npu":
-                    torch.npu.empty_cache()
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
 
         if self.feature_owner != 0:
             if self.rank == self.feature_owner:

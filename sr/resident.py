@@ -118,9 +118,7 @@ def supervise(devices, warm):
                 raise RuntimeError("A temporal x2 upscaler is required")
             for card in sorted(devices):
                 stack.enter_context(reserve_card(card))
-            env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, devices)))
-            env.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
-            env.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "auto")
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(map(str, devices)))
             cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone",
                    f"--nproc_per_node={len(devices)}", str(BASE / "resident_worker.py")]
             if warm:
@@ -134,7 +132,7 @@ def supervise(devices, warm):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["resident-start", "resident-status", "resident-stop", "supervise"])
-    p.add_argument("--devices", default="4,5,6,7")
+    p.add_argument("--devices", default=os.getenv("CUDA_VISIBLE_DEVICES", os.getenv("MAGI2_DEVICES", "4,5,6,7")))
     p.add_argument("--warm-job", type=Path, help="Preload using a copy of this Wan bundle")
     args = p.parse_args()
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -150,9 +148,9 @@ def main():
     if args.action == "resident-stop":
         submit("stop")
         return
-    devices = [int(d) for d in args.devices.split(",")]
-    if len(devices) not in (2, 4, 8) or len(set(devices)) != len(devices) or not set(devices) <= set(range(8)):
-        p.error("Specify 2, 4 or 8 distinct physical NPU indices")
+    devices = [d.strip() for d in args.devices.split(",")]
+    if len(devices) not in (2, 4, 8) or len(set(devices)) != len(devices) or not all(devices):
+        p.error("Specify 2, 4 or 8 distinct visible GPUs")
     if args.warm_job:
         args.warm_job = args.warm_job.resolve()
         if not (args.warm_job / "sample_000.wan.safetensors").is_file():

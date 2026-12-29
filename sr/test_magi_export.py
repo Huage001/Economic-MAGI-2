@@ -1,4 +1,4 @@
-"""Verify the live MAGI sampler handoff on both presets with small synthetic stand-ins for DiT and encoders."""
+"""Verify the live MAGI sampler handoff with small synthetic stand-ins for DiT and encoders."""
 
 from pathlib import Path
 from unittest.mock import patch
@@ -16,9 +16,11 @@ def run():
     pipe = object.__new__(magi.Magi2Pipeline)
     pipe.ec = load_config(ROOT / "opt/configs/magi2.json").evaluation_config
     pipe.model = object()
+    pipe.pp_text_encoder = None
+    pipe._offload_non_dit = False
     pipe.sr_export = True
     pipe.device = torch.device("cpu")
-    pipe._encode_conditions = lambda req, w, h: dict(
+    pipe._encode_conditions = lambda req, w, h, pre_text=None: dict(
         text=torch.randn(7, 5120),
         ref_images=[],
         ref_videos=[],
@@ -31,10 +33,11 @@ def run():
     def standin(model, seq, **opts):
         assert opts["steps"] == 16 and opts["first_frame"] is None
         assert opts["video"].shape == (48, *seq.grid)
+        seq.handoff, seq.teacache_enabled = {}, False
         return opts["video"], opts["audio"]
 
     with TemporaryDirectory() as td, patch.object(magi, "denoise", standin):
-        for res in ("256p", "540p"):
+        for res in ("256p", "540p", "720p"):
             for seconds in (2, 10):
                 req = magi.Request(
                     prompt="A red fox", resolution=res, fps=12.5, seconds=seconds, enhance_prompt=False

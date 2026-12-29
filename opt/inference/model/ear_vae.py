@@ -27,7 +27,7 @@
 # Modified by SandAI: inference only, in the one configuration of the 44.1 kHz εar-VAE (snake activations,
 # transposed-convolution upsampling, a rotary self-attention transformer before the decoder), the attention in
 # FlashAttention; the encoder returns the posterior mean; the latents are normalized for MAGI-2.
-# Modified for Ascend deployment: host-side attention uses PyTorch SDPA and restricted checkpoint loading.
+# Modified for CUDA deployment: host-side attention uses PyTorch SDPA and restricted checkpoint loading.
 
 """The εar-VAE audio VAE: 44.1 kHz stereo waveforms <-> 64-channel latents at 1/1024 of the sample rate."""
 

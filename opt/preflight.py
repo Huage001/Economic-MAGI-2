@@ -9,7 +9,6 @@ from collections import defaultdict
 from pathlib import Path
 import numpy as np
 import torch
-import torch_npu
 from safetensors import safe_open
 from transformers import AutoProcessor, Qwen3_5Config, Qwen3_5Model
 from inference.common.magi2_config import load_config
@@ -78,9 +77,9 @@ def main():
     assert arch.num_layers == 40 and ec.num_inference_steps == 16
     assert pipeline.latent_lengths(2.0, 12.5, ec.vae_stride[0]) == (7, 87)
     assert version("transformers") == TRANSFORMERS_VERSION
-    for name in ("npu_grouped_matmul", "npu_quant_matmul", "npu_dynamic_quant", "npu_fusion_attention"):
-        assert callable(getattr(torch_npu, name))
-    print("PASS offline stack", torch.__version__, torch_npu.__version__, TRANSFORMERS_VERSION)
+    if not torch.version.cuda or not torch.distributed.is_nccl_available():
+        raise RuntimeError("Install CUDA PyTorch with NCCL support")
+    print("PASS offline stack", torch.__version__, torch.version.cuda, TRANSFORMERS_VERSION)
     with torch.device("meta"):
         model = Magi2Transformer(arch)
     inventory(ec.model_path, model, "", args.complete)

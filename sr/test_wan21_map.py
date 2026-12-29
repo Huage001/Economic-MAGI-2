@@ -1,4 +1,4 @@
-"""CPU checks, with optional Gloo and resident NPU coverage.
+"""CPU checks, with optional Gloo and resident GPU coverage.
 
 python -B test_wan21_map.py
 torchrun --standalone --nproc_per_node=8 test_wan21_map.py
@@ -94,12 +94,11 @@ def check(group, rank, ws):
 
 
 def check_resident(group):
-    import torch_npu  # noqa: F401
 
     from uni_sp import ResidentMapper
 
-    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
-    torch.npu.set_device(device)
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
     mapper = ResidentMapper(device, group)
     rng = torch.Generator().manual_seed(707)
     for t, h, w in [(1, 4, 5), (2, 7, 5), (5, 9, 8), (32, 7, 9)]:

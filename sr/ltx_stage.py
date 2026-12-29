@@ -19,7 +19,7 @@ from safetensors.torch import save_file
 
 
 def enable_eager_compat():
-    # PyTorch 2.7 lacks this compile annotation. The Ascend path runs eager.
+    # PyTorch 2.7 lacks this compile annotation. Run the eager path when the annotation is missing.
     if not hasattr(torch.compiler, "nested_compile_region"):
         torch.compiler.nested_compile_region = lambda fn: fn
 
@@ -106,7 +106,7 @@ def _contexts(api, paths, prompt, device, dtype, context_path, save_path, prompt
     else:
         encoder = api.PromptEncoder(paths, dtype, device)
         if prompt_adapter is not None:
-            encoder = prompt_adapter(encoder, attention=_npu_attention if device.type == "npu" else None)
+            encoder = prompt_adapter(encoder, attention=_cuda_attention if device.type == "cuda" else None)
         ctx = encoder([prompt], enhance_first_prompt=False)[0]
         video, audio = ctx.video_encoding, ctx.audio_encoding
     video = _context_tensor(video, "video context")
@@ -141,15 +141,15 @@ def _temporal_x2(fps, temporal_upscaler_path):
 
 def _audio(api, checkpoint, waveform, duration, device=None):
     # Decode MAGI's EAR latent upstream. LTX has its own audio VAE and frame rate.
-    # Compute mel features on the host (no complex NPU STFT), then run the heavy Conv2D AudioEncoder on NPU (~30x faster!).
+    # Compute mel features on the host, then run the heavy Conv2D AudioEncoder on GPU (~30x faster!).
     samples = round(duration * 44100)
     pcm = waveform.detach().to(device="cpu", dtype=torch.float32)[..., :samples].contiguous()
     if pcm.shape[-1] < samples:
         pcm = torch.nn.functional.pad(pcm, (0, samples - pcm.shape[-1]))
     clip = api.Audio(waveform=pcm, sampling_rate=44100)
     shape = api.AudioLatentShape.from_duration(batch=1, duration=duration, channels=8, mel_bins=16)
-    use_npu = device is not None and torch.device(device).type == "npu" and os.getenv("LTX_AUDIO_NPU", "1") == "1"
-    if use_npu:
+    use_cuda = device is not None and torch.device(device).type == "cuda" and os.getenv("LTX_AUDIO_CUDA", "1") == "1"
+    if use_cuda:
         from ltx_core.model.audio_vae.ops import AudioProcessor
 
         enc = api.AudioConditioner(checkpoint, torch.bfloat16, torch.device(device))
@@ -176,86 +176,41 @@ def _audio(api, checkpoint, waveform, duration, device=None):
     return z[:, :, : shape.frames].contiguous()
 
 
-_MASK_CACHE: dict[tuple, tuple[int, torch.Tensor | None]] = {}
-
-
-def _npu_mask(mask, batch, queries, keys):
-    # PyTorch bool True means keep. Ascend fused attention expects True to drop.
+def _cuda_mask(mask, batch, queries, keys):
+    """Normalize a keep mask or additive logit bias without expanding the query axis."""
     if mask is None:
         return None
-    key = (id(mask), mask.data_ptr(), tuple(mask.shape), mask.dtype, batch, queries, keys)
-    try:
-        ver = mask._version
-    except RuntimeError:
-        ver = 0
-    hit = _MASK_CACHE.get(key)
-    if hit is not None and hit[0] == ver and hit[2] is mask:
-        return hit[1]
-    if mask.dtype == torch.bool:
-        invalid = ~mask
-    else:
-        if not ((mask == 0) | (mask <= -1000)).all().item():
-            raise ValueError("LTX fused attention expects a binary padding mask")
-        invalid = mask < 0
-    if not invalid.any().item():
-        res = None
-    else:
-        if invalid.ndim == 2:
-            invalid = invalid.unsqueeze(0)
-        if invalid.ndim == 3:
-            invalid = invalid.unsqueeze(1)
-        res = invalid.expand(batch, -1, queries, keys).contiguous()
-    if len(_MASK_CACHE) > 32:
-        _MASK_CACHE.clear()
-    _MASK_CACHE[key] = (ver, res, mask)
-    return res
+    if mask.ndim == 2:
+        mask = mask[None, None, :, :]
+    elif mask.ndim == 3:
+        mask = mask[:, None, :, :]
+    if (mask.ndim != 4 or mask.shape[0] not in (1, batch)
+            or mask.shape[-2] not in (1, queries) or mask.shape[-1] != keys):
+        raise ValueError(f"Invalid attention mask shape {tuple(mask.shape)}")
+    return mask if mask.dtype == torch.bool or mask.is_floating_point() else mask.bool()
 
 
-def _npu_attention(q, k, v, heads, mask=None):
-    import torch_npu
-
+def _cuda_attention(q, k, v, heads, mask=None):
+    """PyTorch chooses the available CUDA SDPA backend. True entries are kept."""
     b, n, d = q.shape
-    width = d // heads
-    dtype = v.dtype
-    use_bsnd = os.getenv("LTX_NPU_ATTN_BSND", "0") == "1"
-    if use_bsnd:
-        # Zero-copy BSND layout avoids 4x huge [B,S,H,D]->[B,H,S,D] contiguous copies per layer!
-        q4 = (q if q.dtype == dtype else q.to(dtype)).reshape(b, n, heads, width)
-        k4 = (k if k.dtype == dtype else k.to(dtype)).reshape(b, -1, heads, width)
-        v4 = v.reshape(b, -1, heads, width)
-        invalid = _npu_mask(mask, b, n, k4.size(1))
-        out = torch_npu.npu_fusion_attention(
-            q4,
-            k4,
-            v4,
-            head_num=heads,
-            input_layout="BSND",
-            scale=width**-0.5,
-            atten_mask=invalid,
-            keep_prob=1.0,
-            sparse_mode=0,
-        )[0]
-        return out.reshape(b, n, d)
-    q, k, v = (x.to(dtype).reshape(b, -1, heads, width).transpose(1, 2).contiguous() for x in (q, k, v))
-    invalid = _npu_mask(mask, b, n, k.size(-2))
-    out = torch_npu.npu_fusion_attention(
-        q,
-        k,
-        v,
-        head_num=heads,
-        input_layout="BNSD",
-        scale=width**-0.5,
-        atten_mask=invalid,
-        keep_prob=1.0,
-        sparse_mode=0,
-    )[0]
-    return out.transpose(1, 2).reshape(b, n, d)
+    if d % heads:
+        raise ValueError(f"Attention width {d} does not divide into {heads} heads")
+    q, k, v = (x.to(v.dtype).reshape(b, -1, heads, d//heads).transpose(1, 2) for x in (q,k,v))
+    bias = _cuda_mask(mask, b, n, k.size(-2))
+    if bias is not None and bias.dtype not in (torch.bool, torch.float32, v.dtype):
+        bias = bias.to(v.dtype)
+    y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0)
+    return y.transpose(1, 2).reshape(b, n, d)
+
+
+# Keep the original callable entry point usable by existing stage factories.
+_npu_attention = _cuda_attention
 
 
 def _empty_cache(device):
-    if device.type == "npu":
-        torch.npu.synchronize(device)
-        torch.npu.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
 
 
 def _sigma_schedule(sigmas):
@@ -422,11 +377,11 @@ def refine(
         t3 = time.perf_counter()
         factory = stage_factory or api.DiffusionStage.from_checkpoint
         stage = factory(paths.transformer(), dtype, device, **(stage_options or {}))
-        if attention is None and device.type == "npu" and hasattr(stage, "with_attention"):
-            attention = _npu_attention
+        if attention is None and device.type == "cuda" and hasattr(stage, "with_attention"):
+            attention = _cuda_attention
         if attention is not None:
             stage = stage.with_attention(attention)
-        if device.type == "npu" and hasattr(stage, "_transformer_builder") and hasattr(stage, "with_builder"):
+        if device.type == "cuda" and hasattr(stage, "_transformer_builder") and hasattr(stage, "with_builder"):
             from ltx_block_sparse import create_block_sparse_video_attn_op, enabled_from_env, keep_from_env
 
             if enabled_from_env():
@@ -455,8 +410,8 @@ def refine(
         if piece.ndim != 4 or piece.shape[1:] != output.shape[1:] or offset + len(piece) > frames:
             raise RuntimeError(f"Unexpected LTX decoder chunk {tuple(piece.shape)}")
         for block in piece.split(8):
-            if block.device.type == "npu":
-                # Convert BF16 -> FP32 -> uint8 on NPU before D2H (2x less PCIe, ~50x faster than CPU FP32 loop).
+            if block.device.type == "cuda":
+                # Convert BF16 -> FP32 -> uint8 on GPU before D2H (2x less PCIe, ~50x faster than CPU FP32 loop).
                 if not torch.isfinite(block).all().item():
                     raise ValueError("decoded RGB has nonfinite values")
                 u8 = block.float().clamp_(0, 1).mul_(255).round_().to(torch.uint8).cpu()

@@ -89,7 +89,7 @@ def decode_turbo_parallel(
     """Call on every rank with identical [C,T,H,W] latents and a lazy local VAE getter.
 
     Ranks without work need no decoder. The communication device is latent.device
-    (CPU for Gloo, local NPU for HCCL). Rank 0 returns CPU THWC uint8 including
+    (CPU for Gloo, local GPU for NCCL). Rank 0 returns CPU THWC uint8 including
     copies of the last valid frame. Other ranks return None.
     """
     if latent.ndim != 4 or min(latent.shape) < 1 or type(tail) is not int or tail < 0:
@@ -153,7 +153,7 @@ def decode_turbo_parallel(
             if rank == 0:
                 for owner, window in enumerate(batch[1:], start=1):
                     dest = result[window.frames]
-                    # Gloo can receive directly into the result. HCCL needs just
+                    # Gloo can receive directly into the result. NCCL needs just
                     # one window-sized device buffer, never a full-clip gather.
                     buf = dest if device.type == "cpu" else torch.empty_like(dest, device=device)
                     dist.recv(buf, src=owner)

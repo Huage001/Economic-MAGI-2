@@ -1,0 +1,4 @@
+# Install after the CUDA build of torch and requirements-venv.txt.
+# Use pip install --no-build-isolation -r requirements-sparse.txt and a matching CUDA Toolkit.
+minimax-h3-sparse-attention[cuda] @ git+https://github.com/zechengtang/Spark-H3.git@fa30ffca9d72c697f7e8de4c6784552330727548
+block_sparse_attn @ git+https://github.com/mit-han-lab/Block-Sparse-Attention.git@49d6c39e4dc0303442cda3bb758b3925d4399c49
