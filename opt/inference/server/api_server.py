@@ -136,6 +136,8 @@ def _build_env_overrides(params: dict[str, Any]) -> dict[str, str]:
             raise ValueError("attn_sp must be kv or ulysses")
         env["MAGI2_ATTN_SP"] = str(params["attn_sp"])
     if params.get("spark_gqa_shared_kv") is not None:
+        if not isinstance(params["spark_gqa_shared_kv"], bool):
+            raise ValueError("spark_gqa_shared_kv must be a JSON boolean")
         env["MAGI2_SPARK_GQA_SHARED_KV"] = "1" if params["spark_gqa_shared_kv"] else "0"
     cache_mode = str(params.get("cache_mode") or "").strip().lower()
     if cache_mode and cache_mode not in CACHE_MODES:
@@ -169,6 +171,11 @@ def _prepare_large_request(pipeline, req):
     latent_t, _ = latent_lengths(req.seconds, req.fps, stride)
     frames = 1 + stride * (latent_t - 1) + tail_frames(req.fps)
     scale = width * height * latent_t / (1280 * 720 * 32)
+    sr = getattr(pipeline, "resident_sr", None)
+    if getattr(sr, "int4", None) is not None:
+        # Make a single residency decision to avoid restoring and immediately parking the same experts.
+        sr.before_generate(max(sr.min_generate, 12.5 * scale))
+        return
     if scale < 0.75:
         return
     from inference.model.expert_pool import ExpertPool
@@ -250,8 +257,9 @@ def _execute_task(pipeline: Magi2Pipeline, task: dict[str, Any]) -> dict[str, An
     )
     overrides = _build_env_overrides(p)
     with _temp_env(overrides):
-        if getattr(pipeline, "resident_sr", None) is not None:
-            pipeline.resident_sr.before_generate()
+        sr = getattr(pipeline, "resident_sr", None)
+        if sr is not None and getattr(sr, "int4", None) is None:
+            sr.before_generate()
         _prepare_large_request(pipeline, req)
         pipeline.run(req, out_path)
         pool = getattr(pipeline.model, "_expert_pool", None)
@@ -483,6 +491,10 @@ async def _resident_socket(dispatcher: MasterDispatcher):
 def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec: float) -> web.Application:
     app = web.Application(client_max_size=16 * 1024 * 1024)
 
+    quant = ("int4" if hasattr(pipeline.model, "_rr_resident_heads") else
+             "w4a8" if hasattr(pipeline.model._expert_pool, "hbm_count") else
+             "w8a8" if os.getenv("MAGI2_W8A8", "1") == "1" else "bf16")
+
     def sr_backends():
         sr = getattr(pipeline, "resident_sr", None)
         return sr.backends() if sr is not None else []
@@ -498,8 +510,13 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         free, total = torch.npu.mem_get_info(pipeline.device)
         layer_info = getattr(pipeline.model, "_loaded_layer_info", {"total_layers": 40, "real_layers": 40, "partial": False})
         pool = getattr(pipeline.model, "_expert_pool", None)
-        if pool is None:
+        if pool is None or (pool is False and not hasattr(pipeline.model, "_rr_resident_heads")):
             pool_info = None
+        elif pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
+            count = pipeline.model._rr_resident_heads
+            total_heads = sum(len(m.rr_heads) for m in pipeline.model.modules() if hasattr(m, "rr_heads"))
+            pool_info = dict(type="RedRomanW4A16", resident_heads=count,
+                             streamed_heads=total_heads-count, total_local_heads=total_heads)
         elif hasattr(pool, "hbm_count"):
             pool_info = {
                 "type": "W4A8MoEPool",
@@ -520,6 +537,7 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
             {
                 "status": "restart_required" if dispatcher.needs_restart else "ok",
                 "chain_version": 1,
+                "quant": quant,
                 "sr_start": True,
                 "sr_backends": sr_backends(),
                 "ltx_controls": ltx_controls(),
@@ -573,6 +591,7 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
                         "default_fps": 25.0,
                         "supported_attn_modes": list(ATTN_MODES),
                         "supported_cache_modes": list(CACHE_MODES),
+                        "quant": {"running": quant, "scope": "server startup", "request": "optional equality check"},
                         "sparse_attention": {"true": "hybrid", "false": "full", "default": "auto"},
                         "teacache": {"true": "teacache", "false": "none"},
                     }
@@ -617,6 +636,8 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         if enable_sr and not -(2**63) <= seed < 2**64:
             return web.json_response({"error": "Invalid Wan seed"}, status=400)
 
+        if "quant" in body and body["quant"] != quant:
+            return web.json_response({"error": f"Running model is {quant}. Select MAGI2_QUANT at startup."}, status=409)
         params = {
             "prompt": prompt,
             "resolution": resolution,

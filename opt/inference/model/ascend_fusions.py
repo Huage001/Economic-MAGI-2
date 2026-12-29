@@ -294,7 +294,7 @@ def _graph_call(res, iters, eps):
     cache = _graphs.cache
     if key not in cache:
         # Bound private graph pools even when serving different clip lengths.
-        if len(cache) >= 2:
+        if len(cache) >= (1 if os.environ.get("MAGI2_QUANT") == "int4" else 2):
             old = next(iter(cache))
             npu.synchronize(old[0])
             del cache[old]

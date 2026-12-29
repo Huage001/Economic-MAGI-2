@@ -4,6 +4,7 @@ set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 source env.sh
+source opt/int4_env.sh
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 case "${1:-plan}" in
     resident-start|resident-status|resident-stop)

@@ -5,8 +5,11 @@
 | 入口 | 适用场景 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 准备原始分片、可选 W4A8、UniLatent、LTX 和 FlashVSR |
+| [可选 RedRoman INT4](docs/INT4.md) | 八卡 W4A16 专家、权重校验、原片和两种超分 |
 | [生成与超分](docs/USAGE.md) | 自定义分辨率、12.5 或 25 fps、TeaCache、稀疏注意力、提前交接、HTTP 分步调用 |
 | [启动脚本](opt/serve_magi2.sh) | 4 卡仅运行 MAGI，8 卡默认同时准备常驻超分 |
+
+默认用 W8A8。已有 RedRoman 分片时，按[八卡 INT4 说明](docs/INT4.md)设置 `MAGI2_RR_DIR`，用 `bash run.sh --quant int4 --check` 替换原始 DiT 的清单检查。服务用 `MAGI2_QUANT=int4` 启动。四卡模式仅适用于原有路径。
 
 ## 环境
 

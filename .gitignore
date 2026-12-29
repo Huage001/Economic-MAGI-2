@@ -28,3 +28,9 @@ w8a8_cache/
 !sr/context_cache/bf81da719e4f3a043d3a3a3a.safetensors
 *.mp4
 *.wav
+
+/opt/ascend_rr/librepack_int4.so*
+/tools/redroman/convert.lock
+/tools/redroman/convert.rc
+/tools/redroman/pack64*.so
+/tools/redroman/base/

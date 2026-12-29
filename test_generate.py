@@ -55,6 +55,27 @@ class GenerateTests(unittest.TestCase):
     def queue(self, *responses):
         self.client.getresponse.side_effect = list(responses)
 
+    def test_int4_requires_exact_service(self):
+        for metadata in ({}, {"quant": "w8a8"}):
+            self.client.reset_mock()
+            self.queue(response({**self.health, **metadata}))
+            self.assertIn("Requested int4", self.invoke("--quant", "int4", rc=1))
+            self.assertEqual(self.client.request.call_count, 1)
+            self.run.assert_not_called()
+
+    def test_quant_forwarded(self):
+        for mode in ("int4", "w8a8"):
+            self.queue(response({**self.health, "quant": mode}), response(self.reply))
+            self.invoke("--quant", mode)
+            self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], mode)
+
+    def test_int4_wan21_preview(self):
+        payload, plan = self.offline("--quant", "int4", "--sr-backend", "wan21",
+                                     "--sr-scale", "4", "--sr-start", "75%")
+        self.assertEqual(payload["quant"], "int4")
+        self.assertEqual(plan["base_steps"], 12)
+        self.assertEqual(plan["output"], [3584, 2048])
+
     def test_defaults_auto_omitted(self):
         payload, plan = self.offline()
         self.assertEqual(payload, dict(prompt="秋林里的赤狐。", resolution="512p", fps=12.5,

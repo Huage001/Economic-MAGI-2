@@ -368,7 +368,7 @@ def _order(transformed: torch.Tensor) -> torch.Tensor:
             _tree_graphs.cache = OrderedDict()
         cache: OrderedDict = _tree_graphs.cache
         if key not in cache:
-            if len(cache) >= 2:
+            if len(cache) >= (1 if os.environ.get("MAGI2_QUANT") == "int4" else 2):
                 old = next(iter(cache))
                 torch.npu.synchronize(old[0])
                 del cache[old]
