@@ -8,7 +8,7 @@ All three branches use `prepare_quant.py`. Run `source env.sh` from the reposito
 |---|---|---|---|
 | main, Ascend910B | `int4` | `MAGI2_RR_DIR`, `$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64), about 265.01 GiB |
 | Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`, `$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4), about 264.31 GiB |
-| main | `nvfp4` | `MAGI2_NVFP4_DIR`, `$MAGI2_CKPT_ROOT/nvfp4` | The [NVFP4 directory](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is ready. Until the weights are published, calibrate and convert [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) locally. |
+| main | `nvfp4` | `MAGI2_NVFP4_DIR`, `$MAGI2_CKPT_ROOT/nvfp4` | [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4), about 277.81 GiB, calibrated |
 | All three | `bf16` | `MAGI2_BF16_DIR`, `$MAGI2_CKPT_ROOT/base` | Load the original BF16 weights directly and retain FP32 routing. |
 | All three | `w8a8` or `int8` | `MAGI2_BF16_DIR`, `$MAGI2_CKPT_ROOT/base` | Quantize the original BF16 weights at load time. |
 
@@ -32,12 +32,16 @@ python prepare_base.py --aux
 python prepare_quant.py --quant int4 --source download \
   --url hf://Huage001/Economic-MAGI-2/INT4-G64
 
+# main (NVIDIA)
+python prepare_quant.py --quant nvfp4 --source download \
+  --url hf://Huage001/Economic-MAGI-2/NVFP4
+
 # Ascend950
 python prepare_quant.py --quant mxfp4 --source download \
   --url hf://Huage001/Economic-MAGI-2/MXFP4
 ```
 
-The `main` branch also has a built-in source for NVFP4, `hf://Huage001/Economic-MAGI-2/NVFP4`. Until the weights are available, follow [Converting from BF16](#converting-from-bf16). After publication, prepare `--aux` and run `python prepare_quant.py --quant nvfp4 --source download`.
+The `main` branch includes `hf://Huage001/Economic-MAGI-2/NVFP4` as the default NVFP4 source. The prequantized checkpoint only needs the `--aux` dependencies. You can skip calibration. For local quantization, see [Converting from BF16](#converting-from-bf16).
 
 For a local checkpoint, set the matching directory variable. If `MAGI2_RR_DIR` is unset, the launcher checks `int4-g64`, adjacent G64 directories, `ckpt/int4` and legacy RedRoman directories in that order. Select a fresh directory when changing versions or recipes. Once all dependencies are in place, these commands work offline.
 
@@ -45,6 +49,8 @@ For a local checkpoint, set the matching directory variable. If `MAGI2_RR_DIR` i
 python prepare_base.py --aux --check
 MAGI2_SR_SOURCE=local bash example.sh --source local
 ```
+
+This example uses the default precision for your branch. For offline NVFP4 inference on `main`, run `unset MAGI2_RR_ACT_BITS` and replace the last line with `MAGI2_SR_SOURCE=local bash example.sh --quant nvfp4 --source local`.
 
 The launcher reads `--source` first, then `MAGI2_QUANT_SOURCE`, then the precision-specific setting (`MAGI2_INT4_SOURCE`, `MAGI2_MXFP4_SOURCE` or `MAGI2_NVFP4_SOURCE`). The modes below apply to four-bit checkpoints. The launcher always reuses a complete checkpoint at the destination and checks the shards before inference.
 
@@ -59,11 +65,11 @@ NVFP4 and MXFP4 follow the same download procedure. The downloader stops if the 
 
 Override a source with `MAGI2_INT4_URL`, `MAGI2_MXFP4_URL` or `MAGI2_NVFP4_URL`. Each accepts a Hugging Face repository ID, an `hf://` path or an HTTPS directory link. An empty value selects the built-in folder. Choose a revision with `--revision`, `MAGI2_INT4_REVISION`, `MAGI2_MXFP4_REVISION` or `MAGI2_NVFP4_REVISION`. The downloader pins the first resolved commit and transfers up to 16 files concurrently by default. Adjust `MAGI2_DOWNLOAD_WORKERS` to change concurrency. Rerun the same command after an interruption.
 
-INT4-G64 and MXFP4 each contain 1,196 core files, including 1,152 expert shards, 41 dense shards, audio statistics and two indexes. After download the launcher checks the shard headers and indexes. When `SHA256.json` is present, it checks that the ledger covers all required files and hashes the two indexes and audio statistics. Set `MAGI2_VERIFY_HASHES=1` on the initial download to verify every hash. This reads the full checkpoint again. The launcher renames the staging directory only after verification succeeds.
+Each complete INT4-G64, NVFP4 or MXFP4 checkpoint has 1,196 core files, including 1,152 expert shards, 41 dense shards, audio statistics and two indexes. The downloader checks shard headers and indexes. Downloads from `Huage001/Economic-MAGI-2` also require `SHA256.json`. The downloader checks coverage and hashes both indexes and the audio statistics. Set `MAGI2_VERIFY_HASHES=1` on the initial download to verify every hash. This reads the full checkpoint again. The launcher renames the staging directory only after verification succeeds.
 
 ## Converting from BF16
 
-Run `python prepare_base.py --all` to prepare the full original checkpoint and auxiliary models (about 954.15 GiB). Reserve additional space for the converted output. The script reuses existing files that match the manifest. Calibration requires idle devices. You can skip collection if you already have suitable activation statistics. To prepare weights without running inference, choose one conversion command for your branch.
+Run `python prepare_base.py --all` to prepare the full [original BF16 checkpoint](https://huggingface.co/sand-ai/MAGI-2) and auxiliary models (about 954.15 GiB). Reserve additional space for the converted output. The script reuses existing files that match the manifest. Calibration requires idle devices. You can skip collection if you already have suitable activation statistics. To prepare weights without running inference, choose one conversion command for your branch.
 
 ```bash
 source env.sh
@@ -71,7 +77,7 @@ export MAGI2_DEVICES=0,1,2,3
 python prepare_base.py --all
 # main or Ascend910B
 python prepare_quant.py --quant int4 --source quantize
-# main (NVIDIA A100)
+# main (NVIDIA)
 python prepare_quant.py --quant nvfp4 --source quantize
 # Ascend950
 python prepare_quant.py --quant mxfp4 --source quantize

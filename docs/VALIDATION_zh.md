@@ -98,4 +98,4 @@ source sr/ltx_env.sh
 ASCEND_RT_VISIBLE_DEVICES=0 LTX_TEST_NPU=npu:0 python -m unittest discover -s sr -p 'test_*.py'
 ```
 
-在 950 上从源码编译 Rust、C++ 桥接和 14 个 Ascend C 扩展，17 个二进制文件通过架构检查，运行时库加载与算子注册检查通过。基础与启动测试 54 项、超分测试 51 项全部通过。覆盖了动态 INT8、MXFP4、API、分卡、稀疏与 TeaCache、两种超分的显存交接，以及 950 原生 BSA 与参考计算的数值比较。MXFP4 下载地址预留，下载阶段仅用模拟仓库验证暂存和发布逻辑。
+在 950 上从源码编译 Rust、C++ 桥接和 14 个 Ascend C 扩展，17 个二进制文件通过架构检查，运行时库加载与算子注册检查通过。基础与启动测试 54 项、超分测试 51 项全部通过。覆盖了动态 INT8、MXFP4、API、分卡、稀疏与 TeaCache、两种超分的显存交接，以及 950 原生 BSA 与参考计算的数值比较。MXFP4 下载测试使用模拟仓库验证文件暂存和安装流程。

@@ -6,9 +6,9 @@ This is the **Ascend950** branch. Generate a video with stereo sound in MAGI-2, 
 
 | Branch | Device | Default experts | Other modes | Example ranks |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, NVFP4 reference | 8 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) reference | 8 |
 | Ascend910B | Ascend 910B | G64 INT4 W4A16 | BF16, dynamic INT8 | 8 |
-| Ascend950 | Ascend 950DT | MXFP4 W4A4 | BF16, dynamic INT8 | 4 |
+| Ascend950 | Ascend 950DT | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) W4A4 | BF16, dynamic INT8 | 4 |
 
 **Default example** · `bash example.sh` generates 896×512 at 12.5 fps for a 10 s request, then runs LTX ×2 at 25 fps. The 125 input frames produce 249 frames at 1792×1024. Interpolation preserves the endpoints, so the video stream spans 9.96 s and the audio spans 10 s. The default seed is 42.
 
@@ -52,17 +52,20 @@ The 55.34 GiB is disk space. Qwen3.5-27B takes 51.77 GiB (24 files), the Wan 2.2
 python prepare_base.py --aux --workers 8
 ```
 
-If you already have a checkpoint, check its local directory. Skip this check for a fresh download.
+The **[MXFP4 checkpoint](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)** uses W4A4 on Ascend 950DT. It takes about 264.31 GiB on disk, or 319.65 GiB with the auxiliary files above. Allow extra space for SR. You can skip the original BF16 download and local calibration.
+
+```bash
+python prepare_quant.py --quant mxfp4 --source download
+bash run.sh --quant mxfp4 --check
+```
+
+The default source is `hf://Huage001/Economic-MAGI-2/MXFP4`. Override it with `MAGI2_MXFP4_URL`. The downloader pins the revision and checks the files before installation. Repeat the same command to resume an interrupted download. To verify every SHA-256 digest, prefix the initial `python prepare_quant.py` command with `MAGI2_VERIFY_HASHES=1`.
+
+**For a local checkpoint**, skip the download and point `MAGI2_MXFP4_DIR` at the directory containing `mxfp4_manifest.json`.
 
 ```bash
 export MAGI2_MXFP4_DIR="$MAGI2_CKPT_ROOT/mxfp4"
 python prepare_quant.py --quant mxfp4 --source local
-```
-
-Point `MAGI2_MXFP4_DIR` at the folder containing the manifest. Download [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) directly with the command below. The repository and subfolder are built in. The downloader pins a revision and checks the checkpoint before installing it. To use a different Hub location, override `MAGI2_MXFP4_URL`.
-
-```bash
-python prepare_quant.py --quant mxfp4 --source download
 ```
 
 **BF16 inference, dynamic INT8, and local conversion** all require the full set of 79 files. The original MAGI BF16 weights take about 898.81 GiB on disk, or 954.15 GiB with the auxiliary models. Allow extra space for any converted files. Run one of the following launch commands after preparing SR in section 3.

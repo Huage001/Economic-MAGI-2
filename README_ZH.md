@@ -6,9 +6,9 @@
 
 | 分支 | 设备 | 示例默认 MoE | 其他精度 | 默认卡数 |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | BF16、动态 INT8、NVFP4 参考实现 | 8 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16、动态 INT8、[NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 参考实现 | 8 |
 | Ascend910B | 昇腾 910B | G64 INT4 W4A16 | BF16、动态 INT8 | 8 |
-| Ascend950 | 昇腾 950DT | MXFP4 W4A4 | BF16、动态 INT8 | 4 |
+| Ascend950 | 昇腾 950DT | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) W4A4 | BF16、动态 INT8 | 4 |
 
 **默认示例**　执行 `bash example.sh`，按 10 秒、12.5 fps、种子 42 生成 896×512 原片，再用 LTX 做空间和时间 ×2。125 帧插值后保留首尾帧，得到 1792×1024、25 fps、249 帧。视频流时长 9.96 秒，音轨 10 秒。
 
@@ -54,17 +54,20 @@ bash example.sh --dry-run
 python prepare_base.py --aux --workers 8
 ```
 
-已有成品时，用下面的命令检查本地目录。首次下载时跳过这一步。
+**[MXFP4 权重](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)** 在昇腾 950DT 上使用 W4A4。权重约占 264.31 GiB，连同上述辅助文件约占 319.65 GiB，超分权重另计。使用已校准的成品无需下载原始 BF16 权重或在本地校准。
+
+```bash
+python prepare_quant.py --quant mxfp4 --source download
+bash run.sh --quant mxfp4 --check
+```
+
+默认下载源为 `hf://Huage001/Economic-MAGI-2/MXFP4`，可用 `MAGI2_MXFP4_URL` 覆盖。下载器固定版本并在安装前检查文件。中断后重跑同一命令即可续传。需要逐文件核对 SHA-256 时，首次下载时在 `python prepare_quant.py` 前加 `MAGI2_VERIFY_HASHES=1`。
+
+**已有本地权重** 时，跳过上面的下载命令，将 `MAGI2_MXFP4_DIR` 指向包含 `mxfp4_manifest.json` 的目录。
 
 ```bash
 export MAGI2_MXFP4_DIR="$MAGI2_CKPT_ROOT/mxfp4"
 python prepare_quant.py --quant mxfp4 --source local
-```
-
-需要下载时，直接运行下面的命令。脚本内置 [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) 的地址，自动固定版本、断点续传并检查成品。换用其他仓库时可覆盖 `MAGI2_MXFP4_URL`。
-
-```bash
-python prepare_quant.py --quant mxfp4 --source download
 ```
 
 ### 直接运行 BF16、使用动态 INT8 或在本地量化
