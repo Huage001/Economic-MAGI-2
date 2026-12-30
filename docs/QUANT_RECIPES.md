@@ -22,7 +22,9 @@ The base model takes about 898.81 GiB on disk, or 954.15 GiB with the auxiliary 
 
 ## Downloading or reusing a local checkpoint
 
-For a released four-bit checkpoint, run the setup commands and choose the download command for your branch. The URLs shown are built in, so you can omit `--url`. The downloader fetches only the selected precision folder. You can skip the BF16 download.
+For a released four-bit checkpoint, run the setup commands and choose the download command for your branch. The URLs shown are built in, so you can omit `--url`. The downloader fetches weights only for the selected precision. You can skip the BF16 download.
+
+On a new download from `Huage001/Economic-MAGI-2`, the launcher checks the folder, manifest and format against the root `config.json` at the same revision, when present. Hugging Face uses requests for that file to [count model downloads](https://huggingface.co/docs/hub/models-download-stats). Local runs and resumed transfers reuse the checkpoint or pinned revision without requesting the catalog again.
 
 ```bash
 source env.sh

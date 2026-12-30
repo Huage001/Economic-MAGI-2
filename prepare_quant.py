@@ -215,6 +215,8 @@ def _download(quant, dest, url, revision):
             raise ValueError(f"Unknown download at {stage}")
         info = HfApi().model_info(repo, revision=revision)
         commit = info.sha
+        if not commit:
+            raise ValueError(f"Missing revision for {repo}")
         # Reject incomplete uploads before pinning the revision for resume.
         if repo == HUB_MODEL and getattr(info, "siblings", None) is not None:
             listed = {row.rfilename for row in info.siblings}
@@ -222,8 +224,19 @@ def _download(quant, dest, url, revision):
                 if f"{folder}/{name}" not in listed:
                     raise ValueError(f"Missing {folder}/{name} in {repo}@{commit}. "
                                      "Choose a complete revision or use --source quantize with BF16 weights.")
-        if not commit:
-            raise ValueError(f"Missing revision for {repo}")
+            # The shared catalog was added after the first checkpoint releases.
+            # Check it once before pinning. Resumes reuse that commit and skip this step.
+            if "config.json" in listed:
+                config = hf_hub_download(repo_id=repo, filename="config.json", revision=commit)
+                catalog = json.loads(Path(config).read_text())
+                expected = {"folder": folder, "manifest": FORMATS[quant][2], "format": SCHEMES[quant]}
+                try:
+                    entry = catalog["checkpoints"][quant]
+                    matches = all(entry[key] == value for key, value in expected.items())
+                except (KeyError, TypeError):
+                    matches = False
+                if not matches:
+                    raise ValueError(f"Incompatible {quant} checkpoint in {repo}@{commit}/config.json")
         tmp = origin.with_suffix(".tmp")
         tmp.write_text(json.dumps(dict(origin=identity, commit=commit)))
         tmp.replace(origin)
