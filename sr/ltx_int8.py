@@ -283,6 +283,21 @@ def _install_linears(model, names, info, read):
     return count, rotated
 
 
+class _VideoFFN(nn.Sequential):
+    """Run both pointwise linears and GELU before advancing to the next token slice."""
+
+    def forward(self, x):
+        n = x.shape[-2]
+        limit = int(os.getenv("LTX_FFN_CHUNK", "32768" if n > 65536 else "0"))
+        if not 0 < limit < n:
+            return super().forward(x)
+        out = torch.empty_like(x)
+        for start in range(0, n, limit):
+            part = slice(start, start + limit)
+            out[..., part, :] = super().forward(x[..., part, :])
+        return out
+
+
 @dataclass(frozen=True, slots=True)
 class ConvRotBuilder(SimpleBuilder):
     # DiffusionStage 1.6.3 supplies device but omits dtype in _build_transformer.
@@ -349,6 +364,13 @@ class ConvRotBuilder(SimpleBuilder):
                     mod.pack_npu_(use_nz=use_nz)
             torch.npu.empty_cache()
         shared_attn = _attach_attention_quant_cache(model) if device.type == "npu" else 0
+        if device.type == "npu" and not self.tensor_parallel:
+            # A 720p single-rank FFN otherwise holds two full 3.71 GiB
+            # intermediate tensors at once. TP already shards those channels.
+            for block in getattr(model, "transformer_blocks", ()):
+                ff = getattr(block, "ff", None)
+                if ff is not None and isinstance(ff.net, nn.Sequential):
+                    ff.net = _VideoFFN(*ff.net)
         fused_convrot = (
             device.type == "npu"
             and os.getenv("LTX_CONVROT_FUSED", "1") == "1"

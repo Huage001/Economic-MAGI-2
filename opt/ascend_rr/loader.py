@@ -160,13 +160,23 @@ def _run_w4a16_chunk(xp, pp, idp, gate, down, num_experts, dt, out_dtype):
     inputs, counts, inverse = dispatch(rows.contiguous(), idp, num_experts)
     del rows
     gl = counts.to(device=xp.device, dtype=torch.int64)
+    scale = None
     if gate.inv is not None or down.inv is not None:
-        e_ids = torch.repeat_interleave(
-            torch.arange(num_experts, device=xp.device, dtype=torch.int64),
-            gl, output_size=pp.numel(),
-        )
+        # Dispatch produces consecutive runs in expert order. The Ascend C
+        # implementation reads each run's inverse vector directly from its
+        # bank without expanding [top_k * tokens, K] FP32 intermediates.
+        if os.getenv("MAGI2_RR_INV", "torch") == "ascendc":
+            if dt != torch.float16:
+                raise ValueError("MAGI2_RR_INV=ascendc requires MAGI2_RR_DTYPE=fp16")
+            from g64_invop import scale_counts as scale
+        else:
+            e_ids = torch.repeat_interleave(
+                torch.arange(num_experts, device=xp.device, dtype=torch.int64),
+                gl, output_size=pp.numel(),
+            )
     if gate.inv is not None:
-        inputs = (inputs.float() * gate.inv.index_select(0, e_ids)).to(dt)
+        inputs = (scale(inputs, gate.inv, gl) if scale else
+                  (inputs.float() * gate.inv.index_select(0, e_ids)).to(dt))
     gu = torch_npu.npu_grouped_matmul(
         [inputs], [gate.w], antiquant_scale=[gate.scale],
         group_list=gl, group_type=0, split_item=3, group_list_type=1,
@@ -175,7 +185,8 @@ def _run_w4a16_chunk(xp, pp, idp, gate, down, num_experts, dt, out_dtype):
     hid = clipped_swiglu_fast(gu)
     del gu
     if down.inv is not None:
-        hid = (hid.float() * down.inv.index_select(0, e_ids)).to(dt)
+        hid = (scale(hid, down.inv, gl) if scale else
+               (hid.float() * down.inv.index_select(0, e_ids)).to(dt))
     res = torch_npu.npu_grouped_matmul(
         [hid], [down.w], antiquant_scale=[down.scale],
         group_list=gl, group_type=0, split_item=3, group_list_type=1,
@@ -224,6 +235,16 @@ def rr_engine_mode() -> str:
     return os.getenv("MAGI2_RR_ENGINE", "w4a16").strip().lower()
 
 
+def _validate_nz_checkpoint(desc):
+    if desc.get("input_matrices"):
+        raise ValueError("w4a16_nz does not implement input_matrices")
+    if desc["smooth"]:
+        if os.getenv("MAGI2_RR_INV") != "ascendc":
+            raise ValueError("w4a16_nz with smooth=true requires MAGI2_RR_INV=ascendc")
+        from g64_invop import load
+        load()  # Fail early, before loading the large weight banks.
+
+
 def settings():
     engine = rr_engine_mode()
     if engine not in ("w4a16", "w4a16_nz", "rust_w4a16_nz"):
@@ -251,19 +272,33 @@ def _run_head_fp16_nz(self, x, probs, ids, h, pool=None):
     import torch_npu
     from inference.model.moe_route import combine, dispatch
 
+    smooth = getattr(self, "_rr_smooth", False)
+    if smooth != getattr(pool, "smooth", False):
+        raise RuntimeError("w4a16_nz head and pool disagree about inverse scaling")
+    if smooth:
+        from g64_invop import scale_counts
+        gate_inv, down_inv = pool.inverse_for(self, h)
     gu_nz, dn_nz = pool.take(self, h)
     out = torch.empty_like(x)
     step = _step_chunk(self, len(x))
     for start in range(0, len(x), max(1, step)):
         part = slice(start, start + step)
-        inputs, counts, inverse = dispatch(x[part].to(torch.float16).contiguous(), ids[part], self.num_experts)
+        # Preserve the original BF16 input until the FP32 inverse multiply.
+        rows = x[part] if smooth else x[part].to(torch.float16)
+        inputs, counts, inverse = dispatch(rows.contiguous(), ids[part], self.num_experts)
+        del rows
         gl = counts.to(device=x.device, dtype=torch.int64)
+        if smooth:
+            gl = gl.contiguous()
+            inputs = scale_counts(inputs.contiguous(), gate_inv, gl)
         gu = torch_npu.npu_grouped_matmul(
             [inputs], [gu_nz], group_list=gl, group_type=0, split_item=3, group_list_type=1,
         )[0]
         del inputs
         hid = clipped_swiglu_fast(gu)
         del gu
+        if smooth:
+            hid = scale_counts(hid.contiguous(), down_inv, gl)
         res = torch_npu.npu_grouped_matmul(
             [hid], [dn_nz], group_list=gl, group_type=0, split_item=3, group_list_type=1,
         )[0]
@@ -373,11 +408,23 @@ def load_model(config, ckpt_dir, device):
         if device.type != "npu" or ws not in (1, 2, 4, 8):
             raise ValueError(f"RedRoman {engine} requires 1, 2, 4, or 8 NPU ranks, got {ws}")
     elif device.type != "npu" or ws != 8:
-        raise ValueError("RedRoman W4A16 resident backend requires 8 NPU ranks (or set MAGI2_RR_ENGINE=rust_w4a16_nz)")
+        raise ValueError("RedRoman W4A16 resident backend requires 8 NPU ranks (or set MAGI2_RR_ENGINE=w4a16_nz)")
     dt, dense8 = settings()
     desc = manifest(root)
-    if engine in ("rust_w4a16_nz", "w4a16_nz") and (desc.get("smooth") or desc.get("input_matrices")):
+    if engine == "w4a16" and desc.get("smooth"):
+        backend = os.getenv("MAGI2_RR_INV", "torch")
+        if backend not in ("torch", "ascendc"):
+            raise ValueError("MAGI2_RR_INV must be torch or ascendc")
+        if backend == "ascendc":
+            if dt != torch.float16:
+                raise ValueError("MAGI2_RR_INV=ascendc requires MAGI2_RR_DTYPE=fp16")
+            from g64_invop import load
+            load()
+        print_rank_0(f"[RedRoman] G64 inverse scaling={backend}")
+    if engine == "rust_w4a16_nz" and (desc.get("smooth") or desc.get("input_matrices")):
         raise ValueError(f"MAGI2_RR_ENGINE={engine} requires rank-0 smooth=False RedRoman weights without input_matrices")
+    if engine == "w4a16_nz":
+        _validate_nz_checkpoint(desc)
     model, owners, by_file = layout(config, root, desc)
     model.pre_adapter.rope.to_empty(device=device)
     model.reset_buffers()
@@ -391,6 +438,8 @@ def load_model(config, ckpt_dir, device):
     if engine in ("rust_w4a16_nz", "w4a16_nz"):
         run_fn = _run_head_rust_rr if engine == "rust_w4a16_nz" else _run_head_fp16_nz
         for _, m in owners:
+            if engine == "w4a16_nz":
+                m._rr_smooth = desc["smooth"]
             m._run_head = MethodType(run_fn, m)
             m._experts = MethodType(_experts_rr, m)
         model._is_rust_rr = (engine == "rust_w4a16_nz")

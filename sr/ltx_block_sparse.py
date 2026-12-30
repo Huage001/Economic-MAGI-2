@@ -2,7 +2,7 @@
 
 Uses the prebuilt Ascend 910B3 AscendC kernel (`$MAGI2_HOME/libexec/libveda_spark128.so`)
 with default 20% keep rate (`LTX_BLOCK_SPARSE=1`, `LTX_BLOCK_KEEP=0.20`), supporting
-both 1-NPU (32 heads) and 8-NPU HCCL Sequence Parallel (4 local heads per rank).
+1 NPU (32 heads) and HCCL TP/SP on 2, 4 or 8 NPUs.
 """
 
 from __future__ import annotations
@@ -164,6 +164,21 @@ class LtxBlockSparseAttention:
             return self.fallback(q, k, v, heads)
         return self.fallback(q, k, v, heads, mask)
 
+    def _by_head(self, q, k, v, heads):
+        # The complete time/space grid participates in every head's top-k.
+        # QK RMSNorm and RoPE have already run at the original model width.
+        limit = int(os.getenv("LTX_BLOCK_HEAD_CHUNK", "8" if self.n > 65536 else "0"))
+        if not 0 < limit < heads:
+            return self._sparse_one(q, k, v, heads)
+        result = torch.empty_like(v)
+        for start in range(0, heads, limit):
+            count = min(limit, heads - start)
+            columns = slice(start * 128, (start + count) * 128)
+            result[:, columns] = self._sparse_one(
+                q[:, columns].contiguous(), k[:, columns].contiguous(), v[:, columns].contiguous(), count,
+            )
+        return result
+
     def _sparse_one(self, q_n: torch.Tensor, k_n: torch.Tensor, v_n: torch.Tensor, heads: int) -> torch.Tensor:
         # q_n, k_n, v_n: [N, H*128] bf16
         device = q_n.device
@@ -189,9 +204,13 @@ class LtxBlockSparseAttention:
             qf = qa.float().mul_(mf)
             qm = qf.sum(2).mul_(ic)
             q2 = qf.square_().sum(2).mul_(ic)
+            # At 720p a full FP32 projection on one worker is ~2 GiB.
+            # Reuse that allocation for K, then release it before the kernel.
+            del qf
             kf = ka.float().mul_(mf)
             km = kf.sum(2).mul_(ic)
             var = kf.square_().sum(2).mul_(ic).sub_(km.square()).clamp_min_(0.0)
+            del kf
 
         scores = torch.bmm(qm, km.transpose(1, 2)).mul_(128**-0.5)
         scores.add_(plan["log_cnt_t"]).add_(torch.bmm(q2, var.transpose(1, 2)), alpha=0.5 / 128)
@@ -205,6 +224,7 @@ class LtxBlockSparseAttention:
             route[0].scatter_(2, ids, 1)
         else:
             route[0].scatter_(2, ids, ks.expand(heads, -1, -1))
+        del ids, scores, qm, km, q2, var
 
         if _load_veda(device) and m <= 4096:
             vo, _, _ = torch.ops.veda_spark128_ext.forward(
@@ -228,8 +248,6 @@ class LtxBlockSparseAttention:
 
         # Portable exact reference fallback (CPU / non-AscendC)
         q_f = qa.float().reshape(heads, m * 128, 128)
-        k_f = ka.float().reshape(heads, m * 128, 128)
-        v_f = v_t.float()
         tv = plan["tile_valid"]
         out_f = torch.empty_like(q_f)
         for bi in range(m):
@@ -280,9 +298,9 @@ class LtxBlockSparseAttention:
                 return self._call_fallback(q, k, v, heads, mask)
 
         if b == 1:
-            y = self._sparse_one(q_in[0], k_in[0], v[0], heads).unsqueeze(0)
+            y = self._by_head(q_in[0], k_in[0], v[0], heads).unsqueeze(0)
         else:
-            y = torch.stack([self._sparse_one(q_in[i], k_in[i], v[i], heads) for i in range(b)], dim=0)
+            y = torch.stack([self._by_head(q_in[i], k_in[i], v[i], heads) for i in range(b)], dim=0)
 
         if pad_idx is not None:
             full_y = torch.zeros((b, q_len, d), dtype=y.dtype, device=y.device)
@@ -317,7 +335,7 @@ def create_block_sparse_video_attn_op(grid: tuple[int, int, int], keep: float | 
         rank = dist.get_rank() if (dist.is_available() and dist.is_initialized()) else 0
         if rank == 0:
             dev = next(module.parameters()).device if any(True for _ in module.parameters()) else torch.device("cpu")
-            ascendc = _load_veda(dev)
+            ascendc = "deferred" if dev.type == "meta" else _load_veda(dev)
             print(
                 f"[LTX] video attn1 Veda block-sparse active: {patched} blocks, "
                 f"grid={tuple(grid)} (N={math.prod(grid)}), keep={keep_ratio:.0%}, ascendc={ascendc}",

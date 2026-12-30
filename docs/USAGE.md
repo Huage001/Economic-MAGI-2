@@ -2,7 +2,7 @@
 
 ## 用一条命令生成并超分
 
-服务已启动时，可从仓库根目录直接调用本机 8088 服务。通过 `--dry-run` 先核对尺寸和帧数，跳过模型调用。
+八卡常驻服务已启动时，可从仓库根目录直接调用本机 8088 服务。1、2、4、8 卡均可使用 `--export-latent` 后按[分阶段说明](../sr/COLD.md)运行超分。通过 `--dry-run` 先核对尺寸和帧数，跳过模型调用。
 
 ```bash
 python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
@@ -14,28 +14,29 @@ python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
 
 | 选项 | 功能 |
 | --- | --- |
-| `--quant int4` / `--quant w8a8` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。INT4 需要[八卡服务](INT4.md)。切换量化方式需重启。 |
+| `--quant int4` / `--quant w8a8` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。[INT4](INT4.md) 和 [W8A8](W8A8.md) 均支持 1/2/4/8 卡。切换量化方式需重启。 |
 | `--resolution` | 256p 为 448×256，默认 512p 或别名 540p 为 896×512，720p 为 1280×720。也可直接传宽×高，例如 `656x368` 或 `368x656`。宽高均为 16 的倍数，使用超分时每边至少 128。 |
 | `--fps 12.5` | 默认。LTX 同时做时间和空间 ×2。10 秒输入 125 帧，在帧间插帧后输出 249 帧，25 fps，视频轨 9.96 秒、音频 10 秒。 |
 | `--fps 25` | 开启超分时仅放大空间，维持 25 fps。10 秒输出 250 帧，其中最后一帧沿用原片的尾帧规则。 |
 | `--sparse` / `--no-sparse` | 只控制 MAGI。打开时前 4 步 Spark，从第 5 步起用 Block-Sparse，提前交接时只执行到约定步。关闭时全注意力。省略时沿用按 token 数自动选择的策略。 |
 | `--teacache` / `--no-teacache` | 控制 MAGI 去噪跳步。客户端默认开，阈值 0.25，最多连续复用 1 步。实际跳步见 `generation.timings.skipped_steps`。 |
+| `--export-latent` | 只导出原片和 Wan latent。可配合 `--sr-start`，与 `--sr`、`--no-sr`、`--sr-backend` 互斥。 |
 | `--sr` / `--no-sr` | 默认关。开启时自动导出 Wan latent、执行映射和超分、封装音视频。关闭时只保存原片，保持输入帧率。 |
 | `--sr-backend ltx` / `--sr-backend wan21` | 选择后自动启用超分。单独写 `--sr` 保持 LTX 默认行为。Wan 2.1 只做空间放大，保持源帧数、帧率及音轨。 |
 | `--sr-scale 2` / `--sr-scale 4` | 默认两倍。四倍仅用于 Wan 2.1，第一遍的高分辨率 latent 直接作为第二遍输入，只做一次最终 RGB 解码。 |
 | `--ltx-noise 0.6` | LTX 视频加噪强度，范围 0 到 1，默认 0.909375。数值越大，加入的噪声比例越高。 |
 | `--ltx-steps 2` | LTX 去噪步数，默认 3。常驻接口接受 0 到 2048 的整数。 |
-| `--sr-start 75%` | 默认 100%。也可写 `0.75` 或 `75`。取值 > 0，裸数 1 表示跑满，1% 需带百分号。小于 100% 要开启超分，执行步数按比例向上取整。 |
+| `--sr-start 75%` | 默认 100%。也可写 `0.75` 或 `75`。取值 > 0，裸数 1 表示跑满，1% 需带百分号。小于 100% 要开启超分或选择导出 latent，执行步数按比例向上取整。 |
 | `--seconds` / `--seed` | 默认 10 秒、42。接口接受 0.5 到 20 秒。帧数受 VAE 时间步长约束，可用预览命令确认。 |
 
 ```bash
 # 自定义尺寸，25 fps，基础阶段全注意力和关闭跳步，空间放大两倍
 python3 generate.py --prompt "A kingfisher crossing a quiet lake." \
-  --resolution 656x368 --fps 25 --seconds 2 --no-sparse --no-teacache --sr
+  --resolution 656x368 --fps 25 --seconds 10 --no-sparse --no-teacache --sr
 
 # 仅生成原片
 python3 generate.py --prompt "Clouds above a meadow." \
-  --resolution 256p --fps 12.5 --seconds 2 --no-sparse --teacache --no-sr
+  --resolution 256p --fps 12.5 --seconds 10 --no-sparse --teacache --no-sr
 ```
 
 ## 选择超分模型和参数
@@ -43,7 +44,7 @@ python3 generate.py --prompt "Clouds above a meadow." \
 下面的命令共用同一个基础配置，每次独立生成。加上 `--dry-run` 可离线查看输出尺寸、帧数和 LTX 的 `ltx_sigmas`。两类参数可以和 `--sr-start 75%` 搭配使用。`--sr-start` 只控制 MAGI 的交接步，`--ltx-steps` 只控制交接后的 LTX 去噪。
 
 ```bash
-base=(--prompt "A fox in autumn woods." --resolution 256p --seconds 2 --fps 12.5)
+base=(--prompt "A fox in autumn woods." --resolution 256p --seconds 10 --fps 12.5)
 python3 generate.py "${base[@]}" --sr-backend wan21 --sr-scale 2
 python3 generate.py "${base[@]}" --sr-backend wan21 --sr-scale 4
 python3 generate.py "${base[@]}" --sr-backend ltx --ltx-noise 0.6 --ltx-steps 2
@@ -60,11 +61,11 @@ LTX 的加噪强度等于首个 sigma。混合公式为 `(1 - sigma) * 上采样
 
 ```bash
 python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
-  --resolution 256p --fps 12.5 --seconds 2 --seed 42 \
+  --resolution 256p --fps 12.5 --seconds 10 --seed 42 \
   --teacache --sr-backend wan21 --sr-scale 2 --sr-start 75%
 ```
 
-上例输出 896×512、25 帧、12.5 fps。切换成 `--sr-scale 4` 则输出 1792×1024。同样的基础设置配 `--sr-backend ltx --sr-start 75%` 会输出 896×512、49 帧、25 fps。
+上例输出 896×512、125 帧、12.5 fps。切换成 `--sr-scale 4` 则输出 1792×1024。同样的基础设置配 `--sr-backend ltx --sr-start 75%` 会输出 896×512、249 帧、25 fps。
 
 任意尺寸都受实际 HBM、时长和模型能力限制。`--dry-run` 只验证形状和时序。超出原始档位、大时长或高帧率的组合可能显存不足。LTX 会向右和向下补齐到 32 像素网格。Wan 2.1 对称扩边，以便对齐分块。两条路径都裁回指定倍率的输出尺寸。
 
@@ -76,7 +77,7 @@ python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
 curl -fsS http://127.0.0.1:8088/health
 curl -fsS http://127.0.0.1:8088/v1/videos/generations \
   -H 'Content-Type: application/json' \
-  -d '{"prompt":"A fox in autumn woods.","resolution":"464x272","fps":25,"seconds":2,"seed":42,"sparse_attention":true,"teacache":false,"enable_sr":true,"sr_start":0.75}'
+  -d '{"prompt":"A fox in autumn woods.","resolution":"464x272","fps":25,"seconds":10,"seed":42,"sparse_attention":true,"teacache":false,"enable_sr":true,"sr_start":0.75}'
 # 将 job_dir 设为上一步响应中的任务目录
 bash sr/run_sr.sh post --job "$job_dir" --workers 8
 # 如要自定义 LTX，将上一行替换为下面这条。同一任务目录只写一份 LTX 成片。
@@ -98,7 +99,7 @@ LTX 输出 `sample_000.x2.mp4`，Wan 2.1 输出 `sample_000.wan21.x2.mp4` 或 `s
 FLASHVSR_ATTN=bsa bash opt/serve_magi2.sh start
 # 等待 /health 就绪后提交请求，--sr-scale 也可设为 4
 python generate.py --prompt "A fox in autumn woods." --resolution 256p \
-  --seconds 2 --fps 12.5 --sr-backend wan21 --sr-scale 2
+  --seconds 10 --fps 12.5 --sr-backend wan21 --sr-scale 2
 ```
 
 | 模式 | 行为 |
@@ -128,7 +129,7 @@ BF16 舍入会影响后续动态选块，级联时差异可能累积。上表的
 
 - 八卡 MAGI 使用 SP8 和 MoE 分片，默认 W8A8，可选 RedRoman W4A16。LTX-2.5 使用 W8A8 TP8、20% 块稀疏注意力和默认三步联合细化。12.5 fps 的时间放大使用 LTX-2.3 模块。音频不加噪、参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
 - Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与原始脚本的固定网格有差别。
-- Wan 2.1 需要八卡常驻服务。大尺寸、长视频和四倍放大会增加临时磁盘占用。
+- Wan 2.1 可单独在 1、2、4、8 张空闲卡上运行，也可使用八卡常驻服务。大尺寸、长视频和四倍放大会增加临时磁盘占用。
 - 默认 W8A8 常驻模式在启动阶段准备专家恢复所需的锁页内存，额外占用主机内存，按卡的常驻专家头数决定。可在启动前设置 `MAGI2_PREPIN_RESTORE=0` 回退。专家恢复与封装并行，`post.restore_max_s` 已包含在 `post.wall_s` 中。`post.after_mux_s` 包括等待与跨卡收尾。`generation.timings.moe_transfer_wait` 仅统计主卡计算流等待专家传输的事件。
 
 INT4 使用[完整专家头卸载与恢复](INT4.md)。默认 W8A8 的大请求会检查所有卡的最小可用显存。以 1280×720、10 秒、12.5 fps 为例，生成前目标为 15.5 GiB，超过此序列长度时再按视频 token 数增加。余量不足时，部分专家切到已有的流式预取队列，保留已准备的主机缓冲区。若仍达不到目标，请求会提前返回错误。此保护不能保证所有组合都能运行。

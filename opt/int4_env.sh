@@ -7,10 +7,18 @@ case "${MAGI2_QUANT:-}" in
 esac
 export MAGI2_QUANT=int4
 if [[ -z "${MAGI2_RR_DIR:-}" ]]; then
-    MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4"
-    sibling="$(dirname "$MAGI2_ASSETS")/MAGI-2-INT4-RedRoman/base"
-    if [[ ! -d "$MAGI2_RR_DIR" && -f "$sibling/magi2_int4.json" ]]; then MAGI2_RR_DIR="$sibling"; fi
-    unset sibling
+    MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
+    _rr_parent="$(dirname "$MAGI2_ASSETS")"
+    for _rr_candidate in "$MAGI2_RR_DIR" \
+            "$_rr_parent/MAGI-2-INT4-G64-calibrated-20261230/base" \
+            "$_rr_parent/MAGI-2-INT4-G64/base" \
+            "$MAGI2_CKPT_ROOT/int4" "$_rr_parent/MAGI-2-INT4-RedRoman/base"; do
+        if [[ -f "$_rr_candidate/magi2_int4.json" ]]; then
+            MAGI2_RR_DIR="$_rr_candidate"
+            break
+        fi
+    done
+    unset _rr_candidate _rr_parent
 fi
 export MAGI2_RR_DIR
 
@@ -19,7 +27,30 @@ IFS="," read -r -a _rr_devs <<< "$_rr_visible"
 _rr_nproc="${#_rr_devs[@]}"
 export MAGI2_RR_NPROC="$_rr_nproc"
 
-# Auto-select fastest 100% bit-exact W4A16 engine per card count:
+if [[ -f "$MAGI2_RR_DIR/magi2_int4.json" ]] &&
+   python -c 'import sys,json;sys.exit(0 if json.load(open(sys.argv[1])).get("smooth") is True else 1)' "$MAGI2_RR_DIR/magi2_int4.json"; then
+    export MAGI2_RR_INV="${MAGI2_RR_INV:-ascendc}"
+    export MAGI2_WARMUP="${MAGI2_WARMUP:-0}"
+    # The Rust host path has no inverse scaling. Keep the calibrated
+    # weights on the packed eight-rank engine or the streamed FP16-NZ pool.
+    case "$_rr_nproc" in
+        8) export MAGI2_RR_ENGINE="${MAGI2_RR_ENGINE:-w4a16}" ;;
+        4) export MAGI2_RR_RESERVE_GIB="${MAGI2_RR_RESERVE_GIB:-20}" ;;
+        2) export MAGI2_RR_RESERVE_GIB="${MAGI2_RR_RESERVE_GIB:-30}" ;;
+        1) export MAGI2_RR_RESERVE_GIB="${MAGI2_RR_RESERVE_GIB:-40}" ;;
+    esac
+    export MAGI2_RR_ENGINE="${MAGI2_RR_ENGINE:-w4a16_nz}"
+    export MAGI2_RR_CHUNK_MAX_720P="${MAGI2_RR_CHUNK_MAX_720P:-12288}"
+    if (( _rr_nproc <= 2 )); then
+        export MAGI2_RR_CHUNK_MAX="${MAGI2_RR_CHUNK_MAX:-16384}"
+        export MAGI2_SPARK_GQA_SHARED_KV="${MAGI2_SPARK_GQA_SHARED_KV:-1}"
+    fi
+    if [[ "$MAGI2_RR_ENGINE" == rust_w4a16_nz ]]; then
+        echo 'Calibrated G64 needs w4a16_nz or 8-card w4a16 for input scaling.' >&2
+        return 64
+    fi
+fi
+# Legacy checkpoints without input scaling:
 #   - 8 cards (including Resident SR) : w4a16_nz (72/72 HBM + Ascend C FP16-NZ + transient 3 GiB NZ slots + Int4Residency!)
 #   - 1 / 2 / 4 cards                 : rust_w4a16_nz (Pure-Rust NUMA 3-stream + Ascend C FP16-NZ)
 if [[ -z "${MAGI2_RR_ENGINE:-}" ]]; then
@@ -147,6 +178,10 @@ check_int4_devices() {
 
 prepare_int4() {
     int4_validate_devices
+    if [[ "${MAGI2_RR_INV:-}" == ascendc && ! -s "${MAGI2_G64_SO:-$MAGI2_HOME/opt/g64_invop/libmagi2_g64_inv.so}" ]]; then
+        if [[ -n "${MAGI2_G64_SO:-}" ]]; then echo "Missing $MAGI2_G64_SO" >&2; return 74; fi
+        (flock -x 9; test -s opt/g64_invop/libmagi2_g64_inv.so || bash opt/g64_invop/build.sh) 9>"$MAGI2_HOME/tmp/g64-build.lock"
+    fi
     python -m ascend_rr.check
     if [[ "$MAGI2_RR_ENGINE" == w4a16 && ! -f opt/ascend_rr/librepack_int4.so ]] && command -v "${CXX:-g++}" >/dev/null; then
         bash opt/ascend_rr/build.sh || echo 'Using the PyTorch CPU repacker.' >&2

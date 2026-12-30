@@ -6,7 +6,13 @@ cd "$(dirname "$0")/.."
 source env.sh
 source opt/int4_env.sh
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
+export FLASHVSR_ATTN="${FLASHVSR_ATTN:-bsa}"
 case "${1:-plan}" in
+    post|map)
+        # Keep MAGI's pinned diffusers/transformers first. Cold postprocessing
+        # may obtain imageio-ffmpeg and other optional packages from sr/deps.
+        export PYTHONPATH="$MAGI2_VENV/lib/python3.12/site-packages:$MAGI2_SR_DEPS:$PYTHONPATH"
+        ;;
     resident-start|resident-status|resident-stop)
         source sr/ltx_env.sh
         export LTX_TEMPORAL_X2=1 LTX_BLOCK_SPARSE=1 LTX_BLOCK_KEEP=0.20

@@ -71,6 +71,12 @@ class ForwardContext:
         self.inv_perm = torch.argsort(perm).to(modality.device)
         self.sizes = torch.bincount(tags, minlength=NUM_MODALITY).tolist()
         self.valid = valid
+        self.token_chunk = af.token_chunk(len(modality))
+        # Ordinary text-to-video inputs are already [video, audio, text].
+        # Use cheap contiguous slices for them, retaining the full permutation
+        # for references interleaved with the target modalities.
+        self.identity_perm = bool(self.token_chunk) and torch.equal(perm, torch.arange(len(tags), device="cpu"))
+        self.reuse_streams = False
 
 
 def rms_norm(
@@ -183,22 +189,48 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
+    def _project_chunks(self, x, rope, ctx):
+        # Normalize and rotate in FP32 inside each chunk. Only BF16 Q/K/V
+        # survive into attention. Restore original positions before communication.
+        rows, H, G, D = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
+        q = x.new_empty((rows, H, D), dtype=torch.bfloat16)
+        k = x.new_empty((rows, G, D), dtype=torch.bfloat16)
+        v = torch.empty_like(k)
+        g = x.new_empty((rows, H), dtype=torch.float32)
+        for part, sizes in af.token_slices(ctx.sizes, ctx.token_chunk):
+            y = self.pre_norm(x[part], sizes)
+            g[part] = self.linear_g(y.float(), sizes)
+            a, b, c = self.linear_qkv(y, sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
+            pos = part if ctx.identity_perm else ctx.perm[part]
+            phase = af.rope_rows(rope, pos)
+            q[pos] = apply_rope(self.q_norm(a.reshape(-1, H, D), sizes), phase)
+            k[pos] = apply_rope(self.k_norm(b.reshape(-1, G, D), sizes), phase)
+            v[pos] = c.reshape(-1, G, D)
+        return q, k, v, g
+
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         rows, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
-        x = self.pre_norm(x, ctx.sizes)
-        q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
+        chunk = getattr(ctx, "token_chunk", 0)
+        if chunk:
+            q, k, v, g = self._project_chunks(x, rope, ctx)
+        else:
+            x = self.pre_norm(x, ctx.sizes)
+            q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
         # LightX2V's Ascend path normalizes FP32 Q/K before the half rotation.
         # Undo modality grouping first so rotation tables always follow sequence order.
         if parallel.attention_sp(ctx.stage) == "kv":
             # Launch KV All-Gather early and hide it behind Q-Norm, Q-RoPE, and output-gate projection.
-            k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
-            v = v.reshape(rows, G, D)[ctx.inv_perm]
+            if not chunk:
+                k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
+                v = v.reshape(rows, G, D)[ctx.inv_perm]
             use_async = (
                 k.device.type == "npu"
                 and parallel.overlap_enabled()
                 and parallel.world_size() > 1
             )
-            if use_async:
+            if chunk:
+                k, v = parallel.gather_kv_async(k, v)() if use_async else parallel.gather_kv(k, v)
+            elif use_async:
                 finish_kv = parallel.gather_kv_async(k, v)
                 g = self.linear_g(x.float(), ctx.sizes)
                 q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
@@ -209,10 +241,11 @@ class Attention(nn.Module):
                 k, v = parallel.gather_kv(k, v)
             out = attention_with_sinks(q, k, v, self.sinks, ctx.valid, q_start=parallel.rank() * rows)
         else:
-            g = self.linear_g(x.float(), ctx.sizes)
-            q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
-            k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
-            v = v.reshape(rows, G, D)[ctx.inv_perm]
+            if not chunk:
+                g = self.linear_g(x.float(), ctx.sizes)
+                q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
+                k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
+                v = v.reshape(rows, G, D)[ctx.inv_perm]
             if parallel.overlap_enabled():
                 q, k, v = parallel.qkv_to_head(q, k, v)
             else:
@@ -224,7 +257,15 @@ class Attention(nn.Module):
                 out = sparse_attention(q, k, v, sinks, ctx.valid, ctx.grid, ctx.stage, ctx.plan)
             out = parallel.head_to_seq(out)
 
+        del q, k, v
         gate = torch.sigmoid(g).view(rows, H)
+        if chunk:
+            projected = torch.empty_like(x)
+            for part, sizes in af.token_slices(ctx.sizes, chunk):
+                pos = part if ctx.identity_perm else ctx.perm[part]
+                gated = out[pos].float().mul_(gate[part, :, None]).flatten(1).bfloat16()
+                projected[part] = self.linear_proj(gated, sizes)
+            return projected
         out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
         return self.linear_proj(out, ctx.sizes)
 
@@ -242,6 +283,12 @@ class MLP(nn.Module):
         self.down_proj = GroupedLinear(intermediate, hidden, num_modality)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+        if getattr(ctx, "token_chunk", 0):
+            result = torch.empty_like(x)
+            for part, sizes in af.token_slices(ctx.sizes, ctx.token_chunk):
+                rows = self.pre_norm(x[part], sizes)
+                result[part] = self.down_proj(af.swiglu7_bf16(self.gate_up_proj(rows, sizes)), sizes)
+            return result
         x = self.pre_norm(x, ctx.sizes)
         return self.down_proj(af.swiglu7_bf16(self.gate_up_proj(x, ctx.sizes)), ctx.sizes)
 
@@ -279,6 +326,13 @@ class MultiHeadMoE(nn.Module):
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """x [S, lH, d] -> per local head the top-k (probs, expert ids), each [lH, S, top_k]."""
+        chunk = af.token_chunk(len(x) // parallel.world_size())
+        if chunk:
+            parts = [self._route_rows(rows) for rows in x.split(chunk)]
+            return torch.cat([p for p, _ in parts], 1), torch.cat([i for _, i in parts], 1)
+        return self._route_rows(x)
+
+    def _route_rows(self, x):
         lH, E = self.local_heads, self.num_experts
         rows = slice(self.head_start * E, (self.head_start + lH) * E)
         gate = self.router.weight[rows].view(lH, E, self.d_head).float()
@@ -351,8 +405,10 @@ class MultiHeadMoE(nn.Module):
             gate_up = self.W_gate_up[span].to(x.device)
             down = self.W_down[span].to(x.device)
         out = torch.empty_like(x)
+        observe = getattr(self, "_calibrate_w8a8", None)
         fused_quant = (
             quantized
+            and observe is None
             and x.device.type == "npu"
             and os.getenv("MAGI2_MOE_FUSED_QUANT", "1") == "1"
             and os.getenv("MAGI2_MOE_ROUTE", "auto") in ("auto", "init")
@@ -383,6 +439,10 @@ class MultiHeadMoE(nn.Module):
             else:
                 inputs, counts, inverse = dispatch(x_part, ids[part], self.num_experts)
                 if quantized:
+                    if observe is not None:
+                        if is_w4a8:
+                            raise ValueError("W8A8 calibration requires the original MAGI weights")
+                        pre_down = observe(self, h, start, inputs, counts, inverse)
                     results = w8a8_ffn(
                         inputs, counts, gate_up, down, af.swiglu7_bf16,
                         grouped=self.grouped, pre_down_transform=pre_down,
@@ -463,18 +523,26 @@ class MoELayer(nn.Module):
         if parallel.overlap_enabled() and parallel.world_size() > 1:
             # Overlap the two EP exchanges with independent shared FFNs.
             receive_heads = parallel.seq_to_head_async(moe._split_heads(split))
+            del split
             shared = self.shared_down_proj(af.swiglu7_bf16(project(self.shared_gate_up_proj)))
             heads = receive_heads()
+            del receive_heads
             routed = moe._experts(heads, *moe._route(heads), pool=pool)
+            del heads
             receive_rows = parallel.head_to_seq_async(routed)
+            del routed
             specific = af.swiglu7_bf16(project(self.modality_gate_up_proj, ctx.sizes))
             specific = self.modality_down_proj(specific, ctx.sizes)
             routed = self.merge_linear(receive_rows()[:, :moe.num_heads].reshape(x.size(0), -1))
+            del receive_rows
         else:
             routed = self.merge_linear(moe(split, pool=pool))
+            del split
             shared = self.shared_down_proj(af.swiglu7_bf16(project(self.shared_gate_up_proj)))
             specific = af.swiglu7_bf16(project(self.modality_gate_up_proj, ctx.sizes))
             specific = self.modality_down_proj(specific, ctx.sizes)
+        if getattr(ctx, "token_chunk", 0) and not torch.is_grad_enabled():
+            return routed.add_(shared.add_(specific))
         return routed + (shared + specific)
 
 
@@ -500,10 +568,20 @@ class HyperConnection(nn.Module):
     def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Streams s [T, n, c] -> (h_post [T, n], h_res [T, n, n], branch input [T, c]), all in s's dtype."""
         n = self.n
-        h = af.mhc_projection(s, self.proj, self.bias, ctx.sizes)
+        chunk = getattr(ctx, "token_chunk", 0)
+        if chunk:
+            h = torch.cat([af.mhc_projection(s[p], self.proj, self.bias, sizes)
+                           for p, sizes in af.token_slices(ctx.sizes, chunk)])
+        else:
+            h = af.mhc_projection(s, self.proj, self.bias, ctx.sizes)
         pre, post, res = h.split([n, n, n * n], dim=-1)
         m = af.sinkhorn(res.view(-1, n, n), self.SINKHORN_ITERS, self.EPS)
-        mixed = af.mhc_mix_pre(s, pre)
+        if chunk:
+            mixed = s.new_empty((len(s), s.shape[-1]))
+            for p, _ in af.token_slices(ctx.sizes, chunk):
+                mixed[p] = af.mhc_mix_pre(s[p], pre[p])
+        else:
+            mixed = af.mhc_mix_pre(s, pre)
         if af._active(s) and af._has_mhc_mix_post_ascendc():
             return 2 * torch.sigmoid(post), m, mixed
         return (2 * torch.sigmoid(post)).to(s.dtype), m.to(s.dtype), mixed
@@ -531,6 +609,19 @@ class TransformerLayer(nn.Module):
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         s = x.view(x.shape[0], self.n, -1)
+        if getattr(ctx, "token_chunk", 0):
+            # Only the stack's private, sorted copy is eligible for reuse.
+            # The original embedding remains intact for TeaCache.
+            if not getattr(ctx, "reuse_streams", False):
+                s = s.clone()
+            for connection, branch in ((self.mhc_attn, self.attention), (self.mhc_mlp, self.mlp)):
+                h_post, h_res, inp = connection.pre(s, ctx)
+                out = branch(inp, rope, ctx) if branch is self.attention else branch(inp, ctx)
+                del inp
+                for p, _ in af.token_slices(ctx.sizes, ctx.token_chunk):
+                    s[p].copy_(HyperConnection.post(s[p], out[p], h_post[p], h_res[p]))
+                del h_post, h_res, out
+            return s.reshape(x.shape[0], -1)
         h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
         s = HyperConnection.post(s, self.attention(inp, rope, ctx), h_post, h_res)
         h_post, h_res, inp = self.mhc_mlp.pre(s, ctx)
@@ -597,7 +688,8 @@ class PreAdapter(nn.Module):
         for m, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
             rows = (modality == m).nonzero().flatten()
             if rows.numel():
-                out[rows] = linear(x[rows, : linear.in_features].float()).to(out.dtype)
+                for part in rows.split(af.token_chunk(len(x)) or len(rows)):
+                    out[part] = linear(x[part, : linear.in_features].float()).to(out.dtype)
         return out
 
 
@@ -617,8 +709,9 @@ class PostAdapter(nn.Module):
             rows = (modality == m).nonzero().flatten()
             if not rows.numel():
                 continue
-            y = F.linear(rms_norm(x[rows], None, [], 1e-6, torch.float32), linear.weight.float())
-            out[rows, : linear.out_features] = y
+            for part in rows.split(af.token_chunk(len(x)) or len(rows)):
+                y = F.linear(rms_norm(x[part], None, [], 1e-6, torch.float32), linear.weight.float())
+                out[part, : linear.out_features] = y
         return out
 
 
@@ -677,8 +770,25 @@ class Magi2Transformer(nn.Module):
 
         ctx = ForwardContext(modality, valid, grid=grid, step=step, plan=plan)
 
+        def reorder(rows, indices):
+            if not ctx.token_chunk:
+                return rows[indices]
+            # 115k rows x 24,576 channels exceeds 2^31 elements. Keep
+            # intermediates and the output of each gather below that size.
+            result = torch.empty_like(rows)
+            for dst, pos in zip(result.split(ctx.token_chunk), indices.split(ctx.token_chunk)):
+                dst.copy_(rows[pos])
+            return result
+
         def run_blocks(rows):
-            rows = rows[ctx.perm]
+            if ctx.identity_perm:
+                # TeaCache needs its input after the stack returns. Without a
+                # cache the embedding is private and can be consumed directly.
+                if tea is not None and tea.enabled:
+                    rows = rows.clone()
+            else:
+                rows = reorder(rows, ctx.perm)
+            ctx.reuse_streams = True
             if self._expert_pool is None and rows.device.type == "npu":
                 rr_pool = None
                 if getattr(self, "_is_rust_rr", False) or getattr(self, "_is_rr_fp16_nz", False):
@@ -712,7 +822,7 @@ class Magi2Transformer(nn.Module):
                 raise
             if pool:
                 pool.end()
-            return rows[ctx.inv_perm]
+            return rows if ctx.identity_perm else reorder(rows, ctx.inv_perm)
 
         if tea is not None and tea.enabled:
             hidden = tea.apply(hidden, step=step, row_start=start, stage=ctx.stage, compute=run_blocks)

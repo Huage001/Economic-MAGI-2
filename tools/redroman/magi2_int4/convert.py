@@ -55,7 +55,36 @@ def source_files(source):
     return sorted(by_file.items())
 
 
-def convert(source, dest, *, device="cpu", rank=0, batch=64, calibration=None, resume=False):
+def calibrated_bank(weights, peaks, device):
+    # File layout is independent of the accelerator memory budget.
+    size = int(os.getenv("RR_SUB_BATCH", "16"))
+    if size < 1:
+        raise ValueError("RR_SUB_BATCH must be positive")
+    outputs = defaultdict(list)
+    for lo in range(0, len(weights), size):
+        sl = slice(lo, lo + size)
+        parts = quantize_bank(weights[sl].to(device), amax=peaks[sl], mse_fit=True)
+        for name, value in parts.items():
+            outputs[name].append(value.cpu())
+    return {name: torch.cat(values, 0) for name, values in outputs.items()}
+
+
+def validate_calibration(path, paths):
+    with safe_open(str(path), framework="pt") as stats:
+        expected = {key for _, names in paths for key in names if key.endswith(SUFFIXES)}
+        if set(stats.keys()) != expected:
+            raise ValueError("Expected exactly one activation tensor per expert projection")
+        for filename, names in paths:
+            with safe_open(str(filename), framework="pt") as weights:
+                for key in expected.intersection(names):
+                    e, _, k = weights.get_slice(key).get_shape()
+                    value = stats.get_tensor(key)
+                    if (value.shape != (e, k) or not value.is_floating_point()
+                            or not value.isfinite().all() or value.min() < 0 or value.max() == 0):
+                        raise ValueError(f"Expected finite non-negative [{e}, {k}] calibration with observed rows for {key}")
+
+
+def convert(source, dest, *, device="cpu", rank=0, batch=64, calibration=None, resume=False, mse_fit=False):
     source, dest = Path(source).resolve(), Path(dest).resolve()
     if source == dest or source.is_relative_to(dest) or dest.is_relative_to(source):
         raise ValueError("use separate, non-nested source and destination directories")
@@ -67,6 +96,13 @@ def convert(source, dest, *, device="cpu", rank=0, batch=64, calibration=None, r
     spec = {"format": FORMAT, "source": str(source), "rank": rank, "batch": batch,
             "index_sha256": hashlib.sha256((source/INDEX).read_bytes()).hexdigest(),
             "files": {p.name: [p.stat().st_size, p.stat().st_mtime_ns] for p, _ in paths}}
+    recipe = {}
+    if mse_fit:
+        if rank or not calibration:
+            raise ValueError("G64 MSE fitting requires rank 0 and per-expert calibration")
+        validate_calibration(calibration, paths)
+        recipe = {"mse_fit": True, "smooth_alpha": 0.5}
+        spec.update(recipe, device=device)
     if calibration:
         cal = Path(calibration).resolve()
         stat = cal.stat()
@@ -134,10 +170,13 @@ def convert(source, dest, *, device="cpu", rank=0, batch=64, calibration=None, r
                                 if list(stats.get_shape()) != [e, k]:
                                     raise ValueError(f"bad calibration shape for {key}")
                                 peak = stats[start:stop]
-                        w = source_slice[start:stop].to(device=device)
+                        w = source_slice[start:stop]
                         if w.dtype != BF:
                             raise ValueError(f"expected BF16 weights: {key}")
-                        parts = quantize_bank(w, rank=rank, amax=peak)
+                        if mse_fit:
+                            parts = calibrated_bank(w, peak, device)
+                        else:
+                            parts = quantize_bank(w.to(device=device), rank=rank, amax=peak)
                         write_shard(target, {field: t.cpu().contiguous() for field, t in parts.items()})
                         del parts, w
                     bank["parts"].append([start, stop, filename])
@@ -149,7 +188,7 @@ def convert(source, dest, *, device="cpu", rank=0, batch=64, calibration=None, r
     atomic_json(dest / INDEX, {"weight_map": dense_map})
     # Commit marker is always last. The adapter never loads a partial conversion.
     atomic_json(dest / MANIFEST, {"format": FORMAT, "rank": rank,
-                                  "smooth": bool(calibration), "banks": banks})
+                                  "smooth": bool(calibration), "banks": banks, **recipe})
     return len(banks)
 
 

@@ -719,6 +719,21 @@ def sparse_attention(q, k, v, sinks, valid, grid, stage, plan):
     if h % g or k.shape != v.shape or k.size(0) != q.size(0) or sinks.numel() != h:
         raise ValueError("Invalid GQA shapes")
 
+    # Keep complete GQA groups together. At SP1 a 720p request owns all
+    # 64 query heads, and the per-head Spark permutations can exceed HBM.
+    max_groups = int(os.getenv("MAGI2_SPARSE_KV_GROUPS", "1" if q.size(0)*h > 1800000 else "0"))
+    if q.device.type == "npu" and 0 < max_groups < g:
+        result = torch.empty_like(q)
+        per_group = h // g
+        for start in range(0, g, max_groups):
+            end = min(start + max_groups, g)
+            heads = slice(start * per_group, end * per_group)
+            result[:, heads] = sparse_attention(
+                q[:, heads].contiguous(), k[:, start:end].contiguous(), v[:, start:end].contiguous(),
+                sinks[heads], valid, grid, stage, plan,
+            )
+        return result
+
     if _as.enabled(q.device) and q.size(2) == 128 and q.dtype == torch.bfloat16:
         if stage == "block" and _as.load("veda_spark128"):
             fast = _block_ascendc(q, k, v, sinks, valid, grid, plan)

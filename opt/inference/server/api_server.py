@@ -1,13 +1,9 @@
-"""MAGI-2 Persistent Multi-Rank API Server for Ascend 910B (4-card SP4/EP4 or 8-card SP8/EP8).
+"""MAGI-2 persistent API for 1, 2, 4 or 8 Ascend 910B devices.
 
-Architecture (inspired by SGLang-Diffusion & MindIE-SD):
-- Persistent torchrun HCCL worker pool keeps DiT (W8A8+FRACTAL_NZ Dense + Pinned Async ExpertPool),
-  PP4/PP8 resident Qwen3.5-27B (W8A8+NZ + LRU prompt cache), Parallel TurboVAED, and NPU AudioVAE
-  permanently warm across requests (zero cold-start reload overhead).
-- Rank 0 runs an async aiohttp HTTP server with a serialized GPU job queue, broadcasting each job
-  descriptor to peer ranks via HCCL broadcast_object.
-- Supports both synchronous and asynchronous (/v1/videos/generations -> /v1/jobs/{id}/video) calls,
-  per-request resolution/fps/seconds/seed/cache tuning, and live latency telemetry.
+The service loads a W8A8 or RedRoman W4A16 DiT. A single rank can serve
+without HCCL. Distributed ranks share a request queue on rank zero and
+broadcast each job to peers. All layouts can export a Wan latent for
+offline super-resolution. The integrated LTX service requires eight ranks.
 """
 from __future__ import annotations
 
@@ -731,6 +727,21 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
     return app
 
 
+def _init_api_pool(model, device):
+    # The NZ/Rust pools are sized after Qwen offload, in the first DiT pass.
+    # The generic factory returns False for them, disabling lazy allocation.
+    from inference.model.expert_pool import ExpertPool
+    from inference.model.w4a8_convrot import W4A8MoEPool
+
+    if (model._expert_pool is None
+            and not getattr(model, "_is_rr_fp16_nz", False)
+            and not getattr(model, "_is_rust_rr", False)):
+        model._expert_pool = (
+            W4A8MoEPool.for_model(model, device)
+            or ExpertPool.for_model(model, device)
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description="MAGI-2 Persistent Multi-Rank Ascend API Server")
     parser.add_argument("--config", default=str(Path(__file__).resolve().parents[2] / "configs/magi2.json"))
@@ -750,15 +761,7 @@ def main():
         from integrated_sr import IntegratedSR
 
         pipeline.resident_sr = IntegratedSR(pipeline)
-    # Initialize ExpertPool eagerly at startup so first API request pays zero residency staging latency!
-    from inference.model.expert_pool import ExpertPool
-    from inference.model.w4a8_convrot import W4A8MoEPool
-
-    if pipeline.model._expert_pool is None:
-        pipeline.model._expert_pool = (
-            W4A8MoEPool.for_model(pipeline.model, device)
-            or ExpertPool.for_model(pipeline.model, device)
-        )
+    _init_api_pool(pipeline.model, device)
     parallel.barrier()
     load_sec = time.perf_counter() - t0
     print_rank_0(f"[magi2-api] READY on {parallel.world_size()} NPUs ({os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}) in {load_sec:.1f}s -> http://{args.host}:{args.port}")

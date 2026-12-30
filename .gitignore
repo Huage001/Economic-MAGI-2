@@ -30,6 +30,8 @@ w8a8_cache/
 *.wav
 
 /opt/ascend_rr/librepack_int4.so*
+/opt/g64_invop/build*/
+/opt/g64_invop/libmagi2_g64_inv.so*
 /opt/native/*/build/
 /rust/magi2-engine/target/
 /tools/redroman/convert.lock

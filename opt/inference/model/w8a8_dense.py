@@ -6,14 +6,17 @@ Keep FP32 gates, adapters and norms intact. Set MAGI2_W8A8_NZ=0 to keep ND layou
 import os
 import torch
 from .w8a8_moe import quantize_rows
+from .w8a8_recipe import quantize_channels
 
 
 @torch.no_grad()
-def prepare_dense(model):
+def prepare_dense(model, *, vllm_recipe=False):
     from .magi2 import GroupedLinear
 
     int4 = os.environ.get("MAGI2_QUANT") == "int4"
     use_nz = os.getenv("MAGI2_W8A8_NZ", "1" if int4 else "0") == "1"
+    # Keep mixed INT4/NVFP4 dense branches on their original quantizer.
+    pack_rows = quantize_channels if vllm_recipe else quantize_rows
     count = 0
     for layer in model.modules():
         if (
@@ -40,7 +43,7 @@ def prepare_dense(model):
             else:
                 qi = qt[i]
             for j in range(0, layer.out_features, 1024):
-                q, s = quantize_rows(part[j : j + 1024])
+                q, s = pack_rows(part[j : j + 1024])
                 qi[:, j : j + 1024].copy_(q.T)
                 scales[i, j : j + 1024].copy_(s)
             if compact_nz:

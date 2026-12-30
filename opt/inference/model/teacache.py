@@ -17,6 +17,19 @@ import torch
 import torch.distributed as dist
 
 
+def _offload_cache(hidden) -> bool:
+    if hidden.device.type != "npu":
+        return False
+    if os.environ.get("MAGI2_QUANT") == "int4":
+        return hidden.nbytes >= 256 * 1024**2
+    # At SP1 the two cached 720p/10s residuals can occupy >10 GiB.
+    # Keep short clips resident and leave the SP4/8 policy unchanged.
+    if os.getenv("MAGI2_W8A8") == "1" or os.getenv("MAGI2_QUANT") == "w8a8":
+        ranks = dist.get_world_size() if dist.is_initialized() else 1
+        return ranks <= 2 and hidden.nbytes >= 1024**3
+    return False
+
+
 class TeaCache:
     """Create one instance per denoise call, with identical parameters on every rank."""
 
@@ -137,12 +150,7 @@ class TeaCache:
         if hidden.ndim != 2 or hidden.shape[1] <= self.time_channels or row_start < 0:
             raise ValueError("expected a [local_rows, time_channels + content_channels] input")
 
-        # The two cache tensors compete with resident INT4 experts at high resolution.
-        offload_cpu = (
-            os.environ.get("MAGI2_QUANT") == "int4"
-            and hidden.device.type == "npu"
-            and hidden.nbytes >= 256 * 1024**2
-        )
+        offload_cpu = _offload_cache(hidden)
         # All ranks always evaluate steps 1..4, the first sparse step (5), and
         # the final denoise. Never reuse across attention schedules or requests.
         last = step == self.steps - 1

@@ -5,6 +5,7 @@ umask 077
 cd "$(dirname "$0")/.."
 source env.sh
 source opt/int4_env.sh
+source opt/device_env.sh
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_ROPE="${MAGI2_ROPE:-native}"
 export MAGI2_ATTN="${MAGI2_ATTN:-auto}"
@@ -16,7 +17,6 @@ export MAGI2_W8A8="${MAGI2_W8A8:-1}"
 export MAGI2_W8A8_DENSE="${MAGI2_W8A8_DENSE:-$MAGI2_W8A8}"
 export MAGI2_W8A8_NZ="${MAGI2_W8A8_NZ:-0}"
 export MAGI2_MOE_RESIDENT_NZ="${MAGI2_MOE_RESIDENT_NZ:-1}"
-export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE:-$MAGI2_CKPT_ROOT/w8a8_cache}"
 export MAGI2_ATTN_SP="${MAGI2_ATTN_SP:-kv}"
 export MAGI2_SPARSE_ASCENDC="${MAGI2_SPARSE_ASCENDC:-1}"
 export MAGI2_SPARK_FANOUT="${MAGI2_SPARK_FANOUT:-4}"
@@ -31,7 +31,6 @@ export MAGI2_MOE_CHUNK="${MAGI2_MOE_CHUNK:-auto}"
 export MAGI2_GMM_MAX_GROUPS="${MAGI2_GMM_MAX_GROUPS:-256}"
 export MAGI2_MOE_FUSED_QUANT="${MAGI2_MOE_FUSED_QUANT:-1}"
 export MAGI2_OFFLOAD_NON_DIT="${MAGI2_OFFLOAD_NON_DIT:-1}"
-export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-pp_w8a8}"
 export MAGI2_AUDIO_DEVICE="${MAGI2_AUDIO_DEVICE:-npu}"
 export MAGI2_VAE_720P_STEP="${MAGI2_VAE_720P_STEP:-2}"
 export MAGI2_FFMPEG_PRESET="${MAGI2_FFMPEG_PRESET:-fast}"
@@ -63,7 +62,6 @@ case "$MAGI2_PARALLEL" in
         ;;
     *) echo 'MAGI2_PARALLEL must be classic or overlap' >&2; exit 64 ;;
 esac
-export MAGI2_HBM_RESERVE_GIB="${MAGI2_HBM_RESERVE_GIB:-15.5}"
 if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
     case "${1:-}" in
         --check|--preflight) int4_validate_devices; exec python -m ascend_rr.check ;;
@@ -89,7 +87,7 @@ if [[ "${1:-}" == "--plan" ]]; then plan_only=1; shift; fi
 if [[ "${1:-}" == "--check" ]]; then check_only=1; shift; fi
 if [[ $# == 0 ]]; then
     set -- --prompt 'A red fox walks through fresh snow among pine trees. Only soft footsteps and wind, no music.' \
-           --resolution 540p --fps 12.5 --seconds 2 --seed 42
+           --resolution 540p --fps 12.5 --seconds 10 --seed 42
 fi
 args=(--no-enhance --output "$MAGI2_SAMPLE_DIR" "$@")
 if (( ! plan_only )); then
@@ -111,7 +109,8 @@ python - "${args[@]}" <<'PY'
 import os, pathlib
 from inference.model.hybrid_attention import AttentionPlan
 from inference.model.teacache import TeaCache
-from inference.model.expert_pool import limits
+from inference.model.expert_pool import limits, reserve_gib
+world=int(os.environ["NPROC"])
 from inference.pipeline import entry
 from inference.common.magi2_config import load_config
 assert pathlib.Path(entry.__file__).resolve().parents[2] == pathlib.Path("opt").resolve()
@@ -136,8 +135,8 @@ video_tokens=frames*(width//stride[2])*(height//stride[1])
 print(f"Attention SP={attention_sp(plan.stage(0, video_tokens))} video_tokens={video_tokens} mode={plan.mode} (KV applies only to full)")
 tea=TeaCache.from_env(steps=steps,video_rows=1,audio_rows=1)
 if os.getenv("MAGI2_MOE_ROUTE") not in ("auto","init","permute","cpu"): raise SystemExit("Invalid MAGI2_MOE_ROUTE")
-res_val = os.getenv('MAGI2_EXPERT_RESIDENT_GIB', 'auto'); limits(1,1,0, 16.0 if res_val=='auto' else float(res_val), float(os.getenv('MAGI2_HBM_RESERVE_GIB')), False)
-print(f"SP=8 EP=8 CFG=1 mode={os.getenv('MAGI2_PARALLEL')} route={os.getenv('MAGI2_MOE_ROUTE')} "
+res_val = os.getenv('MAGI2_EXPERT_RESIDENT_GIB', 'auto'); limits(1,1,0, 16.0 if res_val=='auto' else float(res_val), reserve_gib(16 // world), False)
+print(f"SP={world} EP={world} CFG=1 mode={os.getenv('MAGI2_PARALLEL')} route={os.getenv('MAGI2_MOE_ROUTE')} "
       f"GMM={os.getenv('MAGI2_ASCEND_GMM','1')} fusions={os.getenv('MAGI2_ASCEND_FUSIONS')} "
       f"mhc={os.getenv('MAGI2_MHC')} warmup={os.getenv('MAGI2_WARMUP')} parallel_vae={os.getenv('MAGI2_PARALLEL_VAE')} export={os.getenv('MAGI2_SR_EXPORT','0')}")
 print(f"W8A8 expert resident cap={os.getenv('MAGI2_EXPERT_RESIDENT_GIB')} GiB reserve={os.getenv('MAGI2_HBM_RESERVE_GIB')} "
@@ -146,9 +145,10 @@ print(f"W8A8 expert resident cap={os.getenv('MAGI2_EXPERT_RESIDENT_GIB')} GiB re
 print(" | ".join(f"{i+1}={plan.stage(i, video_tokens)}" for i in range(steps)))
 print(f"keep spark={plan.spark_keep} block={plan.block_keep} TeaCache={tea.threshold} max_skip={tea.max_skip}")
 print(f"W8A8 routed={os.environ['MAGI2_W8A8']} dense={os.environ['MAGI2_W8A8_DENSE']}")
-print(f"ranks=8 {args.resolution} {args.fps:g} fps {args.seconds:g}s seed={args.seed} output={args.output}")
+print(f"ranks={world} {args.resolution} {args.fps:g} fps {args.seconds:g}s seed={args.seed} output={args.output}")
 PY
 if (( plan_only )); then exit 0; fi
 python opt/preflight.py --complete
 if (( check_only )); then exit 0; fi
-exec python -m torch.distributed.run --standalone --nproc_per_node=8 --module inference.pipeline.entry "${args[@]}"
+if (( NPROC == 1 )); then exec python -m inference.pipeline.entry "${args[@]}"; fi
+exec python -m torch.distributed.run --standalone --nproc_per_node="$NPROC" --module inference.pipeline.entry "${args[@]}"

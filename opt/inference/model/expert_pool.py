@@ -1,16 +1,8 @@
-"""Bounded W8A8 expert residency and high-bandwidth pinned async host-to-NPU staging.
+"""Bounded W8A8 expert residency and async host-to-NPU staging.
 
-Extreme Ascend 910B3 W8A8 optimizations (inspired by SGLang & MindIE-SD):
-- Uniformly Interleaved Residency (MAGI2_EXPERT_RESIDENT_LAYOUT=interleave):
-  Spreads resident MoE heads evenly across all 36 MoE layers (head h=0 of every layer first,
-  then h=1 uniformly) so every layer computes resident head 0 + Attention + shared MLP while
-  streaming head 1 asynchronously over PCIe — hiding nearly 100% of PCIe transfer latency!
-- Direct Pinned Host Experts + Pure Hardware Stream Pipelining (MAGI2_PIN_EXPERTS=auto|all):
-  On 8 cards (<=48 streamed heads/rank), pins streamed INT8 weights directly once at startup
-  and schedules non-blocking DMA directly on self.stream with hardware wait_event — eliminating
-  the 0.75 GiB/head CPU memcpy AND CPU synchronize stall of staging buffers!
-- Adaptive max HBM residency (MAGI2_EXPERT_RESIDENT_GIB=auto or numeric GiB).
-- Pre-cast BF16 scales once at init (eliminating per-step CPU allocations).
+Interleave resident heads across layers. A copy stream fills a small ring of
+NPU slots from pinned experts or via pinned host buffers. Each host slot is
+reusable after DMA, each NPU slot after its consumer event.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +14,23 @@ import torch
 from .w8a8_moe import Weight, stage_head
 
 GIB = 1 << 30
+
+
+def reserve_gib(local_heads: int) -> float:
+    """Activation/workspace allowance before admitting more INT8 expert heads.
+
+    For the same clip, each SP rank owns more rows at lower world sizes.
+    A single 720p/10s/12.5fps BF16 residual is about 5.3 GiB at SP1.
+    Use the actual local layout so direct Python callers get the same policy.
+    """
+    setting = os.getenv("MAGI2_HBM_RESERVE_GIB", "auto").strip().lower()
+    if setting not in ("", "auto"):
+        return float(setting)
+    if local_heads <= 2:
+        return 15.5
+    if local_heads <= 4:
+        return 18.0
+    return 24.0 if local_heads <= 8 else 40.0
 
 
 def limits(n, per_head, free, resident, reserve, prefetch, max_slots=None):
@@ -36,7 +45,9 @@ def limits(n, per_head, free, resident, reserve, prefetch, max_slots=None):
     slots = min(max_slots, n) if prefetch and usable >= 2 else 0
     if slots and usable < slots:
         slots = usable
-    keep = min(target, max(0, usable - max(1, slots))) if slots else min(target, usable)
+    # Even synchronous staging needs room for one transient head when there
+    # are no prefetch slots. Keep that head outside the resident budget.
+    keep = min(target, max(0, usable - max(1, slots)))
     return keep, min(slots, n - keep)
 
 
@@ -104,8 +115,7 @@ class ExpertPool:
         modules = [layer.mlp.moe_mlp for layer in model.block.layers if hasattr(layer.mlp, "moe_mlp")]
         if not modules or any(not hasattr(m, "W_gate_up") or m.W_gate_up.dtype != torch.int8 for m in modules):
             return False
-        default_res = "11" if modules[0].local_heads <= 2 else "18"
-        reserve = float(os.getenv("MAGI2_HBM_RESERVE_GIB", default_res))
+        reserve = reserve_gib(modules[0].local_heads)
         if res_env == "auto":
             free, _ = torch.npu.mem_get_info(device)
             resident = max(0.0, free / GIB - reserve)
@@ -121,6 +131,7 @@ class ExpertPool:
         self.pending, self.done = {}, {}
         self.slots = []
         self._pinned_staging = []
+        self._last_dma = {}
         self._direct_async = False
         self._wait_events = []
         self._profile_wait = (
@@ -174,7 +185,8 @@ class ExpertPool:
 
         pin_env = os.getenv("MAGI2_PIN_EXPERTS", "auto").strip().lower()
         if pin_env == "auto":
-            pin_mode = "all" if len(self.items) <= 48 else "staging"
+            # Avoid duplicating hundreds of GiB of streamed INT8 weights on EP1/2.
+            pin_mode = "all" if modules[0].local_heads <= 4 and len(self.items) <= 48 else "staging"
         else:
             pin_mode = pin_env
 
@@ -195,20 +207,20 @@ class ExpertPool:
                     return pt
 
                 new_items = []
-                all_ok = True
                 for key, m, span, parts in self.items:
                     try:
                         p_parts = [Weight(_pin_once(w.q), _pin_once(w.scale)) for w in parts]
                         pinned_direct += 1
-                    except Exception:
-                        all_ok = False
-                        p_parts = parts
+                    except RuntimeError as exc:
+                        print(f"[magi2] expert pin limit reached, using staging: {exc}", flush=True)
+                        pin_cache.clear()
+                        new_items.clear()
+                        pin_mode = "staging"
+                        break
                     new_items.append((key, m, span, p_parts))
-                self.items = new_items
-                if all_ok:
-                    self._direct_async = True
                 else:
-                    pin_mode = "staging"
+                    self.items = new_items
+                    self._direct_async = True
 
             if pin_mode == "staging" and not self._direct_async:
                 try:
@@ -312,13 +324,15 @@ class ExpertPool:
         srcs = self.items[i][3]
         if self._pinned_staging:
             stage = self._pinned_staging[slot_idx]
-            if consumed is not None:
-                consumed.synchronize()
+            # Overlap host memcpy of the next head with compute on the
+            # previous head. Only the NPU slot must wait for compute below.
+            previous = self._last_dma.get(slot_idx)
+            if previous is not None:
+                previous.synchronize()
             for st, src in zip(stage, srcs):
                 st.q.copy_(src.q)
                 st.scale.copy_(src.scale)
             srcs = stage
-            consumed = None
         with torch.npu.stream(self.stream):
             if consumed is not None:
                 self.stream.wait_event(consumed)
@@ -327,6 +341,8 @@ class ExpertPool:
                 dst.scale.copy_(src.scale, non_blocking=True)
             event = torch.npu.Event()
             event.record(self.stream)
+            if self._pinned_staging:
+                self._last_dma[slot_idx] = event
             return event
 
     def _enqueue(self, i):
@@ -437,5 +453,6 @@ class ExpertPool:
         self.slots.clear()
         self._wait_events.clear()
         self._pinned_staging.clear()
+        self._last_dma.clear()
         self.resident.clear()
         self._restore_host.clear()

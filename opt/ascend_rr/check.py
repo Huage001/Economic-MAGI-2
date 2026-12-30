@@ -49,10 +49,17 @@ def check(root, plan=False, hashes=False, nproc=None):
         if ws not in (1, 2, 4, 8):
             raise ValueError(f"MAGI2_RR_ENGINE={engine} requires 1, 2, 4, or 8 NPUs, got {ws}")
     elif ws != 8:
-        raise ValueError("RedRoman W4A16 resident backend requires 8 NPUs (or set MAGI2_RR_ENGINE=rust_w4a16_nz)")
+        raise ValueError("RedRoman W4A16 resident backend requires 8 NPUs (or set MAGI2_RR_ENGINE=w4a16_nz)")
     desc = {}
     if not plan:
         desc = manifest(root)
+        if engine in ("w4a16_nz", "rust_w4a16_nz") and desc.get("input_matrices"):
+            raise ValueError(f"{engine} does not support input_matrices")
+        if desc.get("smooth"):
+            if engine == "rust_w4a16_nz":
+                raise ValueError("Calibrated G64 requires w4a16_nz or eight-card w4a16")
+            if engine == "w4a16_nz" and os.getenv("MAGI2_RR_INV") != "ascendc":
+                raise ValueError("Calibrated w4a16_nz requires MAGI2_RR_INV=ascendc")
         print("audit", audit(root, verify_hashes=hashes))
     with (
         patch.object(parallel, "world_size", return_value=ws),

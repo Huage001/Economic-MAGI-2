@@ -266,7 +266,7 @@ class RustRedRomanW4A16Pool:
 
 
 class RedRomanFP16NZPool:
-    """8-card HBM-resident RedRoman W4A16 -> Ascend C direct FP16 FRACTAL_NZ async pool.
+    """Streamed or fully resident RedRoman W4A16 -> Ascend C direct FP16 FRACTAL_NZ async pool.
 
     Keeps torch_npu TASK_QUEUE_ENABLE=1 active while unpacking head h+1 -> FP16 FRACTAL_NZ
     (~4.3 ms/head) asynchronously on unpack_stream behind pure FP16xFP16 npu_grouped_matmul
@@ -323,6 +323,10 @@ class RedRomanFP16NZPool:
         t0 = time.perf_counter()
         root = Path(model._rr_ckpt_dir)
         desc = rr_loader.manifest(root)
+        rr_loader._validate_nz_checkpoint(desc)
+        self.smooth = desc["smooth"]
+        if any(getattr(m, "_rr_smooth", False) != self.smooth for m in modules):
+            raise RuntimeError("w4a16_nz module and manifest disagree about smoothing")
         m0 = modules[0]
         e, k, d = m0.num_experts, m0.d_head, m0.d_expert
         gu_n, gu_k = 2 * d, k
@@ -343,8 +347,19 @@ class RedRomanFP16NZPool:
                     head_specs.append((name, gh))
         self.total_heads = len(head_specs)
 
+        # Inv bypasses both double buffering and SR lend/restore. Its axis 0 is
+        # the permanent index in positions, never the transient unpack slot.
+        # Two FP32 arrays cost 2.5 MiB/head or 180 MiB per rank at EP8.
+        self.inv = None
+        self.inv_bytes = 0
+        if self.smooth:
+            self.inv = tuple(torch.empty((self.total_heads, e, width), dtype=torch.float32,
+                                         device=self.device) for width in (gu_k, dn_k))
+            self.inv_bytes = sum(t.nbytes for t in self.inv)
+
         # Account for the 3.00 GiB transient FP16-NZ slots (and 0.80 GiB H2D staging if overflowing)
         # without allocating them until begin(), so Resident SR preload can lend cleanly first.
+        # Measure free HBM after allocating all inverse vectors, including host-backed heads.
         torch.npu.empty_cache()
         free_b, _ = torch.npu.mem_get_info(self.device)
         all_hbm_bytes = self.total_heads * RR_HEAD_SLAB_BYTES
@@ -372,10 +387,17 @@ class RedRomanFP16NZPool:
             total, first = e * m0.num_heads, e * gh
             gu_b = rr_loader._slice(root, desc, name + ".W_gate_up", (total, gu_n, gu_k), first, e, torch.device("cpu"))
             dn_b = rr_loader._slice(root, desc, name + ".W_down", (total, dn_n, dn_k), first, e, torch.device("cpu"))
-            return (
+            weights = (
                 (gu_b.q.contiguous(), gu_b.scale.half().contiguous()),
                 (dn_b.q.contiguous(), dn_b.scale.half().contiguous()),
             )
+            inv = None
+            if self.smooth:
+                inv = (gu_b.inv.float().contiguous(), dn_b.inv.float().contiguous())
+                for tensor in inv:
+                    if not (torch.isfinite(tensor) & (tensor > 0)).all():
+                        raise ValueError(f"invalid inverse scale in {name}, head {gh}")
+            return weights, inv
 
         # Load in parallel batches so host peak stays tiny (~3.2 GiB)
         n_workers = min(8, max(1, self.total_heads))
@@ -383,8 +405,12 @@ class RedRomanFP16NZPool:
             for base in range(0, self.total_heads, n_workers):
                 batch_specs = head_specs[base : base + n_workers]
                 loaded = list(ex.map(_load_one, batch_specs))
-                for offset, ((gu_q, gu_s), (dn_q, dn_s)) in enumerate(loaded):
+                for offset, (weights, inv) in enumerate(loaded):
                     idx = base + offset
+                    (gu_q, gu_s), (dn_q, dn_s) = weights
+                    if self.smooth:
+                        self.inv[0][idx].copy_(inv[0])
+                        self.inv[1][idx].copy_(inv[1])
                     if is_hbm[idx]:
                         self.items.append((
                             (gu_q.to(self.device), gu_s.to(self.device)),
@@ -403,6 +429,7 @@ class RedRomanFP16NZPool:
         print(
             f"[RedRoman-NZ] Ready: heads={self.total_heads} (HBM={self.hbm_count}, pinned_host={self.host_count}), "
             f"packed_hbm={self.unique_hbm_gib:.2f} GiB, nz_slots={self.num_slots} (3.00 GiB transient FP16-NZ), "
+            f"resident_inv={self.inv_bytes / (1 << 20):g} MiB, "
             f"load={time.perf_counter() - t0:.2f}s, reserve={reserve_gib:g} GiB",
             flush=True,
         )
@@ -503,6 +530,12 @@ class RedRomanFP16NZPool:
         for i in range(min(self.num_slots, len(self.items))):
             self._schedule_unpack(i)
 
+    def inverse_for(self, m, h: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.smooth or self.inv is None:
+            raise RuntimeError("w4a16_nz missing inverse scale buffers")
+        idx = self.positions[(id(m), h)]
+        return self.inv[0][idx], self.inv[1][idx]
+
     def take(self, m, h: int) -> tuple[torch.Tensor, torch.Tensor]:
         idx = self.positions[(id(m), h)]
         ev = self.ready_events.pop(idx, None)
@@ -530,3 +563,4 @@ class RedRomanFP16NZPool:
     def close(self) -> None:
         self.release_workspace()
         self.items.clear()
+        self.inv = None

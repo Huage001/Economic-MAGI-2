@@ -3,6 +3,7 @@
 Run with python -m ascend_rr.test_int4 from opt/. These tests simulate the two
 CANN ops in software and do not measure device performance or CANN precision.
 """
+import os
 import sys
 import tempfile
 import unittest
@@ -158,6 +159,7 @@ class ExpertTests(unittest.TestCase):
             with patch.object(kernels, "_repack_lib", return_value=None):
                 self.assertTrue(torch.equal(actual, kernels.repack_to_int4pack(q)))
 
+    @patch.dict(os.environ, MAGI2_RR_INV="torch")
     def test_expert_execution(self):
         torch.manual_seed(42)
         x = torch.randn(5, 2, 64).to(torch.bfloat16)
@@ -178,6 +180,20 @@ class ExpertTests(unittest.TestCase):
                     expected = _reference(x, probs, ids, raw, dtype)
                     for m.chunk in (0, 2):
                         torch.testing.assert_close(m._experts(x, probs, ids), expected, rtol=0, atol=0)
+                    if dtype == torch.float16:
+                        widths = []
+
+                        def inverse(rows, inv, counts):
+                            self.assertEqual(counts.dtype, torch.int64)
+                            self.assertEqual(inv.dtype, torch.float32)
+                            self.assertEqual(int(counts.sum()), len(rows))
+                            widths.append(rows.shape[1])
+                            return (rows.float() * torch.repeat_interleave(inv, counts, dim=0)).half()
+
+                        with patch.dict(os.environ, MAGI2_RR_INV="ascendc"), patch("g64_invop.scale_counts", inverse):
+                            torch.testing.assert_close(m._experts(x, probs, ids), expected, rtol=0, atol=0)
+                        # Two heads, three chunks each, both projections per chunk.
+                        self.assertEqual(widths, [64, 128] * 6 if smooth else [])
                     with self.assertRaises(RuntimeError):
                         m._experts(x, probs, ids, pool=object())
 

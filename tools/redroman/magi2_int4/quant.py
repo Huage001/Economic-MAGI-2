@@ -34,6 +34,24 @@ def quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return pack(q), s
 
 
+def _fit_mse(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Four starting scales, least-squares refit and BF16 scale rounding."""
+    x = x.unflatten(-1, (-1, GROUP))
+    peak = torch.maximum(x.amax(-1) * (1 / 7), -x.amin(-1) * (1 / 8)).clamp_min_(1e-30)
+    best, error = peak, torch.full_like(peak, torch.inf)
+    for index in range(4):
+        initial = (peak * (0.82 + index * 0.06)).to(BF).float()
+        code = (x / initial.unsqueeze(-1)).round_().clamp_(-8, 7)
+        fit = ((x * code).sum(-1) / code.square().sum(-1).clamp_min_(1)).clamp_min_(1e-30).to(BF).float()
+        code = (x / fit.unsqueeze(-1)).round_().clamp_(-8, 7)
+        residual = (x - code * fit.unsqueeze(-1)).square().sum(-1)
+        best = torch.where(residual < error, fit, best)
+        error = torch.minimum(error, residual)
+    # Host nibble packing also works on accelerators without uint8 bitwise kernels.
+    code = (x / best.unsqueeze(-1)).round_().clamp_(-8, 7).to(torch.int8).cpu()
+    return pack(code), best.to(BF).cpu()
+
+
 def _low_rank(w: torch.Tensor, rank: int, seed: int):
     """Batched randomized SVD with oversampling and one power iteration."""
     k = w.size(-1)
@@ -62,7 +80,7 @@ def shapes(e, n, k, rank=0, smooth=False):
 
 
 @torch.no_grad()
-def quantize_bank(weight: torch.Tensor, rank=0, amax=None, seed=42):
+def quantize_bank(weight: torch.Tensor, rank=0, amax=None, seed=42, *, mse_fit=False):
     """Convert a bounded group of experts, not a whole DiT.
 
     amax[e,k] is the measured absolute maximum on the original input.
@@ -91,7 +109,7 @@ def quantize_bank(weight: torch.Tensor, rank=0, amax=None, seed=42):
                       (right.float() * inv.float()[:, None, :]).to(BF))
     if not torch.isfinite(w).all():
         raise ValueError("non-finite weights or residual")
-    q, scale = quantize_rows(w)
+    q, scale = _fit_mse(w) if mse_fit else quantize_rows(w)
     result.update(q=q.transpose(1, 2).contiguous(), scale=scale.transpose(1, 2).contiguous())
     return result
 

@@ -1,6 +1,7 @@
 """Offline CPU-only launch checks, including full checkpoint inventories and MP4 muxing."""
 
 import argparse
+import os
 import json
 import subprocess
 import sys
@@ -74,7 +75,9 @@ def main():
     cfg = load_config(OPT / "configs/magi2.json")
     arch, ec = cfg.arch_config, cfg.evaluation_config
     assert Path(pipeline.__file__).resolve().parents[2] == OPT
-    assert arch.num_heads_kv % 8 == arch.num_heads_q % 8 == arch.moe_config.num_heads % 8 == 0
+    world = int(os.getenv("NPROC", "8"))
+    assert world in (1, 2, 4, 8)
+    assert arch.num_heads_kv % world == arch.num_heads_q % world == arch.moe_config.num_heads % world == 0
     assert arch.num_layers == 40 and ec.num_inference_steps == 16
     assert pipeline.latent_lengths(2.0, 12.5, ec.vae_stride[0]) == (7, 87)
     assert version("transformers") == TRANSFORMERS_VERSION
@@ -96,7 +99,7 @@ def main():
         else:
             dense += x.nbytes
     print(
-        f"W8A8 parameter estimate per rank: {dense / 2**30:.2f} GiB device, {host / 8 / 2**30:.2f} GiB host experts, excludes workspaces and auxiliary models"
+        f"W8A8 parameter estimate per rank: {dense / 2**30:.2f} GiB device, {host / world / 2**30:.2f} GiB host experts, excludes workspaces and auxiliary models"
     )
     txt = Qwen3_5Config.from_pretrained(ec.txt_model_path, local_files_only=True)
     assert txt.text_config.hidden_size == arch.text_in_channels and txt.text_config.num_hidden_layers == 64

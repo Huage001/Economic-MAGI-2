@@ -212,6 +212,21 @@ def _npu_mask(mask, batch, queries, keys):
 
 
 def _npu_attention(q, k, v, heads, mask=None):
+    b, n, d = q.shape
+    limit = int(os.getenv("LTX_ATTN_QUERY_CHUNK", "32768" if n > 65536 and heads > 8 else "0"))
+    if not 0 < limit < n:
+        return _npu_attention_impl(q, k, v, heads, mask)
+    # Split only independent queries. Audio-to-video and text-to-video
+    # attention keep their entire conditioning sequences on every call.
+    result = v.new_empty((b, n, d))
+    for start in range(0, n, limit):
+        part = slice(start, start + limit)
+        local_mask = mask[..., part, :] if mask is not None and mask.ndim > 1 and mask.size(-2) == n else mask
+        result[:, part] = _npu_attention_impl(q[:, part].contiguous(), k, v, heads, local_mask)
+    return result
+
+
+def _npu_attention_impl(q, k, v, heads, mask=None):
     import torch_npu
 
     b, n, d = q.shape

@@ -240,9 +240,10 @@ def denoise(
 
 
 class Magi2Pipeline:
-    def __init__(self, config: Magi2Config, device: torch.device) -> None:
+    def __init__(self, config: Magi2Config, device: torch.device, *, calibration: bool = False) -> None:
         ec = config.evaluation_config
         self.config, self.ec, self.device = config, ec, device
+        self._calibration = calibration
         self.sr_export = os.environ.get("MAGI2_SR_EXPORT") == "1"
 
         self.turbo_vae = None
@@ -281,6 +282,15 @@ class Magi2Pipeline:
             print_rank_0(f"[magi2] loading Qwen3.5-27B in {text_mode} across {parallel.world_size()} NPUs")
             self.pp_text_encoder = DistributedPPTextEncoder(ec.txt_model_path, device, mode=text_mode)
             print_mem_info_rank_0("[magi2] after Qwen PP load")
+
+        if calibration:
+            if self.sr_export:
+                raise ValueError("Calibration requires no SR export")
+            if self.pp_text_encoder is None and parallel.is_main():
+                with _host_threads():
+                    self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=True)
+            # Text-only calibration runs denoising without either VAE.
+            return
 
         # Preload TurboVAED on every rank when parallel VAE is active so first request pays zero load latency.
         if (
@@ -435,6 +445,8 @@ class Magi2Pipeline:
     def generate(self, request: Request, *, sr_path: Optional[str] = None) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """Run one request on every rank. Rank 0 returns (frames [T, H, W, 3] uint8 at ``request.fps``, audio
         [S, 2]); the other ranks return None."""
+        if self._calibration and (request.image or request.reference_groups or sr_path):
+            raise ValueError("Calibration only supports text prompts")
         width, height = resolve_size(request.resolution, request.aspect_ratio)
         if request.fps not in FRAME_RATES:
             raise ValueError(f"fps {request.fps!r} not in {list(FRAME_RATES)}")
@@ -513,6 +525,8 @@ class Magi2Pipeline:
         pool = getattr(self.model, "_expert_pool", None)
         if hasattr(pool, "release_workspace"):
             pool.release_workspace()
+        if self._calibration:
+            return None
 
         if dev.type == "npu":
             torch.npu.empty_cache()

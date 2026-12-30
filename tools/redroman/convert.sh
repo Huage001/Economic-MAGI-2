@@ -12,7 +12,7 @@ source ../../env.sh
 
 export PYTHONPATH="$PWD:$MAGI2_HOME/opt:$PYTHONPATH"
 export OMP_NUM_THREADS="${RR_THREADS:-24}" MKL_NUM_THREADS=1
-if [[ ! -e "${MAGI2_RR_DIR:-$PWD/base}/magi2_int4.json" && $(uname -m) = aarch64 && ${RR_FAST:-1} = 1 ]] && command -v g++ >/dev/null; then
+if [[ ! -e "${MAGI2_RR_DIR:-$PWD/base}/magi2_int4.json" && -z "${RR_CALIBRATION:-}" && $(uname -m) = aarch64 && ${RR_FAST:-1} = 1 ]] && command -v g++ >/dev/null; then
     g++ -O3 -std=c++17 -fopenmp -fPIC -fno-fast-math -shared pack.cpp -o pack64.tmp.so
     mv pack64.tmp.so pack64.so
 fi

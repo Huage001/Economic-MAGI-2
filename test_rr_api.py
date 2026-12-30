@@ -40,6 +40,13 @@ class RedRomanApiTests(unittest.IsolatedAsyncioTestCase):
         body = {"async": True, "prompt": "A red fox.", "resolution": "512p", "fps": 12.5, **options}
         return await self.submit_video(SimpleNamespace(json=AsyncMock(return_value=body)))
 
+    def test_streaming_pool_waits_for_qwen_offload(self):
+        for attr in ("_is_rr_fp16_nz", "_is_rust_rr"):
+            with self.subTest(attr=attr):
+                model = SimpleNamespace(_expert_pool=None, **{attr: True})
+                api_server._init_api_pool(model, "cpu")
+                self.assertIsNone(model._expert_pool)
+
     async def test_health_keeps_head_counts_separate_from_memory(self):
         gib = 2**30
         device = SimpleNamespace(

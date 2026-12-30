@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Persistent MAGI-2 service.
-#   - W8A8: 4 or 8 devices
-#   - RedRoman INT4: 1, 2, 4, or 8 devices (8c uses w4a16_nz including Resident SR; 1/2/4c uses rust_w4a16_nz)
+#   - W8A8: 1, 2, 4, or 8 devices
+#   - RedRoman INT4: 1, 2, 4, or 8 devices (calibrated G64 uses Ascend C)
 # Usage:
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,4,5 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
@@ -12,10 +12,9 @@ umask 077
 cd "$(dirname "$0")/.."
 source env.sh
 source opt/int4_env.sh
+source opt/device_env.sh
 
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
-export MAGI2_DEVICES="${MAGI2_DEVICES:-0,1,2,3,4,5,6,7}"
-export ASCEND_RT_VISIBLE_DEVICES="$MAGI2_DEVICES"
 export MAGI2_API_HOST="${MAGI2_API_HOST:-127.0.0.1}"
 export MAGI2_API_PORT="${MAGI2_API_PORT:-8088}"
 export MAGI2_API_OUT="${MAGI2_API_OUT:-$MAGI2_HOME/output/api_videos}"
@@ -39,7 +38,6 @@ export MAGI2_W8A8="${MAGI2_W8A8:-1}"
 export MAGI2_W8A8_DENSE="${MAGI2_W8A8_DENSE:-1}"
 export MAGI2_W8A8_NZ="${MAGI2_W8A8_NZ:-0}"
 export MAGI2_MOE_RESIDENT_NZ="${MAGI2_MOE_RESIDENT_NZ:-1}"
-export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE:-$MAGI2_CKPT_ROOT/w8a8_cache}"
 export MAGI2_BF16_RMSNORM="${MAGI2_BF16_RMSNORM:-1}"
 export MAGI2_MHC_PROJ_BF16="${MAGI2_MHC_PROJ_BF16:-1}"
 export MAGI2_MHC_MIX_ASCENDC="${MAGI2_MHC_MIX_ASCENDC:-1}"
@@ -56,11 +54,7 @@ export MAGI2_PREFETCH_SLOTS="${MAGI2_PREFETCH_SLOTS:-2}"
 export MAGI2_PIN_EXPERTS="${MAGI2_PIN_EXPERTS:-auto}"
 export MAGI2_EXPERT_RESIDENT_GIB="${MAGI2_EXPERT_RESIDENT_GIB:-auto}"
 export MAGI2_EXPERT_RESIDENT_LAYOUT="${MAGI2_EXPERT_RESIDENT_LAYOUT:-interleave}"
-if [[ -z "${MAGI2_HBM_RESERVE_GIB:-}" ]]; then
-    if [[ "$(tr -cd "," <<<"$MAGI2_DEVICES" | wc -c)" -ge 7 ]]; then export MAGI2_HBM_RESERVE_GIB=15.5; else export MAGI2_HBM_RESERVE_GIB=18; fi
-fi
 export MAGI2_OFFLOAD_NON_DIT="${MAGI2_OFFLOAD_NON_DIT:-1}"
-export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-pp_w8a8}"
 export MAGI2_TEXT_CACHE_SIZE="${MAGI2_TEXT_CACHE_SIZE:-64}"
 export MAGI2_AUDIO_DEVICE="${MAGI2_AUDIO_DEVICE:-npu}"
 export MAGI2_PARALLEL_VAE="${MAGI2_PARALLEL_VAE:-1}"
@@ -75,8 +69,6 @@ PID_FILE="$MAGI2_HOME/logs/magi2_api.pid"
 LOG_FILE="$MAGI2_HOME/logs/magi2_api.log"
 mkdir -p "$MAGI2_HOME/logs" "$MAGI2_API_OUT"
 
-IFS="," read -r -a dev_ids <<< "$MAGI2_DEVICES"
-NPROC="${#dev_ids[@]}"
 
 # One distributed process group, shared by MAGI and the resident LTX pool.
 if (( NPROC == 8 )); then
@@ -84,12 +76,16 @@ if (( NPROC == 8 )); then
 else
     export MAGI2_RESIDENT_SR="${MAGI2_RESIDENT_SR:-0}"
 fi
-# 8-card Resident SR supports both w4a16_nz (default, Int4Residency + transient NZ slots) and legacy w4a16;
+# Eight-card SR supports packed w4a16 and transient w4a16_nz slots.
 # rust_w4a16_nz uses a static HBM Arena and therefore falls back to w4a16_nz when Resident SR is active.
 if [[ "${MAGI2_QUANT:-}" == int4 && "$MAGI2_RESIDENT_SR" == 1 && "${MAGI2_RR_ENGINE:-}" == rust_w4a16_nz ]]; then
     export MAGI2_RR_ENGINE=w4a16_nz
 fi
 if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
+    if (( NPROC != 8 )) && [[ "${1:-status}" == start ]]; then
+        echo 'Integrated SR requires eight NPUs. Use MAGI2_RESIDENT_SR=0, generate.py --export-latent and sr/run_sr.sh post.' >&2
+        exit 64
+    fi
     source sr/ltx_env.sh
     # MAGI requires its pinned Transformers version. LTX uses projected contexts.
     export PYTHONPATH="${MAGI2_VENV:-$MAGI2_HOME/.venv}/lib/python3.12/site-packages:$PYTHONPATH"
@@ -101,15 +97,6 @@ if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
 fi
 
 check_devices() {
-    if [[ "${MAGI2_QUANT:-}" == int4 && ( "${MAGI2_RR_ENGINE:-}" == rust_w4a16_nz || "${MAGI2_RR_ENGINE:-}" == w4a16_nz ) ]]; then
-        if (( NPROC != 1 && NPROC != 2 && NPROC != 4 && NPROC != 8 )); then
-            echo "RedRoman INT4 ($MAGI2_RR_ENGINE) MAGI2_DEVICES must specify 1, 2, 4, or 8 NPU IDs, got $NPROC ($MAGI2_DEVICES)" >&2
-            exit 64
-        fi
-    elif (( NPROC != 4 && NPROC != 8 )); then
-        echo "MAGI2_DEVICES must specify 4 or 8 NPU IDs, got $NPROC ($MAGI2_DEVICES)" >&2
-        exit 64
-    fi
     for root in /cache/songhua/device_locks /cache/lr_sr_device_leases_30207 /cache/lr_sr_device_leases_30533; do
         [[ -d "$root" ]] || continue
         for i in "${dev_ids[@]}"; do

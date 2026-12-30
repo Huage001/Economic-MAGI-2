@@ -24,6 +24,26 @@ def _active(x):
     return x.device.type == "npu" and os.getenv("MAGI2_ASCEND_FUSIONS", "1") == "1" and x.numel() > 0
 
 
+def token_chunk(rows):
+    """Bound temporary projections on long *local* sequences. Zero disables it."""
+    setting = os.getenv("MAGI2_TOKEN_CHUNK", "auto")
+    chunk = (4096 if rows > 32768 else 0) if setting == "auto" else int(setting)
+    return chunk if 0 < chunk < rows else 0
+
+
+def token_slices(sizes, chunk):
+    """Slices over sorted rows, keeping all modality slots, including empty ones."""
+    total = sum(sizes)
+    for start in range(0, total, chunk):
+        end = min(total, start + chunk)
+        counts = []
+        offset = 0
+        for length in sizes:
+            counts.append(max(0, min(end, offset + length) - max(start, offset)))
+            offset += length
+        yield slice(start, end), counts
+
+
 _disabled = set()
 
 _MHC_MIX_POST_LOADED = None
@@ -152,6 +172,15 @@ class _Rope(NamedTuple):
 
 class _ComplexPhase(NamedTuple):
     phase: torch.Tensor
+
+
+def rope_rows(rope, index):
+    """Select the same positions as a chunk of modality-sorted queries."""
+    if isinstance(rope, _Rope):
+        return _Rope(rope.sin[:, index], rope.cos[:, index], rope.native)
+    if isinstance(rope, _ComplexPhase):
+        return _ComplexPhase(rope.phase[index])
+    return rope[index]
 
 
 def prepare_rope(rope):

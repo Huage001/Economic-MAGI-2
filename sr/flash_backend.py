@@ -1,4 +1,4 @@
-"""Run the Wan2.1 grid in the eight existing MAGI workers, one replica per rank."""
+"""Run the Wan2.1 grid in MAGI or standalone workers, one replica per rank."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -60,6 +60,11 @@ def _activate(sr):
 
 
 def _park(sr):
+    if getattr(sr, "standalone", False):
+        # Cold workers won't serve another request. Don't copy the DiT to CPU.
+        sr.flash_net = None
+        sr.release_cache()
+        return
     # Keep the fixed cross-attention KV and auxiliary modules on this rank.
     # Return DiT memory to MAGI, retaining a BF16 host copy between requests.
     if sr.flash_net is not None:
@@ -114,6 +119,8 @@ def run_flash(sr, job, scale):
         raise RuntimeError(f"Not enough free HBM for Wan2.1: {min(free):.2f} GiB")
     mapped_at = perf_counter()
     video = map_wan21(sr.mapper, tensors["video"], max_tokens=window)
+    if getattr(sr, "standalone", False):
+        sr.mapper = None
     loaded_at = perf_counter()
     metrics = []
     with ExitStack() as stack:

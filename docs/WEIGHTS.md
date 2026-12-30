@@ -4,8 +4,8 @@
 
 | 要运行的功能 | 要准备的内容 |
 | --- | --- |
-| RedRoman INT4 八卡 | [准备 INT4 目录和检查分片](INT4.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
-| 仅生成 MAGI 原片 | 第 1、2 节。可按第 3 节改用 W4A8。启动服务时设置 `MAGI2_RESIDENT_SR=0`。 |
+| RedRoman G64 INT4，1/2/4/8 卡 | [准备 INT4 目录和检查分片](INT4.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
+| 仅生成 MAGI 原片 | 第 1、2 节。可按第 3 节改用校准版 INT4。启动服务时设置 `MAGI2_RESIDENT_SR=0`。 |
 | 八卡常驻 LTX 超分 | 第 1、2、4、5 节。可用默认 W8A8 或按上面的 INT4 路径替换 DiT。 |
 | 八卡常驻 Wan 2.1 / FlashVSR 超分 | 在 LTX 常驻环境上增加第 6 节的 5 个文件。两种后端共用 UniLatent，服务启动会先预载 LTX。 |
 
@@ -54,7 +54,7 @@ python opt/preflight.py --complete
 
 如需验证内容，按清单中非空的 `sha256` 核对文件。`git_blob` 为 Git 对象标识。仅有 Git LFS 指针的文件无法通过大小检查。
 
-服务默认启用 `MAGI2_W8A8=1` 和 `MAGI2_W8A8_DENSE=1`，第一次运行会从原始权重构建 INT8 专家缓存。一套完整分片缓存约额外占用 **435 GiB**。可用 `MAGI2_W8A8_CACHE` 指定可写的高速磁盘目录。原始权重须保留，切换分片方式或更换源文件可能生成新的缓存。
+服务默认启用 `MAGI2_W8A8=1` 和 `MAGI2_W8A8_DENSE=1`，首次加载时直接量化，默认仅保存在主机内存。仅路由专家合计约 **434.53 GiB**。设置 `MAGI2_W8A8_CACHE` 后可写盘，原始权重须保留。准备在不同卡数间切换时，参见 [W8A8 跨卡数预打包](W8A8.md)。
 
 只准备了原片权重时，用下列方式启动。八卡脚本默认启用常驻超分，客户端的 `--no-sr` 只影响单次请求。
 
@@ -62,13 +62,13 @@ python opt/preflight.py --complete
 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 ```
 
-## 3. 可选的 MAGI W4A8 ConvRot
+## 3. 校准版 W4A16
 
-加载器支持 `mesmertech/MAGI-2-W4A8-ConvRot` 对应的压缩格式。另建一套 `MAGI2_CKPT_ROOT`，将压缩版 `model.safetensors.index.json` 和索引引用的全部分片放到其中的 `base/`。保留原始 `base/audio_latent_stats.safetensors`，其余四个模型目录可链接到第 2 节中准备好的目录。避免把两套索引和分片混放。
+从 [Huage001/MAGI-2-INT4-G64](https://huggingface.co/Huage001/MAGI-2-INT4-G64) 下载或从 BF16 重新校准后，将 `MAGI2_RR_DIR` 指向包含 `magi2_int4.json` 和 `model.safetensors.index.json` 的目录。下载使用 `bash convert_int4.sh --download`，自建语料和转换步骤见 [RedRoman 校准说明](../tools/redroman/CALIBRATION.md)。
 
-[加载器](../opt/inference/infra/checkpoint.py) 通过索引的 `.comfy_quant` 键识别格式。每个量化投影的 `.weight`、`.weight_s_rel`、`.weight_s_channel`、`.weight_codebook` 和 `.comfy_quant` 需在同一分片。元数据要求 `format=asym_w4a8_int8`、`convrot=true`、`convrot_groupsize=256`。其他 INT4 格式不能直接替换，修改 W8A8 开关也不会生成这套权重。
+运行时还要保留第 2 节的文本和音视频辅助权重。仅有 INT4 时用 `bash run.sh --quant int4 --check` 核对权重。第 2 节的原始清单检查会要求 BF16 的全部分片。历史 ConvRot 权重与本节 G64 格式不通用。
 
-W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8 与 RedRoman INT4。使用 ConvRot 时，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
+独立超分支持 1、2、4、8 卡，按[分阶段说明](../sr/COLD.md)准备权重。Wan 独立后处理无需加载 LTX。
 
 ## 4. UniLatent 和两个 Wan VAE
 

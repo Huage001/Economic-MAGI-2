@@ -2,29 +2,20 @@
 
 基于 Sand AI MAGI-2 修改的非官方推理工程。当前分支 `main` 对应单机 Ascend 910B3 和 HCCL。[Nvidia 分支](https://github.com/Huage001/Economic-MAGI-2/tree/Nvidia) 使用 CUDA、NCCL 和两套上游稀疏算子。两边使用相同的客户端、HTTP 接口和超分交接格式。
 
-| 入口 | 适用场景 |
+| 入口 | 使用场景 |
 | --- | --- |
-| [权重与目录](docs/WEIGHTS.md) | 准备原始分片、可选 W4A8、UniLatent、LTX 和 FlashVSR |
-| [可选 RedRoman INT4](docs/INT4.md) | 1/2/4/8 卡原版精度 W4A16（Ascend C FP16-NZ + Pure-Rust 三流）、权重校验、原片和两种超分 |
-| [生成与超分](docs/USAGE.md) | 自定义分辨率、12.5 或 25 fps、TeaCache、稀疏注意力、提前交接、HTTP 分步调用 |
-| [启动脚本](opt/serve_magi2.sh) | W8A8 支持 4/8 卡，RedRoman INT4 支持 1/2/4/8 卡 |
+| [权重与目录](docs/WEIGHTS.md) | Qwen、音视频 VAE、MAGI、UniLatent、LTX 和 FlashVSR |
+| [校准版 W4A16](docs/INT4.md) | 下载 RedRoman G64 或自行校准转换，核对 1、2、4、8 卡设置 |
+| [动态 W8A8](docs/W8A8.md) | 按 vLLM Ascend 配方加载 BF16 权重，按需保存分片缓存 |
+| [生成参数](docs/USAGE.md) | 自定义尺寸、帧率、稀疏注意力、TeaCache、提前交接和 API |
+| [分阶段超分](sr/COLD.md) | 1、2、4、8 卡用同一个原片导出分别运行 Wan 和 LTX |
 
-## RedRoman INT4 权重与量化脚本
+## 选择权重
 
-默认使用 W8A8。八卡运行 INT4 时，以下两种方式任选其一。
+两种模式均支持 1、2、4、8 张卡。默认是 `w8a8`，使用新校准权重请显式选 `int4`。
 
-- **直接下载**。从 [Huage001/MAGI-2-INT4-RedRoman-W4A8](https://huggingface.co/Huage001/MAGI-2-INT4-RedRoman-W4A8) 下载，约 264.3 GiB。若模型页仍标注上传中，请等分片和两个索引发布齐全后再使用。
-- **自行量化**。量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4) 的 [convert.py](https://github.com/RedRoman/MAGI-2-INT4/blob/88c2559b1a4320e51fa6c5e2f0655c798dbc14ca/magi2_int4/convert.py)。已有原始 BF16 分片时，可用本仓库的 [`bash convert_int4.sh`](convert_int4.sh) 转换，详见[转换说明](docs/INT4.md#从原始模型转换可选)。
-
-安装本分支依赖，准备好 [Qwen 和音视频 VAE](docs/WEIGHTS.md) 后，在仓库根目录执行下载和预检。已有权重时，直接将 `MAGI2_RR_DIR` 设为包含 `magi2_int4.json` 和 `model.safetensors.index.json` 的目录，跳过下载命令。
-
-```bash
-export MAGI2_RR_DIR=/data/MAGI-2-INT4-RedRoman/base
-HF_HUB_OFFLINE=0 hf download Huage001/MAGI-2-INT4-RedRoman-W4A8 --local-dir "$MAGI2_RR_DIR"
-bash run.sh --quant int4 --check
-```
-
-Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家保持**100% 原版 W4A16 精度（FP16 激活）**，并已适配 Ascend C 直出 FP16 `FRACTAL_NZ` 异步解包与 Pure-Rust 1/2/4/8 卡 NUMA 三流调度（8 卡含常驻超分默认走 `w4a16_nz` + 瞬态 NZ 槽 + `Int4Residency`，1/2/4 卡走 `rust_w4a16_nz`），部分稠密投影使用动态 W8A8。服务通过 `MAGI2_QUANT=int4` 启动。详见[1/2/4/8 卡生成、超分和校验示例](docs/INT4.md)。
+- **INT4** 选用 [Huage001/MAGI-2-INT4-G64](https://huggingface.co/Huage001/MAGI-2-INT4-G64)。路由专家用 W4A16，在 Gate/Up 和 Down 前分别应用逐专家输入缩放。也可以用 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4) 的量化方法，通过本仓库的[采集与转换脚本](tools/redroman/CALIBRATION.md)从原始 BF16 分片重新校准。
+- **INT8** 从原始 BF16 启动，使用 [vLLM Ascend 动态 INT8 MoE 配方](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py)。权重逐输出通道对称量化，激活逐 token 动态量化，路由和输出头保留浮点。引擎直接打包 MAGI 的三维专家参数，默认不写磁盘缓存。
 
 ## 环境
 
@@ -39,36 +30,62 @@ export MAGI2_ASSETS="$PWD"   # 或包含 ckpt 和 sr/ckpt 的外部目录
 source env.sh
 python -c 'import torch, torch_npu; print(torch.npu.device_count())'
 sha256sum -c --quiet SHA256SUMS
-python fetch.py --check
-python opt/preflight.py --complete
-bash sr/run_sr.sh check     # 需要 LTX 权重
 ```
-
-服务默认开启 W8A8，首次生成专家缓存需要大量磁盘、主机内存与时间。原始文件约 954 GiB，完整专家缓存约 435 GiB，超分权重另计。目录里仅附固定的 LTX 文本条件，不包含模型分片。仅有 MAGI 权重时跳过最后一行，并在启动前设置 `export MAGI2_RESIDENT_SR=0`。
 
 ## 启动和验证
 
-```bash
-export MAGI2_DEVICES=0,1,2,3,4,5,6,7
-bash opt/serve_magi2.sh start
-bash opt/serve_magi2.sh logs
-bash opt/serve_magi2.sh status
-curl -fsS http://127.0.0.1:8088/health
+以下命令在同一个 Bash 会话中运行。准备好[辅助权重](docs/WEIGHTS.md)后，从下面三种情况中选一种。
 
+```bash
+# 1. 已有 G64 校准权重，直接指向包含 magi2_int4.json 的目录
+export MAGI2_QUANT=int4
+export MAGI2_RR_DIR=/data/MAGI-2-INT4-G64-calibrated-20261230/base
+bash run.sh --quant int4 --check
+
+# 2. 还没有 G64 权重，下载到新目录
+# export MAGI2_QUANT=int4 MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
+# bash convert_int4.sh --download
+# bash run.sh --quant int4 --check
+
+# 3. 使用官方全量 BF16 分片并在启动时量化
+# export MAGI2_QUANT=w8a8
+# python fetch.py --check
+# bash run.sh --quant w8a8 --check
+```
+
+指定空闲物理卡。以下示例只开基础模型服务，既能生成原片，也能导出两种超分通用的输入。API 默认监听本机 8088，服务日志在 `logs/`，任务目录在 `output/api_videos/`。首次使用校准版 G64 会尝试[编译输入缩放算子](opt/g64_invop/README.md)，需要对应版本的 CANN 开发环境和 CMake。
+
+```bash
+export MAGI2_DEVICES=0,1,2,3  # 也可选 0、0,1 或 0,1,2,3,4,5,6,7
+export MAGI2_RESIDENT_SR=0
+bash opt/serve_magi2.sh start
+bash opt/serve_magi2.sh status
+# 等待加载完成，确认 /health 的 status、world_size 和 quant
+curl -fsS http://127.0.0.1:8088/health
+python generate.py --prompt "A red fox walks through fresh snow among pine trees." \
+  --resolution 512p --fps 12.5 --seconds 10 --seed 42 --sparse --teacache --export-latent
+```
+
+返回的 `generation.job_dir` 内有原片和 `sample_000.wan.safetensors`。按[分阶段超分](sr/COLD.md)在另一组空闲卡上运行，或在基础服务空闲时先用 `bash opt/serve_magi2.sh stop` 释放原卡。只需要原片时把 `--export-latent` 换成 `--no-sr`。
+
+准备好全部超分权重后，八卡也可以启用同一进程组的常驻超分。先停止本目录的基础服务，再运行以下命令。启动前请确认所选卡空闲。
+
+```bash
+export MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_RESIDENT_SR=1
+bash opt/serve_magi2.sh start
+# 等待 /health 返回可用的 sr_backends，任选一种
 python generate.py --prompt "A fox in autumn woods." --resolution 256p \
-  --seconds 2 --fps 12.5 --no-sparse --no-teacache --no-sr
+  --seconds 10 --fps 12.5 --no-sparse --teacache --sr-backend wan21 --sr-scale 2
 python generate.py --prompt "A fox in autumn woods." --resolution 512p \
   --seconds 10 --fps 12.5 --sparse --teacache --sr-start 75% --sr-backend ltx
 ```
-
-启动在后台执行，等待健康检查返回再提交请求。默认仅监听本机 8088。进程记录与日志在 `logs/`，生成结果在 `output/api_videos/`。停止和重启分别使用 `bash opt/serve_magi2.sh stop`、`bash opt/serve_magi2.sh restart`。仅跑四卡时用 `MAGI2_DEVICES=0,1,2,3 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start`。请使用分配给当前任务的空闲卡。
 
 ## 推理策略
 
 - MAGI 使用 16 步、序列并行和 MoE 专家分片，Qwen 分段运行。全注意力默认只做一次合并的 KV All-Gather，保留 64 个 Q 头、8 个 KV 头和逐头 Sink。`MAGI2_ATTN_SP=ulysses` 可切换回双 All-to-All。
 - 稀疏注意力走 Ulysses，沿用 [Ascend-H3](https://github.com/Huage001/Ascend-H3) 的昇腾实现。显式 `--sparse` 前 4 步走 Spark-H3，余下 12 步走 128 token 块稀疏。默认各保留约 10%，非目标视频部分保持全注意力。自动策略在视频 token 数少于 14337 时选全注意力。
-- LTX 使用同一组八卡 TP8 和 W8A8，块保留比例为 20%。固定文本条件直接读缓存。12.5 fps 时追加时间 ×2，25 fps 只做空间 ×2。音频不加噪，细化时参与前向。Wan 2.1 可做空间 ×2 或 ×4，保留原帧率和音轨。FlashVSR 默认使用[昇腾原生 128 × 128 块稀疏注意力](docs/USAGE.md#wan-flashvsr-自注意力)，无需另换权重。
-- 若本机预编译稀疏或 mHC 库不兼容，可先设置 `MAGI2_SPARSE_ASCENDC=0 MAGI2_MHC=eager MAGI2_MHC_MIX_ASCENDC=0` 并导出后排查。W4A8 的解包库有独立的硬件要求。分辨率、时长和显存余量都影响可行性。
+- 八卡常驻 LTX 使用 TP8 和 W8A8，块保留比例为 20%。固定文本条件直接读缓存。12.5 fps 时追加时间 ×2，25 fps 只做空间 ×2。音频不加噪，细化时参与前向。Wan 2.1 可做空间 ×2 或 ×4，保留原帧率和音轨。FlashVSR 默认使用[昇腾原生 128 × 128 块稀疏注意力](docs/USAGE.md#wan-flashvsr-自注意力)，无需另换权重。
+- 若本机预编译稀疏或 mHC 库不兼容，可先设置 `MAGI2_SPARSE_ASCENDC=0 MAGI2_MHC=eager MAGI2_MHC_MIX_ASCENDC=0` 并导出后排查。分辨率、时长和显存余量都影响可行性。
 
 ## 离线测试
 
