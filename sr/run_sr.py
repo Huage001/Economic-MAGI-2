@@ -23,7 +23,7 @@ from models import BASE, ROOT, LTX, locate, uni_args, ltx_args
 SOURCE = "sample_000.wan.safetensors"
 MAPPED = "sample_000.ltx.safetensors"
 OUTPUT = "sample_000.x2.mp4"
-PROMPT = "A red fox walks through fresh snow among pine trees. Only soft footsteps and wind, no music."
+PROMPT = (ROOT / "opt/configs/default_prompt.txt").read_text(encoding="utf-8").strip()
 
 
 def wan_outputs(scale):

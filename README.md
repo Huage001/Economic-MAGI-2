@@ -144,6 +144,7 @@ bash example.sh --resolution 720p --no-sparse --no-teacache --no-sr --dry-run
 
 | Option | Default and behavior |
 | --- | --- |
+| `--prompt` | Override the [default prompt](opt/configs/default_prompt.txt) for video and audio. |
 | `--devices` | `0,1,2,3,4,5,6,7` unless configured. Use 1, 2, 4 or 8 distinct IDs. Capacity depends on geometry, precision and host memory. |
 | `--resolution` | `512p` and `540p` both mean 896×512. `256p` is 448×256 and `720p` is 1280×720. Use `WIDTHxHEIGHT` in multiples of 16. SR needs at least 128 pixels per axis. |
 | `--fps`, `--seconds` | 12.5 or 25 fps, 0.5–20 s. Use `--dry-run` for exact frame rounding. |

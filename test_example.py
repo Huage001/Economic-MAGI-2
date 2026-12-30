@@ -33,6 +33,13 @@ class ExampleTests(unittest.TestCase):
         if (example.ROOT / "opt/cuda_rr").is_dir():
             self.assertEqual(os.environ["MAGI2_RR_ACT_BITS"], "4")
 
+    def test_example_prompt(self):
+        request = example.prepare(["--dry-run"])[0]
+        self.assertIn("jellyfish", request["prompt"])
+        custom = "Waves breaking on the shore."
+        request = example.prepare(["--dry-run", "--prompt", custom])[0]
+        self.assertEqual(request["prompt"], custom)
+
     def test_early_wan(self):
         req, plan, _, _, resident, workers = example.prepare([
             "--devices", "1,3", "--quant", "int8", "--source", "local",

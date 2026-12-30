@@ -96,7 +96,7 @@ check_only=0
 if [[ "${1:-}" == "--plan" ]]; then plan_only=1; shift; fi
 if [[ "${1:-}" == "--check" ]]; then check_only=1; shift; fi
 if [[ $# == 0 ]]; then
-    set -- --prompt 'A red fox walks through fresh snow among pine trees. Only soft footsteps and wind, no music.' \
+    set -- --prompt-file "$MAGI2_HOME/opt/configs/default_prompt.txt" \
            --resolution 540p --fps 12.5 --seconds 10 --seed 42
 fi
 args=(--no-enhance --output "$MAGI2_SAMPLE_DIR" "$@")

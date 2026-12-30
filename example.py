@@ -17,7 +17,7 @@ from prepare_quant import supported
 ROOT = Path(__file__).resolve().parent
 PID = ROOT / "logs/magi2_api.pid"
 SERVICE = ["bash", "opt/serve_magi2.sh"]
-PROMPT = "A red fox walks through fresh snow among pine trees. Only soft footsteps and gentle forest wind, no music."
+PROMPT = (ROOT / "opt/configs/default_prompt.txt").read_text(encoding="utf-8").strip()
 ENV = os.environ
 
 
