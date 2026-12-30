@@ -7,7 +7,7 @@ source env.sh
 export MAGI2_QUANT=int4
 usage() {
     echo 'Usage: bash convert_int4.sh [--download | --calibrated]'
-    echo '  --download     Fetch calibrated G64 from MAGI2_INT4_URL into MAGI2_RR_DIR'
+    echo '  --download     Fetch INT4-G64 into MAGI2_RR_DIR (override via MAGI2_INT4_URL)'
     echo '  --calibrated   Convert MAGI2_BF16_DIR using RR_CALIBRATION per-expert maxima'
     echo '  no arguments   Legacy direct conversion into ckpt/int4 or MAGI2_RR_DIR'
 }

@@ -13,6 +13,11 @@ import tempfile
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import urlopen
 
+if __package__:
+    from .vendor.flash.paths import FLASH_PAIR, LEGACY_PAIR, flash_pair
+else:
+    from vendor.flash.paths import FLASH_PAIR, LEGACY_PAIR, flash_pair
+
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parent
 TEMPORAL = "ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors"
@@ -47,7 +52,34 @@ def manifest_file(item, dest):
     return Asset(Path(item["path"]).name, dest, item["size"], item["sha256"], url)
 
 
-def inventory(backend, *, gemma=False):
+def upsampler(dest):
+    bundle = read_json(BASE / "upsamplers.json")
+    info = bundle["files"][dest.name]
+    return manifest_file(dict(repo=bundle["repo"], revision=bundle["revision"], **info), dest)
+
+
+def uni_path(root, rel, overrides=()):
+    """Prefer a local safetensors file, then a compatible legacy checkpoint."""
+    old = root / rel
+    if old.suffix != ".pt":
+        return old
+    current = root / old.with_suffix(".safetensors").name
+    for candidate in (current, root / "Upsampler_LTX25" / current.name, old.with_suffix(".safetensors"),
+                      old, old.with_suffix(".pth"), root / old.name, root / old.with_suffix(".pth").name):
+        if candidate.is_file():
+            return candidate
+    return old if old.name in overrides else current
+
+
+def uni_inventory(root, need_ltx, overrides=()):
+    for item in read_json(BASE / "manifest.json"):
+        if not need_ltx and "ltx" in item["path"]:
+            continue
+        dest = uni_path(root, item["path"], overrides)
+        yield upsampler(dest) if dest.suffix == ".safetensors" else manifest_file(item, dest)
+
+
+def inventory(backend, *, gemma=False, overrides=()):
     """Keep destinations aligned with env.sh, models.py and flash_backend.py."""
     assets = path("MAGI2_ASSETS", ROOT)
     ckpt = path("MAGI2_CKPT_ROOT", assets / "ckpt")
@@ -57,9 +89,7 @@ def inventory(backend, *, gemma=False):
     flash = path("WAN21_FLASH_WEIGHTS", sr / "FlashVSR/weights")
     # Older integrated-only workers load the LTX endpoint even for Wan.
     need_ltx = backend != "wan21" or not (BASE / "wan21_cli.py").is_file()
-    for item in read_json(BASE / "manifest.json"):
-        if need_ltx or "ltx" not in item["path"]:
-            yield manifest_file(item, uni / item["path"])
+    yield from uni_inventory(uni, need_ltx, overrides)
     wan22 = next(x for x in read_json(ROOT / "manifest.json") if x["path"] == "Wan2.2_VAE.pth")
     yield manifest_file(wan22, path("WAN22_VAE", ckpt / "vae/Wan2.2_VAE.pth"))
     yield Asset("Wan2.1_VAE.pth", path("WAN21_VAE", sr / "vae/Wan2.1_VAE.pth"), 507609880,
@@ -81,19 +111,33 @@ def inventory(backend, *, gemma=False):
                         "0c8da49613879cf96b284aa3ce78b3f9c7220a2c09b18b71f4fddcea8e5563ad",
                         str(fixed) if fixed.exists() else "")
     if backend != "ltx":
+        pair = dict(zip(LEGACY_PAIR, flash_pair(flash, overrides)))
         for line in (BASE / "vendor/flash/weights.sha256").read_text().splitlines():
             sha256, rel = line.split()
             key = Path(rel).name
-            yield Asset(key, flash / key, FLASH_SIZES.get(key), sha256)
+            dest = pair.get(key, flash / key)
+            if dest.name in FLASH_PAIR:
+                yield upsampler(dest)
+            else:
+                yield Asset(key, dest, FLASH_SIZES.get(key), sha256)
 
 
 def override_file(config):
     """Sources are keyed by canonical basename, independent of destination overrides."""
     data = read_json(config)
     known = {item.key for item in inventory("all")}
+    known.update(read_json(BASE / "upsamplers.json")["files"])
+    known.update(Path(item["path"]).name for item in read_json(BASE / "manifest.json"))
+    known.update(LEGACY_PAIR)
     known.add(Path(read_json(BASE / "ltx_manifest.json")["text_encoder"]["path"]).name)
     if not isinstance(data, dict) or any(not isinstance(value, str) for value in data.values()):
         raise ValueError("Expected a JSON object mapping filenames to source strings")
+    # A few local mirrors named the same legacy .pt bytes with a .pth suffix.
+    for alias in list(data):
+        if alias.endswith(".pth") and alias[:-1] in known:
+            if alias[:-1] in data:
+                raise ValueError(f"Duplicate SR keys: {alias} and {alias[:-1]}")
+            data[alias[:-1]] = data.pop(alias)
     if unknown := set(data) - known:
         raise ValueError(f"Unknown SR asset keys in {config}: {sorted(unknown)}")
     for key, source in data.items():
@@ -225,10 +269,13 @@ def main(argv=None):
     if args.gemma and args.backend == "wan21":
         parser.error("--gemma requires ltx or all")
     try:
-        files = list(inventory(args.backend, gemma=args.gemma))
         sources = override_file(BASE / "assets.json")
         if args.config:
             sources.update(override_file(args.config.expanduser()))
+        enabled = {key for key, source in sources.items() if source}
+        if enabled.intersection(LEGACY_PAIR) and enabled.intersection(FLASH_PAIR):
+            raise ValueError("configure either a legacy or a safetensors projector/decoder pair")
+        files = list(inventory(args.backend, gemma=args.gemma, overrides=enabled))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

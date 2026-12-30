@@ -1,6 +1,6 @@
-# NVFP4 启动、转换与下载
+# NVFP4 本地量化与启动
 
-在 `main` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
+NVFP4 暂无发布成品。首次使用时从 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 采集校准数据并在本地转换，后续直接复用本地成品。请在 `main` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
 
 **A100 使用说明**　SM80 没有原生 NVFP4 指令。`MAGI2_NVFP4_BACKEND=auto` 会回退到保留 W4A4 舍入的参考实现，解量化后做 BF16 矩阵乘。参考实现主要用于小规模验证。A100 的原生四位矩阵乘请选 [G64 INT4 W4A4](INT4.md)。
 
@@ -23,32 +23,24 @@ source env.sh
 bash run.sh --quant nvfp4 --plan
 ```
 
-`bash example.sh --source ...` 或 `python prepare_quant.py --quant nvfp4 --source ...` 可直接选择下列模式。环境变量 `MAGI2_QUANT_SOURCE` 优先于 `MAGI2_NVFP4_SOURCE`。
+`MAGI2_NVFP4_DIR` 默认为 `$MAGI2_CKPT_ROOT/nvfp4`。目录已有成品时，启动器直接复用。重新转换或更换配方时请指向新目录。`--source quantize` 指定本地转换，`--source local` 只读取已有成品，`auto` 在默认配置下会续跑未完成的转换。`MAGI2_QUANT_SOURCE` 优先于 `MAGI2_NVFP4_SOURCE`。
 
-| 目标 | MAGI2_NVFP4_SOURCE | 本地没有完整成品时的行为 |
-| --- | --- | --- |
-| 自动选择，默认 | `auto` | 优先恢复已有转换。配置了下载源走下载，否则用本地 BF16 转换 |
-| 本机量化 | `quantize` | 需要 BF16 和校准数据，缺校准数据时先采集 |
-| 下载成品 | `download` | 只从指定 Hugging Face 仓库下载。缺链接或下载失败会报错 |
-| 只读本地成品 | `local` | 缺失或预检失败会报错 |
-
-四种模式都先检查 `MAGI2_NVFP4_DIR`，默认 `$MAGI2_CKPT_ROOT/nvfp4`。已有完整成品时复用其清单和配方。更换源模型、配方或下载版本时，请换新的输出目录。一个目录同一时间只运行一个准备进程。下载和转换在推理进程启动前完成。
-
-### 路径一　用 BF16 启动，缺权重时现场量化
+### 从 BF16 启动
 
 ```bash
 export MAGI2_BF16_DIR="$MAGI2_CKPT_ROOT/base"
+python prepare_base.py --all
 export MAGI2_NVFP4_DIR="$MAGI2_CKPT_ROOT/nvfp4"
 export MAGI2_NVFP4_SOURCE=quantize
 export MAGI2_NVFP4_CALIB="$MAGI2_CKPT_ROOT/magi2_redroman_calib_amax.safetensors"
-export MAGI2_W8A8_CACHE=/data/cache/magi2-w8a8
+export MAGI2_W8A8_CACHE=""
 bash run.sh --quant nvfp4 --prompt "A red fox walks through fresh snow among pine trees." \
   --resolution 540p --fps 12.5 --seconds 10 --seed 42
 ```
 
 - 需要原始 BF16 的 `base/` 和[推理辅助权重](WEIGHTS.md)。已有 950 的同格式 amax 文件时，将 `MAGI2_NVFP4_CALIB` 指向该文件，保持它在成品目录之外。复用它可跳过整个 W8A8 校准。
 - 首次采集支持 1、2、4、8 卡，需要空闲设备、Qwen 和 BF16 原始权重。校准过程关闭 TeaCache，用三条提示词和种子 42、202、303 执行 448×256、12.5 fps、10 秒的 16 步音视频联合去噪。按从零开始的步号 0、5、10、15 记录真实路由输入，排除 padding。跳过 VAE 解码。
-- 校准输出 72 个 FP32 张量。每层 Gate/Up 为 `[4096,512]`，Down 为 `[4096,2048]`。数据约 1.41 GiB。上例启用可选的 W8A8 磁盘缓存，另需约 435 GiB。主机内存足够时可设置 `export MAGI2_W8A8_CACHE=''` 关闭磁盘缓存。
+- 校准输出 72 个 FP32 张量。每层 Gate/Up 为 `[4096,512]`，Down 为 `[4096,2048]`。数据约 1.41 GiB。上例关闭 W8A8 磁盘缓存。将 `MAGI2_W8A8_CACHE` 设为可写的本地目录时，另需约 435 GiB。
 - 成品另占约 278 GiB，含约 243 GiB 专家、34.8 GiB 其余 DiT 权重。请留出临时写入空间。已有校准文件时可用 1、2、4 或 8 卡分片转换。默认每张卡一次处理 8 个专家，显存紧张可减小 `MAGI2_NVFP4_CHUNK_EXPERTS`。
 - 转换按源文件分给多个进程，按专家头原子写入。中断后原命令重跑，核对源文件信息、配方、校准文件摘要和已完成分片的内容摘要，复用有效分片。最后写入 `nvfp4_manifest.json`。正常启动执行结构与元数据检查，不会每次读取全部权重计算摘要。
 
@@ -63,22 +55,9 @@ CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES" python -m torch.distributed.run --standalo
 
 直接使用 `torch.distributed.run` 时，进程数需等于设备数。可用 `--prompts` 传入自定义校准 JSON 数组，每项包含 `prompt` 和整数 `seed`，可选 `name`。
 
-### 路径二　下载已量化权重
+### 复用本地成品
 
-`MAGI2_NVFP4_URL` 默认留空。请在运行前填入 Hugging Face 模型 ID、`hf://owner/repo/path` 或仓库目录链接。私有仓库使用本机 Hugging Face 登录状态或环境变量 `HF_TOKEN`，请勿把令牌写入仓库。
-
-```bash
-export MAGI2_NVFP4_SOURCE=download
-export MAGI2_NVFP4_URL=""  # 填入自己的 Hugging Face 模型目录
-export MAGI2_NVFP4_REVISION=main
-export MAGI2_DOWNLOAD_WORKERS=16
-python prepare_quant.py --quant nvfp4 --source download
-bash run.sh --quant nvfp4 --check
-```
-
-下载成品时无需 GPU、原始 BF16、校准文件或 VAE。脚本固定首次解析的仓库提交，下载到目标目录同级的隐藏目录，检查通过后整体改名。中断后保留相同的链接、版本和目录重新执行即可。推理环境保持离线。`--check` 会额外验证模型布局以及 Qwen、EAR、Turbo VAE 等辅助文件。
-
-发布者请将以下文件放在模型仓库根目录。请保留模型许可，排除本地转换记录、锁文件和下载缓存。
+转换完成后，`MAGI2_NVFP4_DIR` 应含下列文件。`bash run.sh --quant nvfp4 --check` 还会核对模型布局和 Qwen、EAR、Turbo VAE 等辅助文件。
 
 ```text
 nvfp4_manifest.json
@@ -90,8 +69,6 @@ LICENSE
 NOTICE
 ```
 
-### 路径三　直接用本地成品
-
 ```bash
 export MAGI2_NVFP4_DIR=/data/MAGI-2/ckpt/nvfp4
 export MAGI2_NVFP4_SOURCE=local
@@ -102,10 +79,10 @@ MAGI2_NVFP4_BACKEND=auto MAGI2_ATTN=full bash run.sh --quant nvfp4 \
 
 ## 常驻服务和超分
 
-可直接选择任意一种来源启动服务。准备工作在前台执行，完成后启动后台推理。只测原片时用 `MAGI2_RESIDENT_SR=0`。集成超分支持 1、2、4、8 卡，需要足够显存和[超分权重](WEIGHTS.md)，使用原有固定文本条件和干净音频联合前向。
+在本机已转换或准备好 BF16 时启动服务。准备工作在前台执行，完成后启动后台推理。只测原片时用 `MAGI2_RESIDENT_SR=0`。集成超分支持 1、2、4、8 卡，需要足够显存和[超分权重](WEIGHTS.md)，使用原有固定文本条件和干净音频联合前向。
 
 ```bash
-export MAGI2_QUANT=nvfp4 MAGI2_DEVICES=0,1,2,3,4,5,6,7
+export MAGI2_QUANT=nvfp4 MAGI2_NVFP4_SOURCE=quantize MAGI2_DEVICES=0,1,2,3,4,5,6,7
 export MAGI2_RESIDENT_SR=1 MAGI2_NVFP4_BACKEND=auto
 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh status

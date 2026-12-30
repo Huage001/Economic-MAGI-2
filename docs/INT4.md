@@ -6,16 +6,16 @@
 
 ## 有现成权重时
 
-量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。`MAGI2_INT4_URL` 默认留空，支持 Hugging Face 仓库 ID 或带子目录的路径。已有本地权重时跳过下载。先按本分支 [中文安装说明](../README_ZH.md#1-配置环境)（[English](../README.md#1-install)） 安装依赖。
+量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。默认从 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 下载校准版 G64，可用 `MAGI2_INT4_URL` 更换来源。已有本地权重时跳过下载。先按本分支 [中文安装说明](../README_ZH.md#1-配置环境)（[English](../README.md#1-install)） 安装依赖。
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
 export MAGI2_RR_DIR=/data/MAGI-2/ckpt/int4-g64
 export MAGI2_RR_ACT_BITS=4
-# 如需下载，先设置 MAGI2_INT4_URL，再执行下一行。中断后可续传。
-# bash convert_int4.sh --download
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7
 source env.sh
+python prepare_base.py --aux
+python prepare_quant.py --quant int4 --source download --url hf://Huage001/Economic-MAGI-2/INT4-G64
 bash run.sh --quant int4 --plan
 bash run.sh --quant int4 --check
 ```
@@ -114,7 +114,7 @@ MAGI2_RR_READER=rust bash run.sh --quant int4 --check
 
 | 变量 | 默认值和作用 |
 | --- | --- |
-| `MAGI2_RR_RESERVE_GIB` | 按 1、2、4、8 卡分别保留 20、16、14、10.5 GiB 供推理使用 |
+| `MAGI2_RR_RESERVE_GIB` | 独立原片按 1、2、4、8 卡分别保留 20、16、14、10.5 GiB。完整示例在八卡常驻超分时默认保留 15.5 GiB |
 | `MAGI2_RR_PREFETCH` | 预取槽位 1 至 4，默认 2。全常驻时不分配 |
 | `MAGI2_RR_PIN` | 默认 1，尝试使用锁页内存，分配失败则告警并回退。设 0 可禁用 |
 | `MAGI2_RR_LOAD_THREADS` | 每进程默认 8、4、2、2 个读线程，对应 1、2、4、8 卡 |
@@ -147,7 +147,7 @@ MAGI2_ATTN=full MAGI2_CUDA_TRITON=0 MAGI2_SAMPLE_DIR=output/rr-reference \
 
 ## 从原始模型转换（可选）
 
-可用 `bash example.sh --quant int4 --source quantize` 在缺少目标权重时从 BF16 自动采集、转换并继续推理。只需准备权重时可用 `python prepare_quant.py --quant int4 --source quantize`，或按下文手动操作。输入是 `$MAGI2_CKPT_ROOT/base`，目标使用独立的新目录。预留至少约 265 GiB 并另留临时空间。中断后使用同一输入和参数重跑即可复用已写分片。
+执行 `python prepare_base.py --all` 准备完整官方 BF16 模型。可用 `bash example.sh --quant int4 --source quantize` 在缺少目标权重时从 BF16 自动采集、转换并继续推理。只需准备权重时可用 `python prepare_quant.py --quant int4 --source quantize`，或按下文手动操作。输入是 `$MAGI2_CKPT_ROOT/base`，目标使用独立的新目录。预留至少约 265 GiB 并另留临时空间。中断后使用同一输入和参数重跑即可复用已写分片。
 
 ```bash
 export MAGI2_RR_DIR=/data/converted/magi2-int4-g64

@@ -61,14 +61,10 @@ export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
 python prepare_quant.py --quant int4 --source local
 ```
 
-Point `MAGI2_RR_DIR` at the folder containing the manifest. To download instead, set the empty variable below to `ORG/MODEL` or `hf://ORG/MODEL/subfolder`. The downloader pins the revision, validates a staging directory and reuses completed files after interruption.
+Point `MAGI2_RR_DIR` at the folder containing the manifest. Download [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) directly with the command below. The repository and subfolder are built in. The downloader pins a revision and checks the checkpoint before installing it. To use a different Hub location, override `MAGI2_INT4_URL`. The public NVIDIA checkpoint is G64 INT4. Use BF16 for local NVFP4 conversion.
 
 ```bash
-export MAGI2_INT4_URL=""
 python prepare_quant.py --quant int4 --source download
-# Alternative NVFP4 checkpoint
-export MAGI2_NVFP4_URL="" MAGI2_NVFP4_DIR="$MAGI2_CKPT_ROOT/nvfp4"
-python prepare_quant.py --quant nvfp4 --source download
 ```
 
 **Local conversion or dynamic INT8** needs the full 79-file set (about 954.15 GiB). Budget additional space for converted files. Run one of the following launch commands after preparing SR in section 3.
@@ -80,7 +76,7 @@ bash example.sh --quant nvfp4 --source quantize
 bash example.sh --quant int8
 ```
 
-- `--source auto` is the default. A complete local checkpoint wins. Otherwise the launcher resumes a conversion, downloads from a configured URL or starts conversion from BF16. Use a fresh destination for a different recipe. `--source local` disables conversion and downloads for the quantized model. `MAGI2_SR_SOURCE=local` also makes SR preparation check-only.
+- `--source auto` is the default. A complete local checkpoint wins. Otherwise the launcher resumes a conversion in progress or downloads INT4-G64. NVFP4 is built locally from BF16 unless you supply your own URL. Use a fresh destination for a different recipe. `--source local` disables conversion and downloads for the quantized model. `MAGI2_SR_SOURCE=local` also makes SR preparation check-only.
 - `int8` and `w8a8` use the [vLLM dynamic INT8 recipe](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py). Weights are quantized symmetrically per output channel at load time. Activations are dynamically quantized per token. Routers and output heads stay floating point. No calibration set or vLLM runtime is required. `MAGI2_W8A8_CACHE` optionally stores packed weights.
 - Four-bit conversion follows [RedRoman](https://github.com/RedRoman/MAGI-2-INT4). The launcher collects activation maxima on first use or reads `RR_CALIBRATION` (G64) or `MAGI2_NVFP4_CALIB`. G64 smooths each expert channel and fits signed INT4 scales by minimizing the error within each group of 64. G64 W4A4 uses native signed INT4 matrix multiplication on A100. Use `MAGI2_RR_ACT_BITS=16` for the W4A16 control. NVFP4 uses E2M1 values and E4M3 scales per 16 elements. A100 lacks native NVFP4 instructions. `MAGI2_NVFP4_BACKEND=auto` preserves W4A4 rounding and uses a dequantized BF16 matmul for numerical checks. See [INT4](docs/INT4.md) and [NVFP4](docs/NVFP4.md).
 
@@ -88,7 +84,7 @@ See [base files](docs/WEIGHTS.md) and [quantization recipes](docs/QUANT_RECIPES.
 
 ## 3. Prepare super-resolution
 
-Accept the [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) terms with the account used for downloads. The launcher also prepares missing SR files automatically.
+Accept the [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) terms with the account used for downloads. Use `hf auth login` or a read-only `HF_TOKEN` for that account. The downloader fetches the DiT, both VAEs and both upscalers directly from Lightricks.
 
 ```bash
 python sr/assets.py --backend ltx --list
@@ -102,21 +98,21 @@ python sr/assets.py --backend ltx --check --verify
 | `wan21` | 16 | 9 UniLatent assets, 2 Wan VAEs, FlashVSR DiT, TCDecoder, fixed prompt, projector and decoder head |
 | `all` | 25 | Both routes share 11 files. Choose this for a joint resident service. |
 
-[UniLatent](sr/manifest.json), [LTX](sr/ltx_manifest.json) and [additional sources](sr/assets.json) include versions and public download locations. Only two custom Wan sources are blank. Save a JSON file such as `sources.json` and replace both example paths with your own. A local file is linked after verification. A Hub file is downloaded and verified.
+The [pinned SR manifest](sr/upsamplers.json) downloads four losslessly converted [UniLatent weights](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) and the paired [Wan projector and head](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_Wan21). [Support profiles](sr/manifest.json) come from RedRoman. [Official LTX weights](sr/ltx_manifest.json) and [other components](sr/assets.json) download directly from their upstream repositories. LTX requires access approval and authentication. A standalone Wan installation does not need LTX access.
+
+```bash
+python sr/assets.py --backend wan21
+bash example.sh --sr-backend wan21 --sr-scale 2
+```
+
+To override individual sources, save a JSON file (for example `sources.json`) and pass `--config sources.json` or set `MAGI2_SR_CONFIG`. The default requires no override. Existing legacy pairs still load. See [SR files](docs/SR_ASSETS.md).
 
 ```json
 {
-  "projector_21000.pt": "/data/wan/projector_21000.pt",
-  "decoder_head_1950.safetensors": "hf://ORG/MODEL/wan/decoder_head_1950.safetensors"
+  "projector.safetensors": "/data/wan/projector.safetensors",
+  "decoder_head.safetensors": "hf://Huage001/Economic-MAGI-2/Upsampler_Wan21/decoder_head.safetensors"
 }
 ```
-
-```bash
-python sr/assets.py --backend wan21 --config sources.json
-bash example.sh --sr-backend wan21 --sr-scale 2 --config sources.json
-```
-
-`MAGI2_SR_CONFIG` also selects the JSON file. Overrides accept absolute or relative paths, Hub repositories, `hf://` paths and Hugging Face resolve or blob URLs. [File names, paths and checksums](docs/SR_ASSETS.md) cover both routes.
 
 ## 4. Run one request
 

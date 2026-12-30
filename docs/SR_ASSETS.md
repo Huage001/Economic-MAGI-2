@@ -36,9 +36,9 @@ python sr/assets.py --backend ltx --check --verify
 | --- | --- |
 | Wan 2.2 VAE | `$MAGI2_CKPT_ROOT/vae/Wan2.2_VAE.pth`。复用 [MAGI 清单](../manifest.json) 的 [Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/blob/main/Wan2.2_VAE.pth)。 |
 | Wan 2.1 VAE | `$MAGI2_ASSETS/sr/ckpt/vae/Wan2.1_VAE.pth`。来自 [Wan2.1-T2V-1.3B](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B/blob/main/Wan2.1_VAE.pth)。 |
-| UniLatent | [RedRoman/UniLatent](https://huggingface.co/RedRoman/UniLatent) 中的 `fm_backbone_ema.pt`、`fm_known_plugins_ema.pt`、`adapter_fm_wan22_ema.pt`，以及 Wan 2.1 和 Wan 2.2 的六份 `support_profiles`。LTX 另需 `adapter_fm_ltx23_ema.pt` 和两份 LTX 配置。精确相对路径、提交版本和哈希见 [UniLatent 清单](../sr/manifest.json)。 |
+| UniLatent | [Upsampler_LTX25](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) 提供 `fm_backbone_ema.safetensors`、`fm_known_plugins_ema.safetensors` 和 `adapter_fm_wan22_ema.safetensors`。LTX 另需 `adapter_fm_ltx23_ema.safetensors`。来自 [RedRoman/UniLatent](https://huggingface.co/RedRoman/UniLatent) 的支持配置共 8 份，Wan 使用其中 6 份。具体版本及哈希见[转换清单](../sr/upsamplers.json)和[原始清单](../sr/manifest.json)。 |
 
-`WAN22_VAE`、`WAN21_VAE` 指向单个文件，`UNI_ROOT` 指向含 `adapters`、`substrate` 和 `support_profiles` 的目录。
+`WAN22_VAE`、`WAN21_VAE` 指向单个文件，`UNI_ROOT` 指向存放 safetensors 和 `support_profiles` 的目录。兼容原有 `adapters/` 与 `substrate/` 下的 .pt 文件。
 
 ### LTX-2.5
 
@@ -63,17 +63,17 @@ python sr/assets.py --backend ltx --check --verify
 | `diffusion_pytorch_model_streaming_dmd.safetensors` | [FlashVSR v1.1 DiT](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/blob/main/diffusion_pytorch_model_streaming_dmd.safetensors) |
 | `TCDecoder.ckpt` | [FlashVSR v1.1 TCDecoder](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/blob/main/TCDecoder.ckpt) |
 | `posi_prompt.pth` | [FlashVSR 固定条件镜像](https://huggingface.co/deAPI-ai/flashvsr-v1-1/tree/main)，SHA-256 与[原校验清单](../sr/vendor/flash/weights.sha256)一致。 |
-| `projector_21000.pt` | 自训投影器，下载链接预留。 |
-| `decoder_head_1950.safetensors` | 自训解码头，下载链接预留。 |
+| `projector.safetensors` | [Wan 投影器，第 21000 步](https://huggingface.co/Huage001/Economic-MAGI-2/blob/main/Upsampler_Wan21/projector.safetensors) |
+| `decoder_head.safetensors` | [Wan 解码头，第 1950 步](https://huggingface.co/Huage001/Economic-MAGI-2/blob/main/Upsampler_Wan21/decoder_head.safetensors) |
 
 ## 接入本地文件或私有仓库
 
-[补充清单](../sr/assets.json) 中仅两份自训文件的地址留空。如果这两份文件已经放在目标目录，可以直接运行。也可以在仓库外创建 `/data/sr-sources.json`，仅声明需要覆盖的源。键为 `--list` 列出的原始文件名。
+默认下载来自[转换清单](../sr/upsamplers.json)，不需要额外配置。两个文件必须配套使用，原版 `projector_21000.pt` 和 `decoder_head_1950.safetensors` 也支持成对复用。若需要覆盖文件来源，可在仓库外创建 `sources.json`。
 
 ```json
 {
-  "projector_21000.pt": "/data/trained/projector_21000.pt",
-  "decoder_head_1950.safetensors": "hf://ORG/REPO/wan/decoder_head_1950.safetensors"
+  "projector.safetensors": "/data/trained/projector.safetensors",
+  "decoder_head.safetensors": "hf://Huage001/Economic-MAGI-2/Upsampler_Wan21/decoder_head.safetensors"
 }
 ```
 
@@ -86,5 +86,13 @@ python sr/assets.py --backend all --check --verify
 - `--config` 优先于 `MAGI2_SR_CONFIG`。可覆盖任意文件的来源，目标目录由推理环境变量决定。写入前先检查目标，已有文件优先。
 - 本地支持绝对路径、`~/`、相对配置文件的 `./` 和 `../`。目录自动补同名文件。校验成功后在目标创建软链接，保留原始文件。
 - Hugging Face 支持 `ORG/REPO`、`hf://ORG/REPO@revision/dir/file`、`https://huggingface.co/ORG/REPO/resolve/revision/dir/file` 或 `blob` 页面。裸仓库使用根目录同名文件。未指定版本时使用 `main`。提供可信仓库并优先使用固定提交。
-- 已有文件默认检查文件大小。两份自训文件始终核对 SHA-256。新下载和新链接都在发布前校验 SHA-256。已有文件不符合要求时需另选目录或修复文件。中断后可在原目录重跑，Hub 使用相邻的 `.sr-download` 目录暂存。默认并发为 8，可设置 `--workers` 或 `MAGI2_DOWNLOAD_WORKERS`。
+- 已有文件默认检查文件大小。两份旧格式自训文件始终核对 SHA-256。新下载和新链接都在发布前校验 SHA-256。已有文件不符合要求时需另选目录或修复文件。中断后可在原目录重跑，Hub 使用相邻的 `.sr-download` 目录暂存。默认并发为 8，可设置 `--workers` 或 `MAGI2_DOWNLOAD_WORKERS`。
 - `--check` 只读取实际推理目录。如果尚有缺件，命令列出缺失文件并返回非零退出码。可用 `python -m unittest sr.test_assets` 离线检查解析、校验和安装逻辑。
+
+## 转换本地旧权重
+
+已有原始文件时，可用下列命令生成与公开仓库相同的两个目录。投影器只保留推理张量和配置，解码头绑定转换后的投影器哈希。脚本会逐张量检查类型、形状和原始字节，并打印六个文件各自的 SHA-256。
+
+```bash
+python sr/convert_sr.py --uni-root "$UNI_ROOT" --flash-root "$MAGI2_ASSETS/sr/ckpt/FlashVSR/weights" --output ./converted
+```

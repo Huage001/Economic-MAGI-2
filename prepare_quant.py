@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,17 @@ ROOT = Path(__file__).resolve().parent
 OPT = ROOT / "opt"
 INDEX = "model.safetensors.index.json"
 AUDIO = "audio_latent_stats.safetensors"
-# Optional defaults for self-hosted Hugging Face checkpoints. Environment overrides win.
-DOWNLOADS = {"int4": "", "nvfp4": "", "mxfp4": ""}
+# A single Hub model contains two incompatible layouts. NVFP4 is built locally
+# from the original BF16 checkpoint unless a separate download URL is provided.
+HUB_MODEL = "Huage001/Economic-MAGI-2"
+HUB_FOLDERS = {"int4": "INT4-G64", "mxfp4": "MXFP4"}
+DOWNLOADS = {key: f"hf://{HUB_MODEL}/{folder}" for key, folder in HUB_FOLDERS.items()}
+DOWNLOADS["nvfp4"] = ""
+SCHEMES = {
+    "int4": "magi2-int4.s4-g64-v1",
+    "mxfp4": "magi2-mxfp4-h32-g32-v1",
+    "nvfp4": "magi2-nvfp4-h32-g16-v1",
+}
 FORMATS = {
     "int4": ("MAGI2_RR_DIR", "int4-g64", "magi2_int4.json", "conversion.json"),
     "nvfp4": ("MAGI2_NVFP4_DIR", "nvfp4", "nvfp4_manifest.json", ".nvfp4-conversion.json"),
@@ -88,12 +98,105 @@ def validate_download(quant, path):
         verify(path)
 
 
+def checkpoint_shards(quant, desc, index):
+    """Reject incompatible metadata before scheduling hundreds of GiB of transfers."""
+    if desc.get("format") != SCHEMES[quant]:
+        raise ValueError(f"Expected a {SCHEMES[quant]} checkpoint")
+    if quant == "int4":
+        if (desc.get("smooth") is not True or desc.get("mse_fit") is not True
+                or desc.get("smooth_alpha") != 0.5 or desc.get("rank") != 0 or desc.get("input_matrices")):
+            raise ValueError("Downloaded G64 model must use calibrated, rank-0 MSE weights")
+    else:
+        block = 32 if quant == "mxfp4" else 16
+        modes = {"none", "head025", "head050"}
+        if quant == "nvfp4":
+            modes.update(("expert025", "expert050"))
+        if (desc.get("hadamard") != 32 or desc.get("block_size") != block
+                or desc.get("smooth_gu") not in modes
+                or desc.get("smooth_dn") not in ({"none"} if quant == "mxfp4" else modes)):
+            raise ValueError(f"Incompatible {quant} rotation, group size or smoothing")
+    expected = {
+        f"block.layers.{layer}.mlp.moe_mlp.{name}": [4096, out_dim, in_dim]
+        for layer in range(2, 38)
+        for name, out_dim, in_dim in (("W_gate_up", 4096, 512), ("W_down", 512, 2048))
+    }
+    banks = desc.get("banks")
+    dense = index.get("weight_map")
+    if not isinstance(banks, dict) or banks.keys() != expected.keys():
+        raise ValueError("Expected both expert banks for layers 2 through 37")
+    if not isinstance(dense, dict) or len(dense) != 784 or set(dense).intersection(banks):
+        raise ValueError("Expected 784 non-expert tensors in the dense index")
+    names = set(dense.values())
+    for key, shape in expected.items():
+        bank = banks[key]
+        if bank.get("shape") != shape:
+            raise ValueError(f"Incorrect expert bank shape for {key}")
+        if quant != "int4" and bank.get("smooth") != desc["smooth_gu" if key.endswith("gate_up") else "smooth_dn"]:
+            raise ValueError(f"Inconsistent smoothing for {key}")
+        cursor = 0
+        for start, end, name in bank["parts"]:
+            if (start != cursor or not start < end <= shape[0] or (quant != "int4" and end - start != 256)
+                    or name in names):
+                raise ValueError(f"Invalid interval or repeated expert shard in {key}")
+            cursor = end
+            names.add(name)
+        if cursor != shape[0]:
+            raise ValueError(f"Incomplete expert bank {key}")
+    if AUDIO in names or any(not re.fullmatch(r"[\w.-]+\.safetensors", name) for name in names):
+        raise ValueError("Expected flat safetensors filenames in checkpoint indexes")
+    return names | {AUDIO}
+
+
+def verify_ledger(root, required, *, full):
+    """Check every ledger entry and hash small metadata, or all files on request."""
+    ledger = root / "SHA256.json"
+    if ledger.is_symlink():
+        raise ValueError("Unexpected symlink in SHA256.json")
+    if not ledger.exists():
+        if full:
+            raise FileNotFoundError(ledger)
+        return
+    data = json.loads(ledger.read_text())
+    entries = data.get("files", data)
+    if not isinstance(entries, dict) or not required.issubset(entries):
+        raise ValueError("Missing checkpoint digests in SHA256.json")
+    for name in sorted(required):
+        record = entries[name]
+        item = root / name
+        if isinstance(record, dict):
+            if item.stat().st_size != record.get("bytes"):
+                raise ValueError(f"Incorrect file size for {name}")
+            record = record.get("sha256")
+        if not isinstance(record, str) or not re.fullmatch("[0-9a-fA-F]{64}", record):
+            raise ValueError(f"Invalid SHA-256 in ledger for {name}")
+        if full or name == AUDIO or name.endswith(".json"):
+            digest = hashlib.sha256()
+            with item.open("rb") as f:
+                for block in iter(lambda: f.read(8 << 20), b""):
+                    digest.update(block)
+            if digest.hexdigest() != record.lower():
+                raise ValueError(f"SHA-256 mismatch for {name}")
+
+
 def download(quant, dest, url, revision):
+    """Enable the Hub only during a requested download, including legacy Python callers."""
+    previous = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "0"
+    try:
+        _download(quant, dest, url, revision)
+    finally:
+        if previous is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = previous
+
+
+def _download(quant, dest, url, revision):
     repo, folder, revision = repository(url, revision)
+    if repo == HUB_MODEL and not folder:
+        folder = HUB_FOLDERS.get(quant, "")
     if dest.exists() and any(dest.iterdir()):
         raise FileExistsError(f"Select an empty output directory, found {dest}")
-    # Only this preparation process accesses the Hub. Inference remains offline.
-    os.environ["HF_HUB_OFFLINE"] = "0"
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
     stage = dest.with_name(f".{dest.name}.quant-download")
@@ -102,15 +205,24 @@ def download(quant, dest, url, revision):
     stage.mkdir(exist_ok=True)
     origin = stage / ".origin.json"
     identity = dict(repo=repo, folder=folder, revision=revision, quant=quant)
+    if origin.is_symlink():
+        raise ValueError(f"Unexpected symlink at {origin}")
     if origin.exists():
         saved = json.loads(origin.read_text())
         if saved["origin"] != identity:
             raise ValueError(f"Different download already in progress at {stage}")
         commit = saved["commit"]
     else:
-        if any(stage.iterdir()):
+        if any(p.name != ".cache" or p.is_symlink() for p in stage.iterdir()):
             raise ValueError(f"Unknown download at {stage}")
-        commit = HfApi().model_info(repo, revision=revision).sha
+        info = HfApi().model_info(repo, revision=revision)
+        commit = info.sha
+        # Reject incomplete uploads before pinning the revision for resume.
+        if repo == HUB_MODEL and getattr(info, "siblings", None) is not None:
+            listed = {row.rfilename for row in info.siblings}
+            for name in (FORMATS[quant][2], INDEX, "SHA256.json", AUDIO):
+                if f"{folder}/{name}" not in listed:
+                    raise ValueError(f"Missing {folder}/{name} in {repo}@{commit}, try a complete revision")
         if not commit:
             raise ValueError(f"Missing revision for {repo}")
         tmp = origin.with_suffix(".tmp")
@@ -119,40 +231,65 @@ def download(quant, dest, url, revision):
     opts = dict(repo_id=repo, revision=commit, local_dir=str(stage))
     prefix = folder + "/" if folder else ""
     manifest = FORMATS[quant][2]
+
     def read(name):
-        return json.loads(Path(hf_hub_download(filename=prefix + name, **opts)).read_text())
-    desc = read(manifest)
-    formats = {"int4": "magi2-int4.s4-g64-v1", "nvfp4": "magi2-nvfp4-h32-g16-v1",
-               "mxfp4": "magi2-mxfp4-h32-g32-v1"}
-    if desc.get("format") != formats[quant]:
-        raise ValueError(f"Expected a {formats[quant]} checkpoint")
-    if quant == "int4" and (desc.get("smooth") is not True or desc.get("mse_fit") is not True
-                            or desc.get("smooth_alpha") != 0.5 or desc.get("rank") != 0):
-        raise ValueError("Downloaded G64 model must use calibrated, rank-0 MSE weights")
-    banks = desc["banks"]
-    if len(banks) != 72:
-        raise ValueError("Expected two expert banks for each of 36 MoE layers")
-    names = set(read(INDEX)["weight_map"].values())
-    names.update(part[2] for bank in banks.values() for part in bank["parts"])
-    if any(not re.fullmatch(r"[\w.-]+\.safetensors", name) for name in names):
-        raise ValueError("Expected flat safetensors filenames in checkpoint indexes")
-    names.update((AUDIO, "SHA256.json", "LICENSE", "NOTICE", "MODIFICATIONS.md"))
+        target = Path(hf_hub_download(filename=prefix + name, **opts))
+        if target.is_symlink() or not target.resolve().is_relative_to(stage):
+            raise ValueError(f"Unexpected Hub metadata path for {name}")
+        return json.loads(target.read_text())
+
+    required = checkpoint_shards(quant, read(manifest), read(INDEX))
+    names = required | {"SHA256.json", "LICENSE", "NOTICE", "MODIFICATIONS.md"}
     workers = int(os.getenv("MAGI2_DOWNLOAD_WORKERS", "16"))
     if workers < 1:
         raise ValueError("MAGI2_DOWNLOAD_WORKERS must be positive")
     snapshot_download(**opts, allow_patterns=[prefix + name for name in sorted(names)], max_workers=workers)
     path = stage / folder
-    if not path.resolve().is_relative_to(stage) or not (path / AUDIO).is_file():
-        raise ValueError("Expected a self-contained checkpoint with audio latent statistics")
+    if not path.resolve().is_relative_to(stage):
+        raise ValueError("Invalid checkpoint path")
+    for name in sorted(required | {manifest, INDEX}):
+        item = path / name
+        if item.is_symlink() or not item.is_file() or not item.stat().st_size:
+            raise ValueError(f"Missing or empty file in {repo}@{commit}: {prefix}{name}")
+    if repo == HUB_MODEL:
+        if not (path / "SHA256.json").is_file():
+            raise ValueError(f"Missing SHA256.json in {repo}@{commit}")
+        # The public conversions copy this small BF16 sidecar byte for byte.
+        row = next(r for r in json.loads((ROOT / "manifest.json").read_text())
+                   if r["folder"] == "base" and r["path"] == AUDIO)
+        audio = path / AUDIO
+        if audio.stat().st_size != row["size"] or hashlib.sha256(audio.read_bytes()).hexdigest() != row["sha256"]:
+            raise ValueError(f"Incorrect audio latent statistics in {repo}@{commit}")
+    # The legacy G64 audit already hashes the full model on RR_VERIFY_HASHES=1.
+    full = os.getenv("MAGI2_VERIFY_HASHES") == "1" and not (
+        quant == "int4" and os.getenv("RR_VERIFY_HASHES") == "1")
+    verify_ledger(path, required | {manifest, INDEX}, full=full)
     validate_download(quant, path)
+    if folder:
+        # The Hub cache stays beside the destination, but retain provenance
+        # with the installed checkpoint as well as during a resumable download.
+        receipt = path / ".origin.json"
+        if receipt.is_symlink():
+            raise ValueError(f"Unexpected symlink at {receipt}")
+        receipt.write_bytes(origin.read_bytes())
     path.rename(dest)
+    if folder:
+        origin.unlink(missing_ok=True)
+        for parent in path.parents:
+            if parent == stage:
+                break
+            try:
+                parent.rmdir()  # Clear only empty intermediate Hub folders.
+            except OSError:
+                break
 
 
 def convert(quant, dest, env):
+    env["MAGI2_QUANT_SOURCE"] = "quantize"
     root = Path(env["MAGI2_CKPT_ROOT"])
     base = Path(env["MAGI2_BF16_DIR"])
     if not (base / INDEX).is_file():
-        raise FileNotFoundError(f"Set MAGI2_BF16_DIR to the BF16 base directory. Missing {base / INDEX}")
+        raise FileNotFoundError(f"Run python prepare_base.py --all or set MAGI2_BF16_DIR. Missing {base / INDEX}")
     if dest.is_relative_to(base) or base.is_relative_to(dest):
         raise ValueError("Use separate non-nested BF16 and quantized weight directories")
     if dest.exists() and any(dest.iterdir()) and not (dest / FORMATS[quant][3]).is_file():
@@ -190,7 +327,8 @@ def prepare(quant, *, source=None, url=None, revision=None):
     env = os.environ.copy()
     prefix = f"MAGI2_{quant.upper()}"
     mode = source or env.get("MAGI2_QUANT_SOURCE") or env.get(prefix + "_SOURCE") or "auto"
-    url = (url or env.get(prefix + "_URL") or DOWNLOADS[quant]).strip()
+    # Only nonempty environment overrides replace the built-in Hub locations.
+    url = (url or "").strip() or env.get(prefix + "_URL", "").strip() or DOWNLOADS[quant]
     revision = revision or env.get(prefix + "_REVISION")
     if mode not in SOURCES:
         raise ValueError(f"Expected one of {SOURCES} for {prefix}_SOURCE")
@@ -218,7 +356,7 @@ def prepare(quant, *, source=None, url=None, revision=None):
                 raise ValueError(f"Set {prefix}_URL to a Hugging Face model directory")
             download(quant, dest, url, revision)
         else:
-            if dest.with_name(f".{dest.name}.quant-download").exists():
+            if (dest.with_name(f".{dest.name}.quant-download") / ".origin.json").exists():
                 raise ValueError(f"Resume with {prefix}_URL or select another {variable}")
             convert(quant, dest, env)
         if not (dest / manifest).is_file():

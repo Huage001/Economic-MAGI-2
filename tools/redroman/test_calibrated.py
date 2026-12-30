@@ -110,10 +110,15 @@ class Calibration(unittest.TestCase):
             self.assertEqual((repo_id, revision), ("org/checkpoint", commit))
             path = Path(local_dir) / filename
             if filename == INDEX:
-                atomic_json(path, {"weight_map": {"dense": "dense.safetensors"}})
+                atomic_json(path, {"weight_map": {str(i): "dense.safetensors" for i in range(784)}})
             else:
                 self.assertEqual(filename, MANIFEST)
-                banks = {str(i): {"parts": [[0, 2, f"experts-{i}.safetensors"]]} for i in range(72)}
+                banks = {}
+                for layer in range(2, 38):
+                    for name, n, k in (("W_gate_up", 4096, 512), ("W_down", 512, 2048)):
+                        banks[f"block.layers.{layer}.mlp.moe_mlp.{name}"] = {
+                            "shape": [4096, n, k], "parts": [[0, 4096, f"experts-{len(banks)}.safetensors"]]}
+
                 atomic_json(path, dict(format=FORMAT, rank=0, banks=banks, smooth=True, smooth_alpha=.5, mse_fit=True))
             return path
 
@@ -121,7 +126,9 @@ class Calibration(unittest.TestCase):
             self.assertIn(AUDIO, allow_patterns)
             self.assertIn("experts-71.safetensors", allow_patterns)
             self.assertEqual(max_workers, 3)
-            (Path(local_dir) / AUDIO).touch()
+            for name in allow_patterns:
+                if name.endswith(".safetensors"):
+                    (Path(local_dir) / name).write_bytes(b"data")
 
         hub.hf_hub_download.side_effect = get_metadata
         hub.snapshot_download.side_effect = get_shards

@@ -7,15 +7,20 @@
 默认生成 896×512、12.5 fps、10 秒的原片，再经 LTX 空间和时间各 ×2，输出 1792×1024、25 fps、249 帧的视频。LTX 默认细化两步，视频 sigma 为 `0.725 → 0.421875 → 0`。音频保持干净并参与联合前向，封装时使用原始音轨。
 
 ```bash
+source env.sh
 # 离线预览，不加载权重
 bash example.sh --dry-run
+# 首次运行先准备文本编码器和 VAE
+python prepare_base.py --aux
 # 运行默认任务，结束后释放本次启动的服务
 bash example.sh
 # 也可另选设备与超分后端
 bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 ```
 
-示例默认在八卡上使用常驻 LTX，1、2、4 卡先释放 MAGI，再独立运行 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录，缺失时可用 `--source quantize` 从 BF16 转换，或填好下载地址后用 `--source download`。详见[量化配方](QUANT_RECIPES.md)和[超分资源](SR_ASSETS.md)。选择动态 INT8 时使用 `--quant w8a8`，由加载器量化 BF16。
+示例默认在八卡上使用常驻 LTX，1、2、4 卡先释放 MAGI，再独立运行 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录。缺少默认四位模型时，启动器从 `hf://Huage001/Economic-MAGI-2/INT4-G64` 下载本分支所需的文件。已有全部权重可用 `MAGI2_SR_SOURCE=local bash example.sh --source local` 离线运行。
+
+选择动态 INT8 或本地四位量化时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。`main` 分支的 [NVFP4](NVFP4.md) 暂无发布成品，请使用 `bash example.sh --quant nvfp4 --source quantize` 从 BF16 转换。详见[量化配方](QUANT_RECIPES.md)和[超分资源](SR_ASSETS.md)。
 
 `bash run.sh` 带参数时沿用原片入口，例如 `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`。已有常驻服务时，使用 `generate.py` 提交请求。该客户端默认只生成原片，可加 `--sr` 开启 LTX，或加 `--export-latent` 仅额外导出 Wan latent，供[独立后处理](../sr/COLD.md)使用。
 

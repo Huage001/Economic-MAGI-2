@@ -24,7 +24,7 @@ python prepare_base.py --all
 - 默认写入 `$MAGI2_ASSETS/ckpt`。可在加载 `env.sh` 前设置 `MAGI2_CKPT_ROOT`。下载器尊重 `MAGI2_BF16_DIR` 和 `WAN22_VAE`，若本地检查工具只识别默认布局，请将标准路径软链接到对应的现有目录或文件。
 - `python prepare_base.py --aux --list` 可离线查看版本与目标路径。改用 `--check` 离线核对文件大小，追加 `--verify` 还会读取每个已有文件，核对 LFS SHA-256 或 Git blob 标识。
 - 新下载文件发布前自动校验内容，已有文件异常时报告错误并保留原件。中断后在原目录重复执行即可复用 Hub 暂存数据。默认最多同时下载 8 个文件，支持 `--workers` 和 `MAGI2_DOWNLOAD_WORKERS`。
-- 四位权重由 [prepare_quant.py](../prepare_quant.py) 独立管理，成品仓库地址默认留空。超分另用 `python sr/assets.py --backend ltx`、`wan21` 或 `all`，详见 [Wan 和 LTX 超分权重](SR_ASSETS.md)。
+- 四位权重由 [prepare_quant.py](../prepare_quant.py) 独立管理，默认从 [Huage001/Economic-MAGI-2](https://huggingface.co/Huage001/Economic-MAGI-2) 下载对应的 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)。超分另用 `python sr/assets.py --backend ltx`、`wan21` 或 `all`，详见 [Wan 和 LTX 超分权重](SR_ASSETS.md)。
 
 本项目按本地文件加载模型。先按各模型的许可取得指定版本，再将文件复制或链接到推理环境。**`fetch.py --check` 只核对原始权重清单中的路径和字节数，不会下载、补齐文件或验证内容哈希。** `env.sh` 会开启 Hugging Face 离线模式。
 
@@ -92,7 +92,7 @@ MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 [RedRoman G64](INT4.md) 和 [NVFP4](NVFP4.md) 分别使用 `MAGI2_RR_DIR` 和 `MAGI2_NVFP4_DIR`。已有成品时只需另备 Qwen 和音视频 VAE。A100 可用 `MAGI2_RR_ACT_BITS=4` 启用 G64 原生 INT4 W4A4，设为 16 可对照 W4A16。NVFP4 的原生加速依赖兼容硬件。
 
-下载时设置 `MAGI2_INT4_URL` 或 `MAGI2_NVFP4_URL`，再执行 `python prepare_quant.py --quant int4 --source download` 或 `python prepare_quant.py --quant nvfp4 --source download`。自行从 BF16 转换时将 `--source download` 换为 `--source quantize`。已有同格式目录时优先复用。
+使用 `python prepare_quant.py --quant int4 --source download` 下载 G64。使用 `python prepare_base.py --all` 后可执行 `python prepare_quant.py --quant nvfp4 --source quantize` 转换 NVFP4。
 
 ### 旧版 W4A8 ConvRot 的兼容说明
 
@@ -104,14 +104,14 @@ W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8、Re
 
 ## 4. UniLatent 和两个 Wan VAE
 
-按 [sr/manifest.json](../sr/manifest.json) 取得 `RedRoman/UniLatent` 的 12 个文件。每行 `path` 相对于 `UNI_ROOT`，默认是 `$MAGI2_ASSETS/sr/ckpt/UniLatent`。下方花括号表示多份独立文件。
+使用 `python sr/assets.py --backend ltx` 从 [Upsampler_LTX25](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) 下载以下四个 safetensors，从 [RedRoman/UniLatent](../sr/manifest.json) 下载八份 support profiles。已有旧目录中的 .pt 文件可以复用。
 
 ```text
 UniLatent/
-  adapters/adapter_fm_wan22_ema.pt
-  adapters/adapter_fm_ltx23_ema.pt
-  substrate/fm_backbone_ema.pt
-  substrate/fm_known_plugins_ema.pt
+  adapter_fm_wan22_ema.safetensors
+  adapter_fm_ltx23_ema.safetensors
+  fm_backbone_ema.safetensors
+  fm_known_plugins_ema.safetensors
   support_profiles/support_wan22_T{33,49,65}.npz
   support_profiles/support_wan21_T{33,49,65}.npz
   support_profiles/support_ltx23_T{33,65}.npz
@@ -186,24 +186,21 @@ PY
 
 ## 6. 可选的 Wan 2.1 / FlashVSR
 
-从授权来源取得和 [weights.sha256](../sr/vendor/flash/weights.sha256) 匹配的整套文件，包括投影器和解码头。将以下 5 个文件直接放到 `$MAGI2_ASSETS/sr/ckpt/FlashVSR/weights/`，也可以用 `WAN21_FLASH_WEIGHTS` 指向包含这 5 个文件的目录。
+运行 `python sr/assets.py --backend wan21` 自动从 [Upsampler_Wan21](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_Wan21) 下载配套投影器和解码头，并获取其余上游组件。默认目录 `$MAGI2_ASSETS/sr/ckpt/FlashVSR/weights/`，也可设置 `WAN21_FLASH_WEIGHTS`。
 
 ```text
 weights/
   TCDecoder.ckpt
-  decoder_head_1950.safetensors
+  decoder_head.safetensors
   diffusion_pytorch_model_streaming_dmd.safetensors
   posi_prompt.pth
-  projector_21000.pt
+  projector.safetensors
 ```
 
-使用默认布局时，在 `weights/` 的父目录核对 SHA-256。
+验证所有 Wan 路径的文件。
 
 ```bash
-(
-  cd "$MAGI2_ASSETS/sr/ckpt/FlashVSR" &&
-  sha256sum -c "$MAGI2_HOME/sr/vendor/flash/weights.sha256"
-)
+python sr/assets.py --backend wan21 --check --verify
 ```
 
 缺少这套文件时仍可使用 LTX。服务启动后，通过 `GET /health` 的 `sr_backends` 确认后端是否可用。生成和超分命令见 [使用说明](USAGE.md)。
