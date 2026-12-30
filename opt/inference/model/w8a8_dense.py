@@ -3,12 +3,15 @@
 import torch
 from .cuda_quant import int8_linear
 from .w8a8_moe import quantize_rows
+from .w8a8_recipe import quantize_channels
 
 
 @torch.no_grad()
-def prepare_dense(model):
+def prepare_dense(model, *, vllm_recipe=False):
     from .magi2 import GroupedLinear
 
+    # Keep mixed INT4/NVFP4 dense branches on their original quantizer.
+    pack_rows = quantize_channels if vllm_recipe else quantize_rows
     count = 0
     for layer in model.modules():
         if (
@@ -23,7 +26,7 @@ def prepare_dense(model):
         scales = torch.empty(groups, layer.out_features, dtype=torch.bfloat16, device=w.device)
         for i, part in enumerate(w.view(groups, layer.out_features, -1).unbind()):
             for j in range(0, layer.out_features, 1024):
-                q, s = quantize_rows(part[j : j + 1024])
+                q, s = pack_rows(part[j : j + 1024])
                 qt[i, :, j : j + 1024].copy_(q.T)
                 scales[i, j : j + 1024].copy_(s)
         layer.register_parameter("weight", None)

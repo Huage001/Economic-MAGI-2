@@ -284,8 +284,11 @@ class Magi2Pipeline:
             print_mem_info_rank_0("[magi2] after Qwen PP load")
 
         if calibration:
-            if self.pp_text_encoder is None or self.sr_export:
-                raise ValueError("Calibration requires distributed text encoding and no SR export")
+            if self.sr_export:
+                raise ValueError("Calibration requires no SR export")
+            if self.pp_text_encoder is None and parallel.is_main():
+                with _host_threads():
+                    self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=True)
             # Text-only requests need neither VAE. Denoise both video and audio as usual.
             return
 

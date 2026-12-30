@@ -7,7 +7,8 @@
 | 入口 | 内容 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 原始 MAGI、W4A8、UniLatent、LTX、FlashVSR，固定文本缓存 |
-| [可选 RedRoman INT4](docs/INT4.md) | 1、2、4、8 卡 W4A16，CUDA 预取、可选 Rust 读取 |
+| [默认 W8A8](docs/W8A8.md) | 从 BF16 按 vLLM 配方在线量化，动态逐 token 激活 |
+| [可选 RedRoman INT4](docs/INT4.md) | 校准版 G64 W4A16，下载成品或[自行校准](tools/redroman/CALIBRATION.md) |
 | [可选 NVFP4](docs/NVFP4.md) | Blackwell W4A4，首次自动校准量化、下载成品或复用本地权重 |
 | [生成与超分](docs/USAGE.md) | 全量参数、帧数、分辨率、提前交接和 HTTP 分步调用 |
 | [官方稀疏后端](docs/SPARSE.md) | 版本、GQA 与 Sink 处理、分块、集成限制和排查 |
@@ -29,20 +30,30 @@ MAGI2_NVFP4_SOURCE=quantize bash run.sh --quant nvfp4 \
 
 ## RedRoman INT4 权重与量化脚本
 
-默认使用 W8A8。八卡运行 INT4 时，以下两种方式任选其一。
+默认使用 [W8A8](docs/W8A8.md)。切换到 `--quant int4` 后，路由专家使用校准版 G64 权重，默认 FP16 激活，两次投影均应用对应的 `inv`，部分稠密投影仍使用动态 W8A8。支持 1、2、4、8 卡。按下文安装环境并准备 [Qwen 和音视频 VAE](docs/WEIGHTS.md)。
 
-- **直接下载**。从 [Huage001/MAGI-2-INT4-RedRoman-W4A8](https://huggingface.co/Huage001/MAGI-2-INT4-RedRoman-W4A8) 下载，约 264.3 GiB。若模型页仍标注上传中，请等分片和两个索引发布齐全后再使用。
-- **自行量化**。量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4) 的 [convert.py](https://github.com/RedRoman/MAGI-2-INT4/blob/88c2559b1a4320e51fa6c5e2f0655c798dbc14ca/magi2_int4/convert.py)。已有原始 BF16 分片时，可用本仓库的 [`bash convert_int4.sh`](convert_int4.sh) 转换，详见[转换说明](docs/INT4.md#从原始模型转换可选)。
-
-安装本分支依赖，准备好 [Qwen 和音视频 VAE](docs/WEIGHTS.md) 后，在仓库根目录执行下载和预检。已有权重时，直接将 `MAGI2_RR_DIR` 设为包含 `magi2_int4.json` 和 `model.safetensors.index.json` 的目录，跳过下载命令。
+**下载成品**可从 [Huage001/MAGI-2-INT4-G64](https://huggingface.co/Huage001/MAGI-2-INT4-G64) 获取。已有权重时，把 `MAGI2_RR_DIR` 设为包含 `magi2_int4.json` 的目录，跳过下载。
 
 ```bash
-export MAGI2_RR_DIR=/data/MAGI-2-INT4-RedRoman/base
-HF_HUB_OFFLINE=0 hf download Huage001/MAGI-2-INT4-RedRoman-W4A8 --local-dir "$MAGI2_RR_DIR"
+export MAGI2_ASSETS=/data/MAGI-2 MAGI2_DEVICES=0,1,2,3
+export MAGI2_RR_DIR=/data/MAGI-2/ckpt/int4-g64
+bash convert_int4.sh --download
+bash run.sh --quant int4 --check
+bash run.sh --quant int4 --prompt "A fox walking through snow." \
+  --resolution 512p --fps 12.5 --seconds 10 --seed 42
+```
+
+**自行校准**需要原版 BF16 分片和 Qwen，量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。本分支添加了激活采集和四起点最小二乘拟合。参见[自定义语料、统计格式和断点转换](tools/redroman/CALIBRATION.md)。
+
+```bash
+export MAGI2_ASSETS=/data/MAGI-2 MAGI2_DEVICES=0,1,2,3
+export MAGI2_RR_DIR=/data/converted/magi2-int4-g64
+bash opt/quant/calibrate.sh --fps 12.5 --seconds 10
+bash convert_int4.sh --calibrated
 bash run.sh --quant int4 --check
 ```
 
-Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家使用 W4A16（默认 FP16 激活），部分稠密投影使用动态 W8A8。服务通过 `MAGI2_QUANT=int4` 启动。集成超分需八卡。详见[生成、超分和校验示例](docs/INT4.md)。
+[常驻推理](docs/INT4.md)可通过 `MAGI2_QUANT=int4` 启动。卡数较少时，优先使用[分阶段超分](sr/COLD.md)，可单独运行 Wan 2.1 或 LTX，释放 MAGI 占用的显存。
 
 ## 1. 安装
 
@@ -87,7 +98,7 @@ torchrun --standalone --nproc_per_node=8 sr/test_tp_linear.py --device cuda
 
 ## 3. 加载权重和运行服务
 
-按[权重清单](docs/WEIGHTS.md)准备授权文件。默认使用原始权重动态 W8A8，清单约 954 GiB，完整专家缓存另需约 435 GiB，超分另计。预留足够的主机内存供专家卸载和预取。首次加载会生成缓存并编译算子。服务仅在本机监听 8088，后台启动后需等待 `/health` 可用。
+按[权重清单](docs/WEIGHTS.md)准备授权文件。默认使用原始权重动态 W8A8，清单约 954 GiB，超分另计。首次加载会在线量化到主机内存并编译算子。可选设置 `MAGI2_W8A8_CACHE` 复用磁盘缓存，每种并行度约占 435 GiB。服务仅在本机监听 8088，后台启动后需等待 `/health` 可用。
 
 ```bash
 source env.sh
@@ -104,30 +115,30 @@ curl -fsS http://127.0.0.1:8088/health
 先测原片，再逐项打开稀疏、TeaCache 和超分。下方参数可加 `--dry-run` 离线预览。
 
 ```bash
-base=(--prompt "A red fox in autumn woods." --seconds 2 --resolution 256p --fps 12.5 --seed 42)
+base=(--prompt "A red fox in autumn woods." --seconds 10 --resolution 256p --fps 12.5 --seed 42)
 python generate.py "${base[@]}" --no-sparse --no-teacache --no-sr
 python generate.py "${base[@]}" --sparse --no-teacache --no-sr
 python generate.py "${base[@]}" --sparse --teacache --sr-start 75% --sr-backend ltx --ltx-noise 0.6 --ltx-steps 2
 python generate.py "${base[@]}" --sparse --teacache --sr-backend wan21 --sr-scale 4
-python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 2 --sr
+python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 10 --sr
 ```
 
-原片和成片默认存入 `output/api_videos/`。日志位于 `logs/magi2_api.log`。用 `bash opt/serve_magi2.sh stop` 停止或 `bash opt/serve_magi2.sh restart` 重启。仅在四卡测试原片时，启动前设置 `export MAGI2_DEVICES=0,1,2,3 MAGI2_RESIDENT_SR=0`。切回八卡前清除或更新这两个变量。
+原片和成片默认存入 `output/api_videos/`。日志位于 `logs/magi2_api.log`。用 `bash opt/serve_magi2.sh stop` 停止或 `bash opt/serve_magi2.sh restart` 重启。通过 `MAGI2_DEVICES` 选择 1、2、4 或 8 张卡。八卡默认预载 LTX，少卡默认只提供原片。设置 `MAGI2_RESIDENT_SR=1` 可显式启用常驻超分，需有足够的空闲显存容纳额外模型和工作区。
 
 ## 4. 并行与调试
 
 | 模块 | 默认策略 | 可调参数 |
 | --- | --- | --- |
-| MAGI | 序列并行和 MoE 专家分片，Qwen 分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
+| MAGI | 序列并行和 MoE 专家分片，Qwen 在单卡和双卡流式加载，四卡和八卡分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
 | MoE | 默认动态 W8A8，可选 RedRoman W4A16 或 NVFP4 W4A4。后两者共享 CUDA 流式加载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。NVFP4 另用 `MAGI2_NVFP4_BACKEND`。稀疏注意力独立设置 |
 | 归一化 | PyTorch RMSNorm、RoPE、FP32 Sinkhorn | `MAGI2_ROPE=complex64` 对照旋转实现，`MAGI2_MHC=graph` 尝试 CUDA Graph |
-| LTX-2.5 | W8A8 TP8，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
+| LTX-2.5 | W8A8，单卡完整加载，多卡 TP，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
 | Wan 2.1 | UniLatent 映射到 16 通道，FlashVSR 分块，原音封装 | 空间 ×2 或 ×4，保持源帧率。常驻服务会同时预载 LTX |
 | 显存 | 专家按各卡可用显存自动调节，超分时让出空间并恢复 | `MAGI2_HBM_RESERVE_GIB` 设置预留量，`MAGI2_EXPERT_RESIDENT_GIB` 限制驻留预算，`MAGI2_PIN_EXPERTS=auto` 控制锁页 |
 
-在八卡模式下 MAGI 和 LTX 复用同一组 GPU。控制消息与部分 CPU 数据走 Gloo。不同 GPU 的可用内存、互联与主机带宽会影响是否能运行和实际速度。请将首次加载时间、首次编译时间与连续请求的 `wall_s` 分开记录。
+常驻模式下 MAGI 和 LTX 复用同一组 GPU。控制消息与部分 CPU 数据走 Gloo。不同 GPU 的可用内存、互联与主机带宽会影响是否能运行和实际速度。请将首次加载时间、首次编译时间与连续请求的 `wall_s` 分开记录。
 
-LTX TP8 对共用输入与相同旋转的投影复用量化结果。设置 `LTX_SHARED_QUANT=0` 可做对照，`LTX_SHARED_QUANT_MIB` 默认 512，限制一次注意力调用内的复用空间。`LTX_CONVROT_FUSED=auto` 对符合条件的 CUDA 输入尝试融合 ConvRot-256 和行量化，设为 `1` 强制启用，设为 `0` 关闭。保留原有张量并行通信和官方稀疏注意力。
+LTX TP 对共用输入与相同旋转的投影复用量化结果。设置 `LTX_SHARED_QUANT=0` 可做对照，`LTX_SHARED_QUANT_MIB` 默认 512，限制一次注意力调用内的复用空间。`LTX_CONVROT_FUSED=auto` 对符合条件的 CUDA 输入尝试融合 ConvRot-256 和行量化，设为 `1` 强制启用，设为 `0` 关闭。保留原有张量并行通信和官方稀疏注意力。
 
 ## 来源与修改
 

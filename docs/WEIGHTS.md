@@ -4,10 +4,10 @@
 
 | 要运行的功能 | 要准备的内容 |
 | --- | --- |
-| RedRoman INT4 八卡 | [准备 INT4 目录和检查分片](INT4.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
+| RedRoman INT4 G64 | [准备 INT4 目录和检查分片](INT4.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
 | 仅生成 MAGI 原片 | 第 1、2 节。可按第 3 节改用 W4A8。启动服务时设置 `MAGI2_RESIDENT_SR=0`。 |
-| 八卡常驻 LTX 超分 | 第 1、2、4、5 节。可用默认 W8A8 或按上面的 INT4 路径替换 DiT。 |
-| 八卡常驻 Wan 2.1 / FlashVSR 超分 | 在 LTX 常驻环境上增加第 6 节的 5 个文件。两种后端共用 UniLatent，服务启动会先预载 LTX。 |
+| 常驻 LTX 超分 | 第 1、2、4、5 节。可用默认 W8A8 或按上面的 INT4 路径替换 DiT。 |
+| 常驻 Wan 2.1 / FlashVSR 超分 | 在 LTX 常驻环境上增加第 6 节的 5 个文件。两种后端共用 UniLatent，服务启动会先预载 LTX。使用[独立 Wan 后处理](../sr/COLD.md)可跳过 LTX 依赖。 |
 
 ## 1. 设置路径与依赖
 
@@ -54,7 +54,7 @@ python opt/preflight.py --complete
 
 如需验证内容，按清单中非空的 `sha256` 核对文件。`git_blob` 为 Git 对象标识。仅有 Git LFS 指针的文件无法通过大小检查。
 
-服务默认启用 `MAGI2_W8A8=1` 和 `MAGI2_W8A8_DENSE=1`，第一次运行会从原始权重构建 INT8 专家缓存。一套完整分片缓存约额外占用 **435 GiB**。可用 `MAGI2_W8A8_CACHE` 指定可写的高速磁盘目录。原始权重须保留，切换分片方式或更换源文件可能生成新的缓存。
+服务默认启用 `MAGI2_W8A8=1` 和 `MAGI2_W8A8_DENSE=1`，启动时按 [vLLM 配方](W8A8.md) 从原始 BF16 量化到主机内存，默认不写磁盘缓存。一套完整分片缓存约额外占用 **435 GiB**。可用 `MAGI2_W8A8_CACHE` 指定可写的高速磁盘目录。原始权重须保留，切换分片方式或更换源文件可能生成新的缓存。
 
 只准备了原片权重时，用下列方式启动。八卡脚本默认启用常驻超分，客户端的 `--no-sr` 只影响单次请求。
 
@@ -110,7 +110,7 @@ UniLatent/
 | `LTX_UPSCALER` | `latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` |
 | `LTX_TEXT_ENCODER` | `text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors`，仅生成固定文本缓存时需要 |
 
-八卡 TP 加载器会检查 Transformer 路径是否包含 `int8-convrot`。即使指定了 `LTX_TRANSFORMER`，也建议保留上表中的原始文件名。
+TP 加载器会检查 Transformer 路径是否包含 `int8-convrot`。即使指定了 `LTX_TRANSFORMER`，也建议保留上表中的原始文件名。
 
 **另行准备时间 ×2 放大器。** 该文件未列入 LTX 清单。可设置 `LTX_TEMPORAL_UPSCALER` 指向文件，或放到 `$LTX_ROOT/latent_upscale_models/`。[models.py](../sr/models.py) 依次查找以下两个文件，任选其一即可。
 

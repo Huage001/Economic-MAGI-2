@@ -1,4 +1,4 @@
-"""MAGI-2 Persistent Multi-Rank API Server for NVIDIA CUDA (4-card SP4/EP4 or 8-card SP8/EP8).
+"""MAGI-2 Persistent Multi-Rank API Server for NVIDIA CUDA (1/2/4/8 ranks).
 
 Architecture:
 - Persistent torchrun NCCL worker pool keeps DiT (W8A8 dense + Pinned Async ExpertPool),
@@ -457,10 +457,13 @@ async def _resident_socket(dispatcher: MasterDispatcher):
                 if not line.endswith(b"\n"):
                     raise ValueError("Expected a newline-terminated JSON request")
                 req = json.loads(line)
-                if (not isinstance(req, dict) or set(req) - {"action", "job", "backend", "scale", "ltx_noise", "ltx_steps"}
+                if (not isinstance(req, dict) or set(req) - {"action", "job", "backend", "scale", "ltx_noise", "ltx_steps", "workers"}
                         or req.get("action") != "post" or "job" not in req
                         or not isinstance(req["job"], str) or not req["job"].strip()):
                     raise ValueError("Expected action=post and a job directory")
+                workers = req.get("workers", parallel.world_size())
+                if type(workers) is not int or workers != parallel.world_size():
+                    raise ValueError(f"--workers must match the running MAGI world size ({parallel.world_size()})")
                 options = _post_options(req, dispatcher.pipeline.resident_sr.backends())
                 done = dispatcher.loop.create_future()
                 dispatcher.submit(options, done, post_dir=req["job"])
@@ -733,8 +736,8 @@ def main():
 
     device = parallel.init_distributed()
     resident = os.getenv("MAGI2_RESIDENT_SR") == "1"
-    if resident and parallel.world_size() != 8:
-        raise RuntimeError("MAGI2_RESIDENT_SR=1 requires eight ranks")
+    if resident and parallel.world_size() not in (1, 2, 4, 8):
+        raise RuntimeError("MAGI2_RESIDENT_SR=1 requires 1, 2, 4 or 8 ranks")
     t0 = time.perf_counter()
     config = load_config(args.config)
     pipeline = Magi2Pipeline(config, device)

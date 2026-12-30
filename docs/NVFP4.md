@@ -43,8 +43,8 @@ bash run.sh --quant nvfp4 --prompt "A red fox walks through fresh snow among pin
 ```
 
 - 需要原始 BF16 的 `base/` 和[推理辅助权重](WEIGHTS.md)。已有 950 的同格式 amax 文件时，将 `MAGI2_NVFP4_CALIB` 指向该文件，保持它在成品目录之外。复用它可跳过整个 W8A8 校准。
-- 首次采集需要 4 或 8 卡、Qwen 和 BF16 原始权重。校准过程关闭 TeaCache，用三条提示词和种子 42、202、303 执行 448×256、12.5 fps、4 秒的 16 步音视频联合去噪。按从零开始的步号 0、5、10、15 记录真实路由输入，排除 padding。跳过 VAE 解码。
-- 校准输出 72 个 FP32 张量。每层 Gate/Up 为 `[4096,512]`，Down 为 `[4096,2048]`。数据约 1.41 GiB。首次 W8A8 磁盘缓存另需约 435 GiB。主机内存足够时可设置 `export MAGI2_W8A8_CACHE=''` 关闭磁盘缓存。
+- 首次采集支持 1、2、4、8 卡，需要空闲设备、Qwen 和 BF16 原始权重。校准过程关闭 TeaCache，用三条提示词和种子 42、202、303 执行 448×256、12.5 fps、10 秒的 16 步音视频联合去噪。按从零开始的步号 0、5、10、15 记录真实路由输入，排除 padding。跳过 VAE 解码。
+- 校准输出 72 个 FP32 张量。每层 Gate/Up 为 `[4096,512]`，Down 为 `[4096,2048]`。数据约 1.41 GiB。上例启用可选的 W8A8 磁盘缓存，另需约 435 GiB。主机内存足够时可设置 `export MAGI2_W8A8_CACHE=''` 关闭磁盘缓存。
 - 成品另占约 278 GiB，含约 243 GiB 专家、34.8 GiB 其余 DiT 权重。请留出临时写入空间。已有校准文件时可用 1、2、4 或 8 卡分片转换。默认每张卡一次处理 8 个专家，显存紧张可减小 `MAGI2_NVFP4_CHUNK_EXPERTS`。
 - 转换按源文件分给多个进程，按专家头原子写入。中断后原命令重跑，核对源文件信息、配方、校准文件摘要和已完成分片的内容摘要，复用有效分片。最后写入 `nvfp4_manifest.json`。正常启动执行结构与元数据检查，不会每次读取全部权重计算摘要。
 
@@ -93,12 +93,12 @@ export MAGI2_NVFP4_DIR=/data/MAGI-2/ckpt/nvfp4
 export MAGI2_NVFP4_SOURCE=local
 bash run.sh --quant nvfp4 --check
 MAGI2_NVFP4_BACKEND=native MAGI2_ATTN=full bash run.sh --quant nvfp4 \
-  --prompt "A fox in snow." --resolution 256p --fps 12.5 --seconds 2 --seed 42
+  --prompt "A fox in snow." --resolution 256p --fps 12.5 --seconds 10 --seed 42
 ```
 
 ## 常驻服务和超分
 
-可直接选择任意一种来源启动服务。准备工作在前台执行，完成后启动后台推理。只测原片时用 `MAGI2_RESIDENT_SR=0`。集成超分依赖八卡和[超分权重](WEIGHTS.md)，使用原有固定文本条件和干净音频联合前向。
+可直接选择任意一种来源启动服务。准备工作在前台执行，完成后启动后台推理。只测原片时用 `MAGI2_RESIDENT_SR=0`。集成超分支持 1、2、4、8 卡，需要足够显存和[超分权重](WEIGHTS.md)，使用原有固定文本条件和干净音频联合前向。
 
 ```bash
 export MAGI2_QUANT=nvfp4 MAGI2_DEVICES=0,1,2,3,4,5,6,7
@@ -110,7 +110,7 @@ python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
   --fps 12.5 --seconds 10 --sparse --teacache --sr-start 75% \
   --sr-backend ltx --ltx-noise 0.909375 --ltx-steps 3
 python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
-  --fps 25 --seconds 2 --no-sparse --no-teacache --sr-backend wan21 --sr-scale 4
+  --fps 25 --seconds 10 --no-sparse --no-teacache --sr-backend wan21 --sr-scale 4
 ```
 
 客户端传入的 `--quant` 核对服务精度。切换精度需要重启服务。其余参数见[生成说明](USAGE.md)。

@@ -17,6 +17,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from .cuda_quant import grouped_linear
 from .moe_route import group_slices
+from .w8a8_recipe import CACHE_VERSION, quantize_channels
 
 
 class Weight(NamedTuple):
@@ -54,19 +55,20 @@ def _pack(weight: torch.Tensor, device: torch.device) -> Weight:
     for start in range(0, experts, batch):
         section = slice(start, start + batch)
         w = weight[section].to(device).reshape(-1, in_dim)
-        rounded, multiplier = quantize_rows(w)
+        rounded, multiplier = quantize_channels(w)
         q[section].copy_(rounded.view(-1, out_dim, in_dim).transpose(1, 2).contiguous())
         scales[section].copy_(multiplier.view(-1, out_dim))
     return Weight(q, scales)
 
 
-def _cache_key(path: str, name: str, start: int, weight: torch.Tensor, device: torch.device) -> str:
+def _cache_key(path: str, name: str, start: int, shape, dtype: torch.dtype) -> str:
     # Bind to a particular immutable source shard and expert partition. A replaced shard,
-    # another world size or another quantization layout yields a separate cache entry.
+    # another partition or quantization layout yields a separate cache entry.
+    # The universal CPU cache and both devices store the same q/scale format.
     source = Path(path).resolve()
     st = source.stat()
     fields = (
-        "rowwise127-KN-v1",
+        CACHE_VERSION,
         str(source),
         st.st_dev,
         st.st_ino,
@@ -75,9 +77,8 @@ def _cache_key(path: str, name: str, start: int, weight: torch.Tensor, device: t
         st.st_ctime_ns,
         name,
         start,
-        tuple(weight.shape),
-        str(weight.dtype),
-        device.type,
+        tuple(shape),
+        str(dtype),
     )
     return hashlib.sha256(repr(fields).encode()).hexdigest()
 
@@ -98,27 +99,49 @@ def _read_cache(file: Path, key: str, shape: torch.Size) -> Weight:
     return Weight(q, scales)
 
 
-def pack_experts(weight: torch.Tensor, device: torch.device, *, source=None) -> Weight:
-    """Without MAGI2_W8A8_CACHE, keep just this rank's INT8 data in host RAM.
+def pack_experts(
+    weight: torch.Tensor,
+    device: torch.device,
+    *,
+    source=None,
+    full_bank: tuple[int, int] | None = None,
+    cache_dir: str | Path | None = None,
+) -> Weight:
+    """Quantize only local experts or reuse a full, mmap-backed expert bank.
 
-    Set the variable to a local directory to reuse safetensors on subsequent
-    launches. This adds roughly 435 GiB of disk space for the full checkpoint.
+    source=(shard, tensor name, first global head). full_bank=(number of
+    global heads, experts per head) enables the optional, EP-independent
+    cache produced by opt/quant/w8a8_int8_dynamic_moe.py.
     """
     device = torch.device(device)
-    directory = os.getenv("MAGI2_W8A8_CACHE", "")
+    directory = os.getenv("MAGI2_W8A8_CACHE", "") if cache_dir is None else cache_dir
     if not directory or source is None:
         return _pack(weight, device)
     path, name, start = source
-    key = _cache_key(path, name, start, weight, device)
     folder = Path(directory).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
+    if full_bank is not None:
+        heads, experts = full_bank
+        first = start * experts
+        shape = (heads * experts, *weight.shape[1:])
+        end = first + len(weight)
+        if min(heads, experts) <= 0 or first < 0 or end > shape[0] or len(weight) % experts:
+            raise ValueError(f"Invalid local expert range for {name}")
+        shared_key = _cache_key(path, name, 0, shape, weight.dtype)
+        shared = folder / f"{shared_key}.safetensors"
+        if shared.exists():
+            bank = _read_cache(shared, shared_key, shape)
+            # Slices of mapped tensors are contiguous and touch only local pages.
+            return Weight(bank.q[first:end], bank.scale[first:end])
+    key = _cache_key(path, name, start, weight.shape, weight.dtype)
     target = folder / f"{key}.safetensors"
     if not target.exists():
         with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as tmp:
             staged = Path(tmp.name)
         try:
             q, scale = _pack(weight, device)
-            save_file({"q": q, "scale": scale}, str(staged), metadata={"key": key})
+            save_file({"q": q, "scale": scale}, str(staged),
+                      metadata={"key": key, "recipe": CACHE_VERSION, "tensor": name})
             os.replace(staged, target)
         finally:
             staged.unlink(missing_ok=True)

@@ -1,4 +1,4 @@
-"""Collect RedRoman SmoothQuant activation maxima on MAGI's CUDA W8A8 path.
+"""Collect RedRoman SmoothQuant activation maxima on MAGI's W8A8 path.
 
 Each EP worker records the inputs of the gate/up and down projections of
 its own heads. Only a run-specific directory name crosses the network.
@@ -51,7 +51,7 @@ def configure():
                            "MAGI2_TEACACHE_", "MAGI2_EXPERT_RESIDENT_")):
             del os.environ[key]
     os.environ.update(
-        MAGI2_QUANT="w8a8", MAGI2_W8A8="1", MAGI2_W8A8_DENSE="1",
+        MAGI2_QUANT="w8a8", MAGI2_W8A8="1", MAGI2_W8A8_DENSE="1", MAGI2_W8A8_NZ="0",
         MAGI2_DUMMY_WEIGHTS="0", MAGI2_PARTIAL_LAYERS="off",
         MAGI2_TEACACHE_THRESHOLD="0", MAGI2_TEACACHE_MAX_SKIP="0",
         MAGI2_GMM_MAX_GROUPS="256", MAGI2_MOE_ROUTE="auto", MAGI2_MOE_CHUNK="auto",
@@ -61,13 +61,17 @@ def configure():
         MAGI2_MHC="eager", MAGI2_MHC_PROJ_BF16="1", MAGI2_WARMUP="0",
         MAGI2_PARALLEL="overlap", MAGI2_PREFETCH="1", MAGI2_PREFETCH_SLOTS="2",
         MAGI2_EXPERT_RESIDENT_GIB="auto", MAGI2_PIN_EXPERTS="auto",
-        MAGI2_HBM_RESERVE_GIB="18", MAGI2_TEXT_MODE="pp_w8a8",
+        MAGI2_HBM_RESERVE_GIB=os.getenv("MAGI2_HBM_RESERVE_GIB") or "auto", MAGI2_TEXT_MODE="pp_w8a8",
     )
 
 
 def _accumulate(dst, rows, counts, padding):
     if rows.ndim != 2 or rows.size(1) != dst.size(1) or counts.shape != (len(dst),):
         raise ValueError(f"Activation or expert shape mismatch {rows.shape}, {counts.shape}, {dst.shape}")
+    if rows.device.type == "npu":
+        # Keep this offline observer independent of segment_reduce support
+        # on CPU, leaving the original activations and NPU matmuls unchanged.
+        rows, counts, padding = rows.cpu(), counts.cpu(), padding.cpu()
     magnitudes = rows.abs()
     if padding.numel():
         magnitudes.index_fill_(0, padding, 0)
@@ -81,6 +85,8 @@ class Collector:
     """Observe real routed rows. Validate each head and step independently."""
 
     def __init__(self, model, steps, device):
+        if torch.device(device).type == "npu":
+            device = "cpu"
         self.model = model
         self.steps = set(steps)
         self.keys = {}
@@ -236,7 +242,7 @@ def main():
     parser.add_argument("--steps", default=",".join(map(str, SAMPLE_STEPS)),
                         help="Comma-separated, zero-based denoise steps")
     parser.add_argument("--resolution", default="448x256")
-    parser.add_argument("--seconds", type=float, default=4.)
+    parser.add_argument("--seconds", type=float, default=10.)
     parser.add_argument("--fps", type=float, choices=(12.5, 25.), default=12.5)
     args = parser.parse_args()
     configure()
@@ -259,8 +265,10 @@ def main():
     rank, world = parallel.rank(), parallel.world_size()
     output = args.output.expanduser().resolve()
     try:
-        if world not in (4, 8):
-            raise ValueError("W8A8 calibration requires 4 or 8 CUDA ranks")
+        if world not in (1, 2, 4, 8):
+            raise ValueError("W8A8 calibration requires 1, 2, 4 or 8 ranks")
+        if world < 4:
+            os.environ["MAGI2_TEXT_MODE"] = "stream"
         output.parent.mkdir(parents=True, exist_ok=True)
         start = time.perf_counter()
         pipeline = Magi2Pipeline(cfg, device, calibration=True)
@@ -279,7 +287,7 @@ def main():
         save_rank(collector.tensors, directory, rank, world)
         parallel.barrier()
         if rank == 0:
-            metadata = dict(source="MAGI-2 CUDA W8A8", steps=args.steps, prompts=str(len(prompts)),
+            metadata = dict(source=f"MAGI-2 {device.type.upper()} W8A8", steps=args.steps, prompts=str(len(prompts)),
                             fps=str(args.fps), seconds=str(args.seconds), resolution=args.resolution)
             coverage = merge(directory, world, output, metadata)
             for i in range(world):

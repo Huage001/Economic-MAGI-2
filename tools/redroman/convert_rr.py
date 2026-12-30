@@ -15,7 +15,7 @@ from magi2_int4.audit import audit
 from magi2_int4.quant import quantize_bank, shapes
 
 HERE = Path(__file__).resolve().parent
-SRC = Path(os.environ["MAGI2_CKPT_ROOT"]) / "base"
+SRC = Path(os.getenv("MAGI2_BF16_DIR") or Path(os.environ["MAGI2_CKPT_ROOT"]) / "base")
 DEST = Path(os.environ.get("MAGI2_RR_DIR", HERE / "base"))
 LIB = HERE / "pack64.so"
 
@@ -72,6 +72,9 @@ def check(fn):
 if __name__ == "__main__":
     start = time.monotonic()
     calibration = os.getenv("RR_CALIBRATION") or None
+    device = os.getenv("RR_DEVICE", "cpu") if calibration else "cpu"
+    if device.startswith("npu"):
+        import torch_npu  # noqa: F401  # register the device with PyTorch
     if (
         DEST.resolve() == SRC.resolve()
         or SRC.resolve() in DEST.resolve().parents
@@ -80,10 +83,15 @@ if __name__ == "__main__":
         raise ValueError("use separate, non-nested source and destination directories")
     if (DEST / cv.MANIFEST).exists():
         spec = json.loads((DEST / "conversion.json").read_text())
-        if spec["source"] != str(SRC.resolve()) or spec.get("calibration", [None])[
-            0
-        ] != (str(Path(calibration).resolve()) if calibration else None):
+        if bool(spec.get("mse_fit")) != bool(calibration):
+            raise ValueError("another conversion recipe already exists here")
+        if spec["source"] != str(SRC.resolve()):
             raise ValueError("another conversion already exists here")
+        if calibration:
+            path = Path(calibration).resolve()
+            stat = path.stat()
+            if spec.get("calibration") != [str(path), stat.st_size, stat.st_mtime_ns]:
+                raise ValueError("calibration changed, use a new output directory")
     else:
         if not calibration and LIB.exists() and os.getenv("RR_FAST", "1") == "1":
             cv.quantize_bank = optimized()
@@ -91,9 +99,10 @@ if __name__ == "__main__":
         cv.convert(
             SRC,
             DEST,
-            device="cpu",
+            device=device,
             rank=0,
-            batch=64,
+            batch=256 if calibration else 64,
+            mse_fit=bool(calibration),
             calibration=calibration,
             resume=True,
         )

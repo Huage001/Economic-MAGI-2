@@ -44,6 +44,8 @@ class Launch(unittest.TestCase):
                 self.assertIn(f"SP{ws} EP{ws} 36 MoE layers", out.getvalue())
                 self.assertIn(f"engine=cuda_stream text={text}", out.getvalue())
                 self.assertIn(f"({576 // ws} heads)", out.getvalue())
+                self.assertIn("smooth=True inv=gate_up+down", out.getvalue())
+                self.assertIn(f"local experts={410.5 * (576 // ws) / 1024:.3f} GiB", out.getvalue())
                 self.assertIn(f"reserve={reserve} GiB", out.getvalue())
 
     def test_explicit_settings_and_invalid_layouts(self):

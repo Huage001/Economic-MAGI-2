@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, ExitStack
+from time import perf_counter
 
 from fixed_sr import CONTEXT, PROMPT as SR_PROMPT, TAG, validate
 from models import BASE, ROOT, LTX, locate, uni_args, ltx_args
@@ -79,7 +80,7 @@ def arguments():
     resolutions = {"896x512": "540p", "448x256": "256p", "1280x720": "720p"}
     p.add_argument("--size", default="896x512", help="MAGI source WIDTHxHEIGHT, both multiples of 16")
     p.add_argument("--fps", type=float, choices=(12.5, 25), default=12.5, help="MAGI input rate")
-    p.add_argument("--seconds", type=float, default=2.0)
+    p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--prompt", default=PROMPT)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--job", type=Path, default=Path("output/magi-ltx"))
@@ -93,15 +94,15 @@ def arguments():
         "--workers",
         type=int,
         default=int(os.getenv("SR_WORKERS", "1")),
-        help="Number of GPUs for parallel map/refine (1=single --gpu, 4 or 8=distributed NCCL SP)",
+        help="GPU count for standalone Wan, LTX or the active MAGI service (1/2/4/8)",
     )
     p.add_argument("--backend", choices=("ltx", "wan21"), default="ltx")
     p.add_argument("--scale", choices=(2, 4), type=int, default=2)
     add_ltx_options(p)
     args = p.parse_args()
     args.schedule = check_ltx_options(p, args)
-    if args.workers < 1:
-        p.error("--workers must be positive")
+    if args.workers not in (1, 2, 4, 8):
+        p.error("--workers must be 1, 2, 4 or 8")
     if args.backend == "ltx" and args.scale != 2:
         p.error("LTX supports x2 only")
     if args.backend == "wan21" and args.task not in ("post", "plan"):
@@ -122,13 +123,21 @@ def preflight(phases, context):
         if result.returncode:
             failed.append("MAGI-2 checkpoint")
     files = []
-    if "map" in phases:
+    if "map" in phases or "wan21" in phases:
         uni = uni_args()
-        files.extend(uni[k] for k in ("wan_vae", "anchor_vae", "ltx_vae"))
+        files.extend(uni[k] for k in ("wan_vae", "anchor_vae"))
+        if "map" in phases:
+            files.append(uni["ltx_vae"])
         for e in json.loads((BASE / "manifest.json").read_text()):
+            if "map" not in phases and "ltx" in e["path"]:
+                continue
             f = uni["weights"] / e["path"]
             if not f.is_file() or f.stat().st_size != e["size"]:
                 failed.append(str(f))
+    if "wan21" in phases:
+        from flash_backend import WEIGHTS, available
+        if not available():
+            failed.append(f"Wan2.1 FlashVSR weights in {WEIGHTS}")
     if "refine" in phases:
         context = validate(context or CONTEXT)
         files.append(context)
@@ -201,7 +210,8 @@ def map_video(job, device):
 
     tensors, meta, geo = read(job / SOURCE, "wan")
     torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))
-    z = convert(tensors["video"], **uni_args(), device=device).cpu()
+    z = convert(tensors["video"], **uni_args(), device=device,
+                max_wan_tokens=int(os.getenv("UNI_MAX_WAN_TOKENS", "7"))).cpu()
     if list(z.shape) != geo["ltx"]:
         raise ValueError("Unexpected temporal or spatial compression")
     write(job / MAPPED, {"video": z, "waveform": tensors["waveform"]}, dict(meta, space="ltx"))
@@ -336,6 +346,7 @@ def mux(job, frames, pcm, geo, *, streaming=False, output_name=OUTPUT):
 
 
 def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
+    started = perf_counter()
     import torch
     from inference.pipeline.sr_bundle import ltx_schedule, read
     from ltx_stage import refine, enable_eager_compat
@@ -343,6 +354,7 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
     schedule = ltx_schedule(ltx_noise, ltx_steps)
     enable_eager_compat()
     from ltx_int8 import make_stage
+    os.environ["LTX_PARALLEL"] = "sp"  # Single-device cold postprocessing.
 
     torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))
     tensors, meta, geo = read(job / MAPPED, "ltx")
@@ -369,7 +381,9 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
     )
     if digest() != before:
         raise RuntimeError("Source audio changed unexpectedly")
+    mux_start = perf_counter()
     mux(job, frames, pcm, geo)
+    end = perf_counter()
     result = dict(
         **geo,
         **schedule,
@@ -379,10 +393,54 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
         audio_noise=0,
         audio_update=False,
         audio_forward=bool(schedule["ltx_steps"]),
+        sp_ranks=1,
+        tp_ranks=1,
+        block_sparse_keep=float(os.getenv("LTX_BLOCK_KEEP", "0.20")) if os.getenv("LTX_BLOCK_SPARSE", "1") != "0" else 1.0,
         spatial_factor=2,
+        mux_s=round(end - mux_start, 2),
+        total_refine_s=round(end - started, 2),
     )
     (job / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+def worker_cards(args):
+    if args.workers == 1 and args.gpu is not None:
+        return [str(args.gpu)]
+    visible = _visible_devices() or [str(i) for i in range(args.workers)]
+    cards = visible[:args.workers]
+    if len(set(cards)) != args.workers:
+        raise SystemExit("Insufficient distinct visible GPUs for the requested worker count")
+    return cards
+
+
+def run_workers(args, phase):
+    cards = worker_cards(args)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(cards))
+    if phase == "refine" and "int8-convrot" in str(locate("transformer")):
+        # Match the resident path's full-width quantizer and RMSNorm.
+        env.setdefault("LTX_PARALLEL", "tp")
+        env.setdefault("LTX_TP_ROW", "exchange")
+        env.setdefault("LTX_TP_NORM", "exchange")
+        env.setdefault("LTX_TP_PREFETCH", "1")
+    scripts = {"wan21": "wan21_cli.py", "map": "uni_sp.py", "refine": "ltx_sp_cli.py"}
+    cmd = [
+        sys.executable, "-m", "torch.distributed.run",
+        "--standalone", f"--nproc_per_node={args.workers}",
+        str(BASE / scripts[phase]), str(args.job),
+    ]
+    if phase == "refine":
+        if args.context:
+            cmd.append(str(args.context))
+        cmd.extend(ltx_flags(args))
+    if phase == "wan21":
+        cmd.extend(["--scale", str(args.scale)])
+    with ExitStack() as stack:
+        for card in sorted(cards):
+            stack.enter_context(reserve_card(card))
+        rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
+    if rc:
+        raise SystemExit(rc)
 
 
 def main():
@@ -419,7 +477,16 @@ def main():
                    ltx_noise=args.ltx_noise, ltx_steps=args.ltx_steps)
             return
     if args.backend == "wan21":
-        raise SystemExit("Wan2.1 requires the integrated eight-rank MAGI service")
+        if args.map_cpu:
+            raise SystemExit("The Wan2.1 grid uses a GPU mapper per worker")
+        with (job / ".run.lock").open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in wan_outputs(args.scale):
+                if (job / name).exists():
+                    raise FileExistsError(job / name)
+            preflight(("wan21",), None)
+            run_workers(args, "wan21")
+        return
     preflight(phases, args.context)
     if task == "check":
         return
@@ -463,28 +530,7 @@ def main():
         elif task == "map" and args.map_cpu:
             map_video(job, "cpu")
         elif args.workers > 1:
-            env = dict(os.environ)
-            visible = _visible_devices() or [str(i) for i in range(args.workers)]
-            script = str(BASE / ("uni_sp.py" if task == "map" else "ltx_sp_cli.py"))
-            cmd = [
-                sys.executable, "-m", "torch.distributed.run",
-                "--standalone", f"--nproc_per_node={args.workers}",
-                script, str(job),
-            ]
-            if task == "refine":
-                if args.context:
-                    cmd.append(str(args.context))
-                cmd.extend(ltx_flags(args))
-            cards = visible[:args.workers]
-            env["CUDA_VISIBLE_DEVICES"] = ",".join(cards)
-            if len(set(cards)) != args.workers:
-                raise SystemExit("Insufficient distinct visible GPUs for the requested worker count")
-            with ExitStack() as stack:
-                for card in sorted(cards):
-                    stack.enter_context(reserve_card(card))
-                rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
-            if rc:
-                raise SystemExit(rc)
+            run_workers(args, task)
         else:
             with reserve(args.gpu) as device:
                 if task == "map":

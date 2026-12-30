@@ -1,4 +1,4 @@
-"""One eight-rank NCCL pool. Keep LTX packed and lend MAGI expert memory to SR."""
+"""One NCCL pool. Keep LTX packed and lend MAGI expert memory to SR."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -30,8 +30,8 @@ class IntegratedSR:
         self.device = pipeline.device
         self.rank = dist.get_rank()
         self.ws = dist.get_world_size()
-        if self.ws != 8 or os.environ.get("LTX_PARALLEL") != "tp":
-            raise RuntimeError("Integrated SR requires TP8")
+        if self.ws not in (1, 2, 4, 8) or os.environ.get("LTX_PARALLEL") != "tp":
+            raise RuntimeError("Integrated SR requires LTX_PARALLEL=tp and 1, 2, 4 or 8 workers")
         preflight(("map", "refine"), validate(CONTEXT))
         if not locate_temporal_upscaler():
             raise RuntimeError("A temporal x2 upscaler is required")
@@ -68,7 +68,7 @@ class IntegratedSR:
         old_threads = torch.get_num_threads()
         try:
             prepare_runtime()
-            if os.getenv("LTX_TP_CHECK") == "1":
+            if self.ws > 1 and os.getenv("LTX_TP_CHECK") == "1":
                 from test_tp_linear import real_layers, compare
                 with torch.random.fork_rng(devices=[self.device.index], device_type="cuda"):
                     torch.manual_seed(42)
@@ -103,7 +103,7 @@ class IntegratedSR:
         self.startup = round(time.perf_counter()-start, 3)
         self.release_cache()
         if not self.rank:
-            print(f"[SR8] resident in {self.startup}s: {self.hot.stats()}", flush=True)
+            print(f"[SR{self.ws}] resident in {self.startup}s: {self.hot.stats()}", flush=True)
 
     @staticmethod
     def synthetic_warmup(job):
@@ -162,7 +162,7 @@ class IntegratedSR:
             free = self.int4.lend(target, self.release_cache)
             self.offloaded = len(self.parked)
             if not self.rank:
-                print(f"[SR8] INT4 heads on CPU={self.offloaded} free={free:.2f} GiB", flush=True)
+                print(f"[SR{self.ws}] INT4 heads on CPU={self.offloaded} free={free:.2f} GiB", flush=True)
             return free
         pool = self.pipeline.model._expert_pool
         if not isinstance(pool, ExpertPool) or pool.pending:
@@ -183,7 +183,7 @@ class IntegratedSR:
                 del pool.resident[key]
             free = self.release_cache()
         if not self.rank:
-            print(f"[SR8] MAGI heads offloaded={len(self.parked)} free={before:.2f}->{free:.2f} GiB", flush=True)
+            print(f"[SR{self.ws}] MAGI heads offloaded={len(self.parked)} free={before:.2f}->{free:.2f} GiB", flush=True)
         self.offloaded = len(self.parked)
         return free
 
@@ -196,7 +196,7 @@ class IntegratedSR:
             restored = self.int4.restore(target, self.release_cache)
             self._int4_restore_pending = False
             if not self.rank:
-                print(f"[SR8] INT4 restored {restored} heads in {time.perf_counter()-start:.3f}s, "
+                print(f"[SR{self.ws}] INT4 restored {restored} heads in {time.perf_counter()-start:.3f}s, "
                       f"resident={len(self.int4.resident)}, streaming={len(self.parked)}", flush=True)
             return restored
         if not self.parked:
@@ -218,7 +218,7 @@ class IntegratedSR:
         torch.cuda.synchronize(self.device)
         elapsed = time.perf_counter() - start
         if not self.rank:
-            print(f"[SR8] MAGI restored {can_restore} heads in {elapsed:.3f}s, "
+            print(f"[SR{self.ws}] MAGI restored {can_restore} heads in {elapsed:.3f}s, "
                   f"stream additional={count-can_restore}", flush=True)
         return can_restore
 
@@ -259,7 +259,7 @@ class IntegratedSR:
                                       restore_by_rank_s=[round(r[1],3) for r in reports],
                                       mux_and_restore_s=round(elapsed,3),
                                       after_mux_s=round(max(0.0,elapsed-mux_s),3))
-            print(f"[SR8] overlap {self.restore_stats}", flush=True)
+            print(f"[SR{self.ws}] overlap {self.restore_stats}", flush=True)
         return mux_s
 
     def render(self, job, *, ltx_noise=None, ltx_steps=None):
@@ -324,7 +324,7 @@ class IntegratedSR:
                                  handoff_s=round(t0-start,3), map_s=round(t1-t0,3),
                                  refine_s=result["total_refine_s"], mux_s=result["mux_s"],
                                  min_free_gib=round(minimum,2), max_peak_mib=max(s["peak_mib"] for s in metrics))
-                print(f"[SR8] {self.last}",flush=True)
+                print(f"[SR{self.ws}] {self.last}",flush=True)
                 return dict(**self.last, hbm=metrics)
             return {}
         finally:
@@ -334,7 +334,7 @@ class IntegratedSR:
                 try:
                     self.before_generate()
                 except Exception as exc:
-                    print(f"[SR8] rank {self.rank} INT4 restore deferred: {exc}", flush=True)
+                    print(f"[SR{self.ws}] rank {self.rank} INT4 restore deferred: {exc}", flush=True)
             self.mode = "ready"
             torch.set_num_threads(threads)
 

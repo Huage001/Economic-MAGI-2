@@ -203,6 +203,32 @@ class GenerateTests(unittest.TestCase):
                     self.assertEqual(self.client.request.call_args.args[:2], ("GET", "/health"))
         self.run.assert_not_called()
 
+    def test_export_latent_only(self):
+        args = ("--export-latent", "--sr-start", "75%")
+        payload, geo = self.offline(*args)
+        self.assertTrue(payload["enable_sr"])
+        self.assertEqual(geo["base_steps"], 12)
+        self.assertEqual(geo["output"], [896, 512])
+        self.assertIsNone(geo["sr_backend"])
+        for flags in (("--sr",), ("--no-sr",), ("--sr-backend", "wan21"), ("--ltx-steps", "2")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                generate.arguments(self.args + list(args + flags))
+        self.queue(response({**self.health, "world_size": 1, "sr_start": True, "sr_backends": []}),
+                   response({**self.reply, "wan_path": str(self.job / "sample_000.wan.safetensors")}))
+        result = self.invoke(*args)
+        self.assertNotIn("post", result)
+        self.assertEqual(result["generation"]["wan_path"], str(self.job / "sample_000.wan.safetensors"))
+        self.run.assert_not_called()
+
+    def test_sr_uses_active_world_size(self):
+        for size in (1, 2, 4, 8):
+            with self.subTest(size=size):
+                self.queue(response({**self.health, "world_size": size}), response(self.reply))
+                self.run.return_value = Mock(returncode=0, stdout='{"ok":true}')
+                with patch.object(Path, "is_file", return_value=True), patch.object(Path, "stat", return_value=Mock(st_size=512)):
+                    self.invoke("--sr")
+                self.assertEqual(self.run.call_args.args[0][-2:], ["--workers", str(size)])
+
     def test_only_explicit_ltx_controls_reach_postprocess(self):
         base = ["bash", "sr/run_sr.sh", "post", "--job", str(self.job), "--workers", "8"]
         health = {**self.health, "ltx_controls": {"noise": True, "steps": True}, "sr_start": True}

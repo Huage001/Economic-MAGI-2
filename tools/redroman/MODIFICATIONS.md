@@ -20,3 +20,9 @@ conversion is direct rank-0 quantization, with no learned calibration or rotatio
 The current reference checkpoint has no input transforms. The model changes
 described above the CPU conversion section refer to the upstream project.
 The CUDA runtime uses W4A16 grouped matmul with a PyTorch fallback.
+## Calibrated G64 option
+
+The optional calibrated conversion uses per-expert input maxima for both
+projections and a four-start least-squares signed INT4 fit. It retains the
+RedRoman packing order and stores BF16 reciprocal smoothing factors with the
+weights. See [CALIBRATION.md](CALIBRATION.md) in the source tree for details.

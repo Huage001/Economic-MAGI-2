@@ -198,9 +198,14 @@ class StageTests(unittest.TestCase):
         self.assertTrue(torch.equal(pcm, original))
 
     def test_distributed_hot_schedule_switch(self):
+        for ws in (1, 2, 4, 8):
+            with self.subTest(world_size=ws):
+                self._hot_schedule(ws)
+
+    def _hot_schedule(self, ws):
         # Run the primary and peer paths in sequence using the same broadcast payloads.
-        packets = []
-        stub = self.stub
+        peers = [[] for _ in range(ws)]
+        stub = Stub()
 
         class Cache(HotModels):
             def prepare(self, api, *args):
@@ -214,18 +219,19 @@ class StageTests(unittest.TestCase):
         original = pcm.clone()
         z = torch.full((1, 128, 2, 1, 1), 0.25)
         opts = KW | dict(device=torch.device("cpu"), stage_factory=stub.stage)
-        for rank in (0, 1):
+        for rank in range(ws):
             hot = Cache()
             hot.get("video_decoder", lambda: NS(decode_video=stub.decode))
 
             def broadcast(buf, src):
                 self.assertEqual(src, 0)
                 if not rank:
-                    packets.append(buf.clone() if torch.is_tensor(buf) else list(buf))
+                    for packets in peers[1:]:
+                        packets.append(buf.clone() if torch.is_tensor(buf) else list(buf))
                 else:
-                    buf[:] = packets.pop(0)
+                    buf[:] = peers[rank].pop(0)
 
-            group = NS(get_rank=lambda: rank, get_world_size=lambda: 2, barrier=lambda: None,
+            group = NS(get_rank=lambda: rank, get_world_size=lambda: ws, barrier=lambda: None,
                        broadcast=broadcast, broadcast_object_list=broadcast)
             with (
                 patch.object(ltx_sp, "dist", group),
@@ -251,10 +257,10 @@ class StageTests(unittest.TestCase):
                         self.assertTrue(result.eq(64).all())
             self.assertEqual(hot.stats()["loads"], {"video_decoder": 1, "context": 1, "dit": 1})
             self.assertEqual(hot.stats()["hits"]["dit"], 2)
-        self.assertFalse(packets)
+        self.assertFalse(any(peers))
         self.assertEqual(stub.prompts, ["snow"])
         self.assertEqual(len(stub.samples), 3)
-        self.assertEqual(len(stub.forwards), 16)
+        self.assertEqual(len(stub.forwards), 8 * ws)
         self.assertTrue(all(a.eq(0.125).all() for a in stub.forwards))
         self.assertTrue(torch.equal(pcm, original))
 

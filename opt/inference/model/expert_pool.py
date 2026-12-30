@@ -16,6 +16,23 @@ from .w8a8_moe import Weight, stage_head
 GIB = 1 << 30
 
 
+def reserve_gib(local_heads: int) -> float:
+    """Activation/workspace allowance before admitting more INT8 expert heads.
+
+    For the same clip, each SP rank owns more rows at lower world sizes.
+    A single 720p/10s/12.5fps BF16 residual is about 5.3 GiB at SP1.
+    Use the actual local layout so direct Python callers get the same policy.
+    """
+    setting = os.getenv("MAGI2_HBM_RESERVE_GIB", "auto").strip().lower()
+    if setting not in ("", "auto"):
+        return float(setting)
+    if local_heads <= 2:
+        return 15.5
+    if local_heads <= 4:
+        return 18.0
+    return 24.0 if local_heads <= 8 else 44.0
+
+
 def limits(n, per_head, free, resident, reserve, prefetch, max_slots=None):
     if not (math.isfinite(resident) and math.isfinite(reserve) and resident >= 0 and reserve >= 0):
         raise ValueError("Invalid expert memory budget")
@@ -28,7 +45,9 @@ def limits(n, per_head, free, resident, reserve, prefetch, max_slots=None):
     slots = min(max_slots, n) if prefetch and usable >= 2 else 0
     if slots and usable < slots:
         slots = usable
-    keep = min(target, max(0, usable - max(1, slots))) if slots else min(target, usable)
+    # Even synchronous staging needs room for one transient head when there
+    # are no prefetch slots. Keep that head outside the resident budget.
+    keep = min(target, max(0, usable - max(1, slots)))
     return keep, min(slots, n - keep)
 
 
@@ -99,8 +118,7 @@ class ExpertPool:
         modules = [layer.mlp.moe_mlp for layer in model.block.layers if hasattr(layer.mlp, "moe_mlp")]
         if not modules or any(not hasattr(m, "W_gate_up") or m.W_gate_up.dtype != torch.int8 for m in modules):
             return False
-        default_res = "11" if modules[0].local_heads <= 2 else "18"
-        reserve = float(os.getenv("MAGI2_HBM_RESERVE_GIB", default_res))
+        reserve = reserve_gib(modules[0].local_heads)
         if res_env == "auto":
             free, _ = torch.cuda.mem_get_info(device)
             resident = max(0.0, free / GIB - reserve)

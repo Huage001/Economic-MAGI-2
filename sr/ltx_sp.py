@@ -202,7 +202,7 @@ def refine_distributed(
     dtype: torch.dtype = torch.bfloat16,
     hot=None,
 ) -> torch.Tensor | None:
-    """Run LTX-2.5 spatial x2 + 8-card SP 22B W8A8 DiT + distributed VideoDecoder.
+    """Run LTX-2.5 spatial x2 + distributed 22B W8A8 DiT + distributed VideoDecoder.
 
     Pass one ltx_hot.HotModels per rank to reuse weights across serial jobs.
     Returns CPU uint8 [frames, H*2, W*2, 3] on rank 0, None on other ranks.
@@ -215,8 +215,8 @@ def refine_distributed(
     api = _api()
     schedule = _sigma_schedule(api.sigmas if sigmas is None else sigmas)
     steps = len(schedule) - 1
-    if mode not in ("TP", "SP") or (steps and mode == "TP" and (stage_factory is None or ws <= 1)):
-        raise ValueError("TP needs the multi-rank ConvRot stage")
+    if mode not in ("TP", "SP") or (steps and mode == "TP" and stage_factory is None):
+        raise ValueError("TP needs the ConvRot stage")
 
     paths = api.ModelPaths.from_split(
         transformer_path=str(transformer_path),

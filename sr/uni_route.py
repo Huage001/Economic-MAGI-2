@@ -38,7 +38,7 @@ def _pt(path):
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
-def _plugins(fm, weights):
+def _plugins(fm, weights, *, wan_only=False):
     """Follow scripts/train_fm_gate.py, keep the Wan22 encoder and LTX23 decoder."""
     shared = _pt(weights / "substrate/fm_backbone_ema.pt")
     cfg = shared["config"]
@@ -113,6 +113,8 @@ def _plugins(fm, weights):
         return plugin.eval().requires_grad_(False), fm.merge_lora_module(half)
 
     src, enc = direction("wan22", "enc")
+    if wan_only:
+        return src, enc, None, None
     dst, dec = direction("ltx23", "dec")
     return src, enc, dst, dec
 

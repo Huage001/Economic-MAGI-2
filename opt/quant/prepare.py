@@ -85,9 +85,6 @@ def _convert(dest):
         if calib.is_relative_to(dest):
             raise ValueError("Keep MAGI2_NVFP4_CALIB outside MAGI2_NVFP4_DIR")
         if not calib.is_file():
-            if world not in (4,8):
-                raise ValueError("Fresh W8A8 calibration requires 4 or 8 GPUs. For 1/2 GPUs supply "
-                                 "MAGI2_NVFP4_CALIB or a converted checkpoint")
             print(f"[NVFP4] Collecting multi-step activation maxima at {calib}",flush=True)
             subprocess.run(["bash","opt/quant/calibrate.sh","--source",str(source),"--output",str(calib)],
                            cwd=HOME,env=env,check=True)

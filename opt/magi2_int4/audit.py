@@ -17,6 +17,36 @@ def require(cond, message):
         raise ValueError(message)
 
 
+def _verify_hashes(root, required, workers):
+    """Accept the flat G64 ledger and the older size + digest records."""
+    ledger = json.loads(confined(root, "SHA256.json").read_text())
+    require(isinstance(ledger, dict), "invalid SHA256.json")
+    checks = ledger.get("files", ledger)
+    require(isinstance(checks, dict), "invalid SHA256.json files")
+    missing = required.difference(checks)
+    if missing:
+        raise ValueError(f"missing digests for {len(missing)} files, first: {min(missing)}")
+
+    def checksum(item):
+        filename, record = item
+        path = confined(root, filename)
+        if isinstance(record, dict):
+            size = record.get("bytes")
+            require(type(size) is int and path.stat().st_size == size, filename + " size mismatch")
+            record = record.get("sha256")
+        require(isinstance(record, str) and len(record) == 64
+                and all(c in "0123456789abcdefABCDEF" for c in record), filename + " invalid digest")
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(8 << 20), b""):
+                digest.update(block)
+        require(digest.hexdigest() == record.lower(), filename + " digest mismatch")
+
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(checksum, checks.items()))
+    return len(checks)
+
+
 def audit(root, verify_hashes=False, workers=4):
     root=Path(root).resolve()
     def read(name):
@@ -75,19 +105,8 @@ def audit(root, verify_hashes=False, workers=4):
     total+=sum(confined(root,n).stat().st_size for n in transforms)
     verified=0
     if verify_hashes:
-        checks=read("SHA256.json")["files"]
-        require((set(packed)|set(files)|set(transforms)|{AUDIO,MANIFEST,INDEX})<=set(checks),"missing digests")
-        def checksum(item):
-            filename,record=item
-            path=confined(root,filename)
-            require(path.stat().st_size==record["bytes"],filename+" size mismatch")
-            h=hashlib.sha256()
-            with path.open("rb") as f:
-                for data in iter(lambda:f.read(8<<20),b""):
-                    h.update(data)
-            require(h.hexdigest()==record["sha256"],filename+" digest mismatch")
-        with ThreadPoolExecutor(workers) as pool:
-            verified=len(list(pool.map(checksum,checks.items())))
+        required = set(packed) | set(files) | set(transforms) | {AUDIO, MANIFEST, INDEX}
+        verified = _verify_hashes(root, required, workers)
     return dict(format=FORMAT,layers=36,experts=36*4096,matrices=len(expected),expert_shards=len(packed),
                 dense_tensors=len(dense),transforms=len(transforms),weights_bytes=total,verified_digests=verified)
 

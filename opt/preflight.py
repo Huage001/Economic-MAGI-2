@@ -75,11 +75,12 @@ def main():
         if os.getenv("MAGI2_QUANT") == "nvfp4":
             check(Path(os.getenv("MAGI2_NVFP4_DIR", Path(ckpt_root()) / "nvfp4")))
             return
-        root = Path(os.getenv("MAGI2_RR_DIR", Path(ckpt_root()) / "int4"))
-        if not os.getenv("MAGI2_RR_DIR") and not root.is_dir():
-            sibling = Path(os.getenv("MAGI2_ASSETS", HOME)).parent / "MAGI-2-INT4-RedRoman" / "base"
-            if (sibling / "magi2_int4.json").is_file():
-                root = sibling
+        base = Path(ckpt_root())
+        parent = Path(os.getenv("MAGI2_ASSETS", HOME)).parent
+        choices = (base / "int4-g64", parent / "MAGI-2-INT4-G64-calibrated-20261230/base",
+                   parent / "MAGI-2-INT4-G64/base", base / "int4", parent / "MAGI-2-INT4-RedRoman/base")
+        root = Path(os.getenv("MAGI2_RR_DIR") or next(
+            (p for p in choices if (p / "magi2_int4.json").is_file()), choices[0]))
         check(root)
         return
 
@@ -89,7 +90,11 @@ def main():
     cfg = load_config(OPT / "configs/magi2.json")
     arch, ec = cfg.arch_config, cfg.evaluation_config
     assert Path(pipeline.__file__).resolve().parents[2] == OPT
-    assert arch.num_heads_kv % 8 == arch.num_heads_q % 8 == arch.moe_config.num_heads % 8 == 0
+    devices = (os.getenv("MAGI2_DEVICES") or os.getenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")).split(",")
+    world = len(devices)
+    if world not in (1, 2, 4, 8) or len(set(devices)) != world or not all(devices):
+        raise ValueError("Expected 1, 2, 4 or 8 distinct GPUs")
+    assert arch.num_heads_kv % world == arch.num_heads_q % world == arch.moe_config.num_heads % world == 0
     assert arch.num_layers == 40 and ec.num_inference_steps == 16
     assert pipeline.latent_lengths(2.0, 12.5, ec.vae_stride[0]) == (7, 87)
     assert version("transformers") == TRANSFORMERS_VERSION
@@ -111,7 +116,7 @@ def main():
         else:
             dense += x.nbytes
     print(
-        f"W8A8 parameter estimate per rank: {dense / 2**30:.2f} GiB device, {host / 8 / 2**30:.2f} GiB host experts, excludes workspaces and auxiliary models"
+        f"W8A8 parameter estimate per rank: {dense / 2**30:.2f} GiB device, {host / world / 2**30:.2f} GiB host experts, excludes workspaces and auxiliary models"
     )
     txt = Qwen3_5Config.from_pretrained(ec.txt_model_path, local_files_only=True)
     assert txt.text_config.hidden_size == arch.text_in_channels and txt.text_config.num_hidden_layers == 64

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# W8A8 uses 4/8 GPUs. RedRoman INT4 and NVFP4 use 1/2/4/8 GPUs. Resident SR uses 8.
+# W8A8, RedRoman INT4, NVFP4 and optional resident SR use 1/2/4/8 GPUs.
 # Usage:
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
 #   MAGI2_DEVICES=3,4,5,6 bash opt/serve_magi2.sh start           # 4 cards (leaves GPUs 0,1,2,7 free e.g. for LTX-2.5 SR)
@@ -13,6 +13,8 @@ source opt/int4_env.sh
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_DEVICES="${MAGI2_DEVICES:-${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}}"
 export CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES"
+IFS="," read -r -a dev_ids <<< "$MAGI2_DEVICES"
+NPROC="${#dev_ids[@]}"
 export MAGI2_API_HOST="${MAGI2_API_HOST:-127.0.0.1}"
 export MAGI2_API_PORT="${MAGI2_API_PORT:-8088}"
 export MAGI2_API_OUT="${MAGI2_API_OUT:-$MAGI2_HOME/output/api_videos}"
@@ -30,7 +32,7 @@ export MAGI2_TEACACHE_THRESHOLD="${MAGI2_TEACACHE_THRESHOLD:-0.25}"
 export MAGI2_TEACACHE_MAX_SKIP="${MAGI2_TEACACHE_MAX_SKIP:-1}"
 export MAGI2_W8A8="${MAGI2_W8A8:-1}"
 export MAGI2_W8A8_DENSE="${MAGI2_W8A8_DENSE:-1}"
-export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE-$MAGI2_HOME/.cache/w8a8-cuda}"
+export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE:-}"
 export MAGI2_BF16_RMSNORM="${MAGI2_BF16_RMSNORM:-1}"
 export MAGI2_MHC_PROJ_BF16="${MAGI2_MHC_PROJ_BF16:-1}"
 export MAGI2_MHC_MIX_CUDA="${MAGI2_MHC_MIX_CUDA:-1}"
@@ -47,11 +49,13 @@ export MAGI2_PREFETCH_SLOTS="${MAGI2_PREFETCH_SLOTS:-2}"
 export MAGI2_PIN_EXPERTS="${MAGI2_PIN_EXPERTS:-auto}"
 export MAGI2_EXPERT_RESIDENT_GIB="${MAGI2_EXPERT_RESIDENT_GIB:-auto}"
 export MAGI2_EXPERT_RESIDENT_LAYOUT="${MAGI2_EXPERT_RESIDENT_LAYOUT:-interleave}"
-if [[ -z "${MAGI2_HBM_RESERVE_GIB:-}" ]]; then
-    if [[ "$(tr -cd "," <<<"$MAGI2_DEVICES" | wc -c)" -ge 7 ]]; then export MAGI2_HBM_RESERVE_GIB=15.5; else export MAGI2_HBM_RESERVE_GIB=18; fi
-fi
+export MAGI2_HBM_RESERVE_GIB="${MAGI2_HBM_RESERVE_GIB:-auto}"
 export MAGI2_OFFLOAD_NON_DIT="${MAGI2_OFFLOAD_NON_DIT:-1}"
-export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-pp_w8a8}"
+if (( NPROC < 4 )); then
+    export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-stream}"
+else
+    export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-pp_w8a8}"
+fi
 export MAGI2_TEXT_CACHE_SIZE="${MAGI2_TEXT_CACHE_SIZE:-64}"
 export MAGI2_AUDIO_DEVICE="${MAGI2_AUDIO_DEVICE:-cuda}"
 export MAGI2_PARALLEL_VAE="${MAGI2_PARALLEL_VAE:-1}"
@@ -63,9 +67,6 @@ export MAGI2_PARTIAL_LAYERS="${MAGI2_PARTIAL_LAYERS:-off}"
 PID_FILE="$MAGI2_HOME/logs/magi2_api.pid"
 LOG_FILE="$MAGI2_HOME/logs/magi2_api.log"
 mkdir -p "$MAGI2_HOME/logs" "$MAGI2_API_OUT"
-
-IFS="," read -r -a dev_ids <<< "$MAGI2_DEVICES"
-NPROC="${#dev_ids[@]}"
 
 # One distributed process group, shared by MAGI and the resident LTX pool.
 if (( NPROC == 8 )); then
@@ -83,10 +84,6 @@ if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
 fi
 
 check_devices() {
-    if [[ "$MAGI2_RESIDENT_SR" == 1 && "$NPROC" != 8 ]]; then
-        echo "Resident SR requires eight GPUs" >&2
-        exit 64
-    fi
     source "$MAGI2_HOME/devices.sh"
 }
 

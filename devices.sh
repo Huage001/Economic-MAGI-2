@@ -8,7 +8,7 @@ import os, sys
 import torch
 ids = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
 n = int(sys.argv[1])
-allowed = (1, 2, 4, 8) if os.environ.get("MAGI2_QUANT") in ("int4", "nvfp4") else (4, 8)
+allowed = (1, 2, 4, 8)
 if n not in allowed or len(set(ids)) != n or len(ids) != n or not all(ids):
     raise SystemExit(f"Set MAGI2_DEVICES to distinct physical IDs or GPU UUIDs, supported counts {allowed}")
 if not torch.cuda.is_available() or torch.cuda.device_count() != n or not torch.distributed.is_nccl_available():

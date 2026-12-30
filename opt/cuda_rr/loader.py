@@ -78,6 +78,8 @@ def _fill_bank(root, desc, key, shape, first, count, fields, *, reader=None):
                     part = view[lo - a : hi - a]
                     if part.dtype != src_dtype:
                         raise ValueError(f"{filename}: invalid {field} dtype")
+                    if field == "inv" and (not torch.isfinite(part).all() or (part <= 0).any()):
+                        raise ValueError(f"{filename}: invalid inverse smoothing factors for {key}")
                     target.copy_(part)
     if cursor != total:
         raise ValueError(f"{key}: incomplete bank")
@@ -346,4 +348,7 @@ def load_model(config, ckpt_dir, device):
         total_layers=config.num_layers, real_layers=config.num_layers, reused_layers=[],
         partial=False, quant_mode="nvfp4" if nvfp4 else "int4_redroman", engine=engine, expert_dtype=str(dt), dense8=dense8,
     )
+    if not nvfp4:
+        model._loaded_layer_info.update(smooth=desc["smooth"], smooth_alpha=desc.get("smooth_alpha"),
+                                        mse_fit=bool(desc.get("mse_fit", False)))
     return model.eval().requires_grad_(False)

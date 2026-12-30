@@ -75,10 +75,12 @@ def submit(action, job=None, workers=None, *, backend="ltx", scale=2, ltx_noise=
         if ltx_steps is not None:
             options["ltx_steps"] = ltx_steps
     if backend != "ltx" and not API_SOCKET.exists():
-        raise SystemExit("Wan2.1 requires the integrated eight-rank service")
+        raise SystemExit("Wan2.1 requires the integrated service")
     if API_SOCKET.exists():
-        if action != "post" or workers not in (None, 8):
-            raise SystemExit("Integrated TP8 accepts post --workers 8. Service lifecycle belongs to MAGI.")
+        if action != "post" or workers not in (None, 1, 2, 4, 8):
+            raise SystemExit("Integrated SR accepts post with 1, 2, 4 or 8 workers matching the MAGI service.")
+        if workers is not None:
+            options["workers"] = workers
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(8)
             client.connect(str(API_SOCKET))
@@ -150,8 +152,8 @@ def main():
         submit("stop")
         return
     devices = [d.strip() for d in args.devices.split(",")]
-    if len(devices) not in (2, 4, 8) or len(set(devices)) != len(devices) or not all(devices):
-        p.error("Specify 2, 4 or 8 distinct visible GPUs")
+    if len(devices) not in (1, 2, 4, 8) or len(set(devices)) != len(devices) or not all(devices):
+        p.error("Specify 1, 2, 4 or 8 distinct visible GPUs")
     if args.warm_job:
         args.warm_job = args.warm_job.resolve()
         if not (args.warm_job / "sample_000.wan.safetensors").is_file():

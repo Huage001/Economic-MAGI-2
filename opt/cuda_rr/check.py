@@ -75,7 +75,10 @@ def check(root, plan=False, hashes=False, *, prepared=None):
                 raise ValueError("NVFP4 supports the metadata audit only")
             desc = nvfp4.manifest(root)
             print("audit", prepared if prepared is not None else nvfp4.audit(root))
-    elif not plan:
+    elif plan:
+        # Include the two FP32 inverse arrays in G64 memory estimates.
+        desc = manifest(root) if root and (Path(root) / "magi2_int4.json").is_file() else {"smooth": True}
+    else:
         desc = manifest(root)
         print("audit", audit(root, verify_hashes=hashes))
     with (
@@ -126,6 +129,8 @@ def check(root, plan=False, hashes=False, *, prepared=None):
     if nv:
         print(f"GU={desc['smooth_gu']} Down={desc['smooth_dn']} backend={os.getenv('MAGI2_NVFP4_BACKEND', 'auto')} "
               f"source={os.getenv('MAGI2_NVFP4_SOURCE', 'auto')}")
+    else:
+        print(f"RedRoman G64 smooth={desc['smooth']} inv={'gate_up+down' if desc['smooth'] else 'none'}")
     print(f"dense original={dense / 2**30:.3f} GiB, dense8={(dense - savings) / 2**30:.3f} GiB")
     print(f"per rank local experts={used / 2**30:.3f} GiB ({len(owners)*local_heads} heads), "
           f"static dense={selected / 2**30:.3f} GiB")

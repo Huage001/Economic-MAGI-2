@@ -1,4 +1,4 @@
-"""Explicit eight-card handoff for the local MAGI API. Never stop a busy service."""
+"""Explicit GPU handoff for the local MAGI API. Never stop a busy service."""
 import argparse
 import fcntl
 import os
@@ -49,7 +49,7 @@ def restore(env, url):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--job", action="append", type=Path, required=True)
-    p.add_argument("--workers", choices=(8,), type=int, default=8)
+    p.add_argument("--workers", choices=(1, 2, 4, 8), type=int)
     add_ltx_options(p)
     args = p.parse_args()
     check_ltx_options(p, args)
@@ -78,7 +78,8 @@ def main():
     with (root / ".sr_handoff.lock").open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         h = health(url)
-        if (h.get("world_size") != 8 or h.get("queued_jobs") != 0 or h.get("running_jobs") != 0 or h["status"] != "ok"
+        workers = args.workers or len(config["MAGI2_DEVICES"].split(","))
+        if (workers not in (1, 2, 4, 8) or h.get("world_size") != workers or h.get("queued_jobs") != 0 or h.get("running_jobs") != 0 or h["status"] != "ok"
                 or h["devices"] != config["MAGI2_DEVICES"] or int(pid_file.read_text()) != pid):
             p.error("MAGI API is busy or could not be identified. Retry when idle.")
         print("Pausing idle MAGI API", pid, flush=True)
@@ -98,7 +99,7 @@ def main():
                 phase = "refine" if (job / MAPPED).exists() else "post"
                 t0 = time.monotonic()
                 print(f"Starting {phase} {job}", flush=True)
-                subprocess.run(["bash", "sr/run_sr.sh", phase, "--job", str(job), "--workers", "8",
+                subprocess.run(["bash", "sr/run_sr.sh", phase, "--job", str(job), "--workers", str(workers),
                                 *ltx_flags(args)],
                                env=env, cwd=ROOT, check=True)
                 print(f"Completed {job} in {time.monotonic()-t0:.2f}s", flush=True)

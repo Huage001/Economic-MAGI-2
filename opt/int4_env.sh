@@ -17,9 +17,18 @@ if [[ "$MAGI2_QUANT" == nvfp4 ]]; then
     export MAGI2_RR_CHUNK_MAX_720P="${MAGI2_RR_CHUNK_MAX_720P:-4096}"
 fi
 if [[ -z "${MAGI2_RR_DIR:-}" ]]; then
-    MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4"
-    sibling="$(dirname "$MAGI2_ASSETS")/MAGI-2-INT4-RedRoman/base"
-    if [[ ! -d "$MAGI2_RR_DIR" && -f "$sibling/magi2_int4.json" ]]; then MAGI2_RR_DIR="$sibling"; fi
+    MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
+    _rr_parent="$(dirname "$MAGI2_ASSETS")"
+    for _rr_candidate in "$MAGI2_RR_DIR" \
+            "$_rr_parent/MAGI-2-INT4-G64-calibrated-20261230/base" \
+            "$_rr_parent/MAGI-2-INT4-G64/base" \
+            "$MAGI2_CKPT_ROOT/int4" "$_rr_parent/MAGI-2-INT4-RedRoman/base"; do
+        if [[ -f "$_rr_candidate/magi2_int4.json" ]]; then
+            MAGI2_RR_DIR="$_rr_candidate"
+            break
+        fi
+    done
+    unset _rr_candidate _rr_parent
 fi
 export MAGI2_RR_DIR
 export MAGI2_RR_ENGINE="${MAGI2_RR_ENGINE:-cuda_stream}"

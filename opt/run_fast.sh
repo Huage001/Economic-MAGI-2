@@ -18,7 +18,7 @@ export MAGI2_TEACACHE_THRESHOLD="${MAGI2_TEACACHE_THRESHOLD:-0.20}"
 export MAGI2_TEACACHE_MAX_SKIP="${MAGI2_TEACACHE_MAX_SKIP:-1}"
 export MAGI2_W8A8="${MAGI2_W8A8:-1}"
 export MAGI2_W8A8_DENSE="${MAGI2_W8A8_DENSE:-$MAGI2_W8A8}"
-export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE-$MAGI2_HOME/.cache/w8a8-cuda}"
+export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE:-}"
 export MAGI2_ATTN_SP="${MAGI2_ATTN_SP:-kv}"
 export MAGI2_SPARK_FANOUT="${MAGI2_SPARK_FANOUT:-4}"
 export MAGI2_SPARK_GQA_SHARED_KV="${MAGI2_SPARK_GQA_SHARED_KV:-1}"
@@ -30,7 +30,11 @@ export MAGI2_MOE_CHUNK="${MAGI2_MOE_CHUNK:-auto}"
 export MAGI2_GMM_MAX_GROUPS="${MAGI2_GMM_MAX_GROUPS:-256}"
 export MAGI2_MOE_FUSED_QUANT="${MAGI2_MOE_FUSED_QUANT:-1}"
 export MAGI2_OFFLOAD_NON_DIT="${MAGI2_OFFLOAD_NON_DIT:-1}"
-export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-pp_w8a8}"
+if (( NPROC < 4 )); then
+    export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-stream}"
+else
+    export MAGI2_TEXT_MODE="${MAGI2_TEXT_MODE:-pp_w8a8}"
+fi
 export MAGI2_AUDIO_DEVICE="${MAGI2_AUDIO_DEVICE:-cuda}"
 export MAGI2_VAE_720P_STEP="${MAGI2_VAE_720P_STEP:-2}"
 export MAGI2_FFMPEG_PRESET="${MAGI2_FFMPEG_PRESET:-fast}"
@@ -60,7 +64,7 @@ case "$MAGI2_PARALLEL" in
         ;;
     *) echo 'MAGI2_PARALLEL must be classic or overlap' >&2; exit 64 ;;
 esac
-export MAGI2_HBM_RESERVE_GIB="${MAGI2_HBM_RESERVE_GIB:-15.5}"
+export MAGI2_HBM_RESERVE_GIB="${MAGI2_HBM_RESERVE_GIB:-auto}"
 if [[ "${MAGI2_QUANT:-}" == int4 || "${MAGI2_QUANT:-}" == nvfp4 ]]; then
     case "${1:-}" in
         --prepare)
@@ -86,7 +90,7 @@ if [[ "${1:-}" == "--plan" ]]; then plan_only=1; shift; fi
 if [[ "${1:-}" == "--check" ]]; then check_only=1; shift; fi
 if [[ $# == 0 ]]; then
     set -- --prompt 'A red fox walks through fresh snow among pine trees. Only soft footsteps and wind, no music.' \
-           --resolution 540p --fps 12.5 --seconds 2 --seed 42
+           --resolution 540p --fps 12.5 --seconds 10 --seed 42
 fi
 args=(--no-enhance --output "$MAGI2_SAMPLE_DIR" "$@")
 if (( ! plan_only )); then
@@ -108,7 +112,7 @@ python - "${args[@]}" <<'PY'
 import os, pathlib
 from inference.model.hybrid_attention import AttentionPlan
 from inference.model.teacache import TeaCache
-from inference.model.expert_pool import limits
+from inference.model.expert_pool import limits, reserve_gib
 from inference.pipeline import entry
 from inference.common.magi2_config import load_config
 assert pathlib.Path(entry.__file__).resolve().parents[2] == pathlib.Path("opt").resolve()
@@ -130,11 +134,16 @@ video_tokens=frames*(width//stride[2])*(height//stride[1])
 print(f"Attention SP={attention_sp(plan.stage(0, video_tokens))} video_tokens={video_tokens} mode={plan.mode} (KV applies only to full)")
 tea=TeaCache.from_env(steps=steps,video_rows=1,audio_rows=1)
 if os.getenv("MAGI2_MOE_ROUTE") not in ("auto","init","permute","cpu"): raise SystemExit("Invalid MAGI2_MOE_ROUTE")
-res_val = os.getenv('MAGI2_EXPERT_RESIDENT_GIB', 'auto'); limits(1,1,0, 16.0 if res_val=='auto' else float(res_val), float(os.getenv('MAGI2_HBM_RESERVE_GIB')), False)
+res_val = os.getenv('MAGI2_EXPERT_RESIDENT_GIB', 'auto')
+world = len(os.environ["MAGI2_DEVICES"].split(","))
+if world not in (1, 2, 4, 8):
+    raise SystemExit("MAGI2_DEVICES requires 1, 2, 4 or 8 GPU IDs")
+reserve = reserve_gib(cfg.arch_config.moe_config.num_heads // world)
+limits(1,1,0, 16.0 if res_val=='auto' else float(res_val), reserve, False)
 print(f"SP={len(os.environ['MAGI2_DEVICES'].split(','))} EP={len(os.environ['MAGI2_DEVICES'].split(','))} CFG=1 mode={os.getenv('MAGI2_PARALLEL')} route={os.getenv('MAGI2_MOE_ROUTE')} "
       f"GMM={os.getenv('MAGI2_CUDA_GMM','1')} fusions={os.getenv('MAGI2_CUDA_FUSIONS')} "
       f"mhc={os.getenv('MAGI2_MHC')} warmup={os.getenv('MAGI2_WARMUP')} parallel_vae={os.getenv('MAGI2_PARALLEL_VAE')} export={os.getenv('MAGI2_SR_EXPORT','0')}")
-print(f"W8A8 expert resident cap={os.getenv('MAGI2_EXPERT_RESIDENT_GIB')} GiB reserve={os.getenv('MAGI2_HBM_RESERVE_GIB')} "
+print(f"W8A8 expert resident cap={os.getenv('MAGI2_EXPERT_RESIDENT_GIB')} GiB reserve={reserve} "
       f"GiB prefetch={os.getenv('MAGI2_PREFETCH')} protect_first_frame={plan.protect_first_frame} "
       f"TeaCache={tea.enabled}")
 print(" | ".join(f"{i+1}={plan.stage(i, video_tokens)}" for i in range(steps)))

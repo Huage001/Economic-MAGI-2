@@ -23,7 +23,7 @@ class ResidentMapper:
     """Load grafts once per rank. All members of the caller's Gloo group call run in order."""
 
     @torch.inference_mode()
-    def __init__(self, device: torch.device, group: dist.ProcessGroup | None):
+    def __init__(self, device: torch.device, group: dist.ProcessGroup | None, *, wan_only=False):
         t0 = time.perf_counter()
         self.device = device = torch.device(device)
         self.group = group
@@ -34,26 +34,28 @@ class ResidentMapper:
         args = uni_args()
         self.dtype = dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         fm = _api(args["repo"])
-        src, enc, dst, dec = _plugins(fm, Path(args["weights"]))
+        src, enc, dst, dec = _plugins(fm, Path(args["weights"]), wan_only=wan_only)
         wan = _wan(args["wan_vae"], args["repo"], anchor=False)
         wan.encoder = None
         wan.quant_conv = None
         wan.decoder.up_blocks = wan.decoder.up_blocks[:2]
         anchor = _wan(args["anchor_vae"], args["repo"], anchor=True)
-        ltx = _ltx(args["ltx_vae"])
         self.mean, self.std = (_stats(a, device) for a in (wan.config.latents_mean, wan.config.latents_std))
-        self.lmean, self.lstd = (_stats(a, device) for a in (ltx.latents_mean, ltx.latents_std))
         for m in (src, enc, dst, dec):
-            m.to(device)
+            if m is not None:
+                m.to(device)
 
         def graft(model):
             return SimpleNamespace(model=model.to(device=device, dtype=dtype), device=device, dtype=dtype)
 
         anchor_ad = graft(anchor)
         src.attach_anchor_vae(anchor_ad)
-        dst.attach_anchor_vae(anchor_ad)
         src.attach_graft_vae(graft(wan))
-        dst.attach_graft_vae(graft(ltx))
+        if not wan_only:
+            ltx = _ltx(args["ltx_vae"])
+            self.lmean, self.lstd = (_stats(a, device) for a in (ltx.latents_mean, ltx.latents_std))
+            dst.attach_anchor_vae(anchor_ad)
+            dst.attach_graft_vae(graft(ltx))
         self.src, self.enc, self.dst, self.dec = src, enc, dst, dec
         self.wan, self.anchor = wan, anchor
         self.load_s = time.perf_counter() - t0
@@ -86,7 +88,9 @@ class ResidentMapper:
 
     def _clear_request(self):
         # An interrupted graft can leave the mid-layer features and Wan convolution history alive.
-        self.src.interface._last_f_mid = self.dst.endpoint._last_f_mid = None
+        self.src.interface._last_f_mid = None
+        if self.dst is not None:
+            self.dst.endpoint._last_f_mid = None
         self.src.interface._cached_state = None
         self.wan.clear_cache()
         self.anchor.clear_cache()

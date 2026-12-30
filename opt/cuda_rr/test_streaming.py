@@ -35,6 +35,28 @@ class Storage(unittest.TestCase):
                             if field is not None:
                                 self.assertEqual(field.untyped_storage().data_ptr(),head.slab.data_ptr())
 
+    def test_calibrated_both_projections(self):
+        from safetensors.torch import load_file, save_file
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            desc, original = _checkpoint(root, True)
+            desc.pop("input_matrices")
+            desc.update(smooth_alpha=0.5, mse_fit=True)
+            m = _module(root, desc)
+            head = st.read_head(root, desc, "moe", m, 1, torch.float16)
+            gate, down, transform = head.unpack_views(head.slab)
+            self.assertIsNone(transform)
+            for key, bank in (("W_gate_up", gate), ("W_down", down)):
+                self.assertTrue(torch.equal(bank.inv, original[key]["inv"][3:6].float()))
+                path = root / f"{key}.4.safetensors"
+                tensors = {k: v.clone() for k, v in load_file(str(path)).items()}
+                valid = tensors["inv"].clone()
+                tensors["inv"][0, 0] = float("nan")
+                save_file(tensors, str(path))
+                with self.assertRaisesRegex(ValueError, "inverse smoothing"):
+                    st.read_head(root, desc, "moe", m, 1, torch.float16)
+                save_file(dict(tensors, inv=valid), str(path))
+
     def test_budget(self):
         m=NS(num_experts=256,d_head=512,d_expert=2048)
         size=st.Layout.for_head(m,torch.float16,False,False).nbytes

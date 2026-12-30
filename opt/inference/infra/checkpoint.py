@@ -62,6 +62,12 @@ def _read(f, model: Magi2Transformer, name: str, target: torch.Tensor) -> torch.
     if owner is None or not (owner[1] in _EXPERT_WEIGHTS or owner[1] in _ROUTER_ROWS):
         return f.get_tensor(name)
     moe, local = owner
+    # Validate the *global* tensor before EP slicing. Padding is only allowed
+    # for virtual heads, never for experts missing from a source checkpoint.
+    expected = (moe.num_heads * moe.num_experts, *target.shape[1:])
+    actual = tuple(f.get_slice(name).get_shape())
+    if actual != expected:
+        raise ValueError(f"{name}: expected full source tensor {expected}, found {actual}")
     return _slice_moe_rows(f, name, moe, local, target.shape[0])
 
 
@@ -339,6 +345,8 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
 
     index = _checkpoint_index(ckpt_dir)
     if any(k.endswith(".comfy_quant") for k in index):
+        if os.getenv("MAGI2_QUANT") == "w8a8":
+            raise ValueError(f"W8A8 requires the original BF16 MAGI-2 weights, found W4A8-ConvRot in {ckpt_dir}")
         return _load_w4a8_convrot(model, config, ckpt_dir, index, device)
 
     targets = model.state_dict(keep_vars=True)
@@ -358,8 +366,12 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
         print_rank_0("[magi2] packing BF16 attention and MLP projections as each weight loads")
     if w8:
         from inference.model.w8a8_moe import pack_experts
+        from inference.model.w8a8_recipe import recipe_info
+        absent = [path for path in by_file if not os.path.isfile(path)]
+        if absent:
+            raise FileNotFoundError(f"Missing {len(absent)} BF16 shard(s), first: {absent[0]}")
         mode = "disk cache" if os.getenv("MAGI2_W8A8_CACHE") else "host memory"
-        print_rank_0(f"[magi2] dynamic W8A8 routed experts using {mode}, fp32 routing")
+        print_rank_0(f"[magi2] INT8 symmetric per-channel weights, dynamic per-token activations, {mode}, fp32 routing")
     mapped_bytes = resident_bytes = 0
     for number, (path, names) in enumerate(sorted(by_file.items()), start=1):
         with safe_open(path, framework="pt", device="cpu") as f:
@@ -375,7 +387,10 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
                 size = tensor.numel() * tensor.element_size()
                 if isinstance(module, MultiHeadMoE) and attr in _EXPERT_WEIGHTS:
                     if w8:
-                        packed = pack_experts(tensor, device, source=(path, name, module.head_start))
+                        packed = pack_experts(
+                            tensor, device, source=(path, name, module.head_start),
+                            full_bank=(module.num_heads, module.num_experts),
+                        )
                         tensor = packed.q.transpose(1, 2)
                         module.register_buffer(attr + "_scale", packed.scale)
                         size = tensor.numel() + packed.scale.nbytes
@@ -387,7 +402,7 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
                     tensor = torch.nn.Parameter(tensor, requires_grad=False)
                 setattr(module, attr, tensor)
                 if dense8 and isinstance(module, GroupedLinear) and tensor.dtype == torch.bfloat16:
-                    prepare_dense(module)
+                    prepare_dense(module, vllm_recipe=w8)
                     resident_bytes += module.packed_weight.nbytes + module.output_scale.nbytes - size
                     del tensor
         if number % 5 == 0 or number == len(by_file):
@@ -403,6 +418,7 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
         "reused_layers": sorted(reused_layers.keys()),
         "partial": bool(reused_layers),
         "quant_mode": "w8a8" if (w8 or dense8) else "bf16",
+        **(recipe_info() if w8 else {}),
     }
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise RuntimeError("unmaterialized tensor after checkpoint load")

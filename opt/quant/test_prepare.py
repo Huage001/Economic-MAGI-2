@@ -62,6 +62,17 @@ class Preparation(unittest.TestCase):
         self.assertEqual(len(cmds),3)
         self.assertEqual(cmds[0][1],"opt/quant/calibrate.sh")
 
+    def test_fresh_small_world_calibration(self):
+        for ids in ("2", "2,6"):
+            with self.subTest(ids=ids), patch.dict(os.environ, MAGI2_DEVICES=ids), \
+                    patch.object(prep.subprocess, "run") as launch:
+                # A stub launcher writes no file. Preparation must stop before conversion.
+                with self.assertRaisesRegex(RuntimeError, "Calibration did not produce"):
+                    prep.prepare()
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0][1], "opt/quant/calibrate.sh")
+                self.assertEqual(launch.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], ids)
+
     def test_download_resume_is_pinned_and_checks_before_publish(self):
         os.environ["MAGI2_NVFP4_URL"]="https://huggingface.co/example/magi/tree/main"
         hub = SimpleNamespace(HfApi=Mock(),snapshot_download=Mock())
@@ -111,8 +122,8 @@ class Preparation(unittest.TestCase):
                 os.environ["MAGI2_NVFP4_SOURCE"]=mode
                 with self.assertRaises(exc):
                     prep.prepare()
-            os.environ.update(MAGI2_NVFP4_SOURCE="auto", MAGI2_DEVICES="0")
-            with self.assertRaisesRegex(ValueError,"calibration"):
+            os.environ.update(MAGI2_NVFP4_SOURCE="auto", MAGI2_DEVICES="0,0")
+            with self.assertRaisesRegex(ValueError,"distinct"):
                 prep.prepare()
             launch.assert_not_called()
         for url in ("https://" + "user:secret@huggingface.co/a/b","https://example.com/x/y","a/..",""):

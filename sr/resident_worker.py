@@ -55,7 +55,7 @@ def work(device, ctrl, start):
     config = dict(devices=devices, mode=mode, fixed_prompt_sha256=TAG, start=start)
     if not rank:
         publish(status="loading", **config)
-    if os.environ.get("LTX_TP_CHECK") == "1" and mode == "tp":
+    if len(devices) > 1 and os.environ.get("LTX_TP_CHECK") == "1" and mode == "tp":
         from test_tp_linear import real_layers, compare
         torch.manual_seed(42)
         for layer in real_layers("auto", torch.bfloat16):
