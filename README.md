@@ -6,9 +6,9 @@ This is the **Ascend910B** branch. Generate a video with stereo sound in MAGI-2,
 
 | Branch | Device | Default experts | Other modes | Example ranks |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, NVFP4 reference | 8 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) reference | 8 |
 | Ascend910B | Ascend 910B | G64 INT4 W4A16 | BF16, dynamic INT8 | 8 |
-| Ascend950 | Ascend 950DT | MXFP4 W4A4 | BF16, dynamic INT8 | 4 |
+| Ascend950 | Ascend 950DT | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) W4A4 | BF16, dynamic INT8 | 4 |
 
 **Default example** · `bash example.sh` generates 896×512 at 12.5 fps for a 10 s request, then runs LTX ×2 at 25 fps. The 125 input frames produce 249 frames at 1792×1024. Interpolation preserves the endpoints, so the video stream spans 9.96 s and the audio spans 10 s. The default seed is 42.
 

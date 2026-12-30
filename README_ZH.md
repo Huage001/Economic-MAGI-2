@@ -6,9 +6,9 @@
 
 | 分支 | 设备 | 示例默认 MoE | 其他精度 | 默认卡数 |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | BF16、动态 INT8、NVFP4 参考实现 | 8 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16、动态 INT8、[NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 参考实现 | 8 |
 | Ascend910B | 昇腾 910B | G64 INT4 W4A16 | BF16、动态 INT8 | 8 |
-| Ascend950 | 昇腾 950DT | MXFP4 W4A4 | BF16、动态 INT8 | 4 |
+| Ascend950 | 昇腾 950DT | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) W4A4 | BF16、动态 INT8 | 4 |
 
 **默认示例**　执行 `bash example.sh`，按 10 秒、12.5 fps、种子 42 生成 896×512 原片，再用 LTX 做空间和时间 ×2。125 帧插值后保留首尾帧，得到 1792×1024、25 fps、249 帧。视频流时长 9.96 秒，音轨 10 秒。
 
