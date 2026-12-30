@@ -3,49 +3,13 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
-from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fetch import check_assets, check_mx
-from inference.infra.mxfp4_manifest import AUDIO, INDEX, MANIFEST, SMOOTH_GU
-
-
-def repository(url):
-    """Accept an HF model ID or repository link. Never run code from the repo."""
-    parsed = urlparse(url)
-    if parsed.scheme:
-        if parsed.scheme != "https" or parsed.netloc != "huggingface.co" or parsed.query or parsed.fragment:
-            raise ValueError("Expected a Hugging Face model repository URL without credentials")
-        url = parsed.path.strip("/").removesuffix("/tree/main")
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", url) or any(s in (".", "..") for s in url.split("/")):
-        raise ValueError("Set MAGI2_MXFP4_URL to a model ID or https://huggingface.co/owner/model")
-    return url
-
-
-def download(url, dest):
-    repo = repository(url)
-    # Use the hub's own auth and resume support only in this preparation process.
-    os.environ["HF_HUB_OFFLINE"] = "0"
-    from huggingface_hub import snapshot_download
-
-    revision = os.getenv("MAGI2_MXFP4_REVISION", "main")
-    stage = dest.with_name(f".{dest.name}.download")
-    if dest.exists() and any(dest.iterdir()):
-        raise ValueError(f"Refusing to mix a download with existing files in {dest}")
-    stage.mkdir(exist_ok=True)
-    origin = stage / ".source"
-    if origin.exists() and origin.read_text() != f"{repo}${revision}":
-        raise ValueError("Choose another destination for a different repository or revision")
-    origin.write_text(f"{repo}${revision}")
-    snapshot_download(repo_id=repo, revision=revision, local_dir=stage,
-                      allow_patterns=[MANIFEST, INDEX, AUDIO, "dense-*.safetensors", "experts-*.safetensors",
-                                      "LICENSE", "NOTICE"],
-                      max_workers=int(os.getenv("MAGI2_DOWNLOAD_WORKERS", "16")))
-    check_mx(stage)
-    stage.rename(dest)
+from fetch import check_assets
+from inference.infra.mxfp4_manifest import MANIFEST, SMOOTH_GU
+from prepare_quant import prepare as prepare_quant
 
 
 def convert(dest):
@@ -86,18 +50,17 @@ def prepare():
     if env["MAGI2_QUANT"] != "mxfp4":
         raise ValueError("Expected mxfp4 or int8 (w8a8)")
     dest = Path(env["MAGI2_MXFP4_DIR"]).resolve()
-    mode = env["MAGI2_MXFP4_SOURCE"]
+    mode = env.get("MAGI2_QUANT_SOURCE") or env.get("MAGI2_MXFP4_SOURCE") or "auto"
     if mode not in ("auto", "local", "download", "quantize"):
         raise ValueError("MAGI2_MXFP4_SOURCE must be auto, local, download or quantize")
     if (dest / MANIFEST).is_file() or mode == "local":
         return  # Read-only installations work too. Preflight will check every shard.
+    if mode == "download" or (mode == "auto" and not (dest / ".mxfp4-conversion.json").exists()):
+        # Resolve HF subdirectories, pin one commit and audit the same shards
+        # as the main launcher. Don't nest the download and converter locks.
+        return prepare_quant("mxfp4", source="download")
     with exclusive(dest):
-        if (dest / MANIFEST).is_file():
-            return
-        url = env.get("MAGI2_MXFP4_URL", "").strip()
-        if mode == "download" or (mode == "auto" and url):
-            download(url, dest)
-        else:
+        if not (dest / MANIFEST).is_file():
             convert(dest)
 
 

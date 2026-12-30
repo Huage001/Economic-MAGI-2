@@ -18,7 +18,7 @@ class StartupTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dest = Path(tmp.name) / "mxfp4"
         env = patch.dict(os.environ, MAGI2_QUANT="mxfp4", MAGI2_MXFP4_DIR=str(self.dest),
-                         MAGI2_MXFP4_SOURCE="auto", MAGI2_MXFP4_URL="", MAGI2_MXFP4_SMOOTH="head025",
+                         MAGI2_QUANT_SOURCE="", MAGI2_MXFP4_SOURCE="auto", MAGI2_MXFP4_URL="", MAGI2_MXFP4_SMOOTH="head025",
                          MAGI2_DEVICES="0,1", MAGI2_BF16_DIR=str(self.dest.parent / "base"),
                          MAGI2_CKPT_ROOT=tmp.name, MAGI2_MXFP4_CALIB=str(self.dest.parent / "calib"))
         env.start()
@@ -37,11 +37,13 @@ class StartupTests(unittest.TestCase):
             check_safetensors(path)
 
     def test_prepacked_and_int8_do_not_convert(self):
-        with patch.object(prep, "convert") as convert, patch.object(prep, "download") as download:
+        with patch.object(prep, "convert") as convert, patch.object(prep, "prepare_quant") as download:
             for mode in ("w8a8", "int8"):
                 with patch.dict(os.environ, MAGI2_QUANT=mode):
                     prep.prepare()
             with patch.dict(os.environ, MAGI2_MXFP4_SOURCE="local"):
+                prep.prepare()
+            with patch.dict(os.environ, MAGI2_QUANT_SOURCE="local"):
                 prep.prepare()
             self.dest.mkdir()
             (self.dest / prep.MANIFEST).touch()
@@ -50,6 +52,8 @@ class StartupTests(unittest.TestCase):
             download.assert_not_called()
 
     def test_auto_or_explicit_quantize(self):
+        self.dest.mkdir()
+        (self.dest / ".mxfp4-conversion.json").touch()
         with patch.object(prep, "check_assets"), patch.object(subprocess, "run") as run:
             prep.prepare()
             self.assertEqual(run.call_count, 2)
@@ -71,27 +75,25 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn("--calib", run.call_args.args[0])
 
     def test_staged_download(self):
-        def snapshot(**opts):
-            self.assertEqual(opts["repo_id"], "group/test-checkpoint")
-            self.assertNotIn("*.py", opts["allow_patterns"])
-            (opts["local_dir"] / prep.MANIFEST).touch()
+        def download(quant, dest, url, revision):
+            self.assertEqual(quant, "mxfp4")
+            self.assertEqual(url, "hf://Huage001/Economic-MAGI-2/MXFP4")
+            dest.mkdir()
+            (dest / prep.MANIFEST).touch()
 
-        with patch.dict(os.environ, MAGI2_MXFP4_URL="https://huggingface.co/group/test-checkpoint/tree/main"), \
-             patch.dict(sys.modules, {"huggingface_hub": type("Hub", (), {"snapshot_download": snapshot})}), \
-             patch.object(prep, "check_mx", side_effect=ValueError("partial")):
-            with self.assertRaisesRegex(ValueError, "partial"):
-                prep.prepare()
-            self.assertFalse(self.dest.exists())
-            with patch.object(prep, "check_mx"):
-                prep.prepare()
+        with patch("prepare_quant.download", side_effect=download) as request:
+            prep.prepare()
+            prep.prepare()
+            request.assert_called_once()
             self.assertTrue((self.dest / prep.MANIFEST).exists())
 
     def test_invalid_download_is_not_a_quantization_fallback(self):
-        with patch.dict(os.environ, MAGI2_MXFP4_SOURCE="download"), self.assertRaises(ValueError):
-            prep.prepare()
-        for name in ("https://bad.example/o/m", "a/..", "a/b/extra", "file:///models"):
-            with self.assertRaises(ValueError):
-                prep.repository(name)
+        with patch.object(prep, "convert") as convert:
+            for url in ("https://bad.example/o/m", "a/..", "a/b/../c", "file:///models"):
+                with patch.dict(os.environ, MAGI2_MXFP4_SOURCE="download", MAGI2_MXFP4_URL=url), \
+                        self.assertRaises(ValueError):
+                    prep.prepare()
+            convert.assert_not_called()
 
     def test_all_rank_counts_and_invalid_devices(self):
         for mode in ("int8", "w8a8", "mxfp4"):

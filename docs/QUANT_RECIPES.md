@@ -1,60 +1,68 @@
 # MAGI-2 量化准备
 
-从仓库根目录执行 `source env.sh`。三个分支共用 `prepare_quant.py`，实际推理启动时会先调用它。已经有成品时，直接设置下表中的本地目录。目录中应包含清单、专家分片、稠密权重和音频统计。文本编码器和音视频 VAE 仍需单独准备。
+三个分支共用 `prepare_quant.py`。从仓库根目录执行 `source env.sh`。启动器会优先复用本地成品，缺失时按下表准备。预量化模型包含 DiT 和音频统计。Qwen 和 VAE 另用 `python prepare_base.py --aux` 准备，约 55.34 GiB。超分依赖见[超分资源](SR_ASSETS.md)。
 
-| 分支 | `--quant` | 本地目录变量及默认位置 | 可选下载变量 |
+| 分支 | `--quant` | 本地目录变量及默认位置 | 默认来源 |
 |---|---|---|---|
-| 三个分支 | `w8a8` | 原始 BF16，`$MAGI2_CKPT_ROOT/base` | 无需下载 INT8 |
-| main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | `MAGI2_INT4_URL` |
-| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | `MAGI2_NVFP4_URL` |
-| Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | `MAGI2_MXFP4_URL` |
+| main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)，约 265.01 GiB |
+| Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)，约 264.31 GiB |
+| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | 用 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 在本地校准并转换，暂无发布成品 |
+| 三个分支 | `w8a8` 或 `int8` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 加载原始 BF16 时动态量化 |
 
-## 选择来源
+## 下载与本地加载
 
-`--source` 优先于 `MAGI2_QUANT_SOURCE`，其次读取相应的 `MAGI2_INT4_SOURCE`、`MAGI2_NVFP4_SOURCE` 或 `MAGI2_MXFP4_SOURCE`。默认 `auto`。已存在的成品清单优先，常规启动会继续检查分片。切换配方请更换目标目录。
+首次安装按当前分支选择一条下载命令。两个地址都是内置默认值，`--url` 可以省略。每次只下载指定精度目录的模型文件，不要求先下载 BF16。
+
+```bash
+source env.sh
+python prepare_base.py --aux
+
+# main 或 Ascend910B
+python prepare_quant.py --quant int4 --source download \
+  --url hf://Huage001/Economic-MAGI-2/INT4-G64
+
+# Ascend950
+python prepare_quant.py --quant mxfp4 --source download \
+  --url hf://Huage001/Economic-MAGI-2/MXFP4
+```
+
+已有本地成品时可直接指定对应目录。未指定 `MAGI2_RR_DIR` 时，保留对 `int4-g64`、相邻 G64 目录、`ckpt/int4` 和旧版 RedRoman 目录的搜索顺序。需要更换版本或配方时请指向新目录。准备好全部依赖后，以下命令可完整离线运行。
+
+```bash
+python prepare_base.py --aux --check
+MAGI2_SR_SOURCE=local bash example.sh --source local
+```
+
+`--source` 优先于 `MAGI2_QUANT_SOURCE`，其次读取 `MAGI2_INT4_SOURCE`、`MAGI2_MXFP4_SOURCE` 或 `MAGI2_NVFP4_SOURCE`。下表适用于四位模型。目录已有成品时始终优先复用，推理前再检查分片。
 
 | 模式 | 缺少成品时的行为 |
 |---|---|
+| `auto`（默认） | 继续未完成的转换，否则按上表的默认来源准备 |
 | `local` | 立即报缺失文件，不下载，不量化 |
-| `download` | 从指定的 Hugging Face 模型目录下载 |
-| `quantize` | 从 BF16 读取权重，按需采集激活峰值，转换并保存 |
-| `auto` | 续跑已启动的转换。新任务有下载地址时下载，否则量化 |
+| `download` | 从 Hub 下载 G64 或 MXFP4 |
+| `quantize` | 从本机 BF16 加载，按需采集激活峰值，转换并保存 |
 
-下载地址默认留空。可以填写仓库 ID、`hf://owner/model/path`、`https://huggingface.co/owner/model/tree/main/path`。对应的 `MAGI2_INT4_REVISION`、`MAGI2_NVFP4_REVISION`、`MAGI2_MXFP4_REVISION` 可指定版本。也可对单次命令使用 `--url` 与 `--revision`。私库使用本机 Hugging Face 登录或 `HF_TOKEN`。每次下载固定到提交哈希，默认 16 个下载线程，可用 `MAGI2_DOWNLOAD_WORKERS` 修改。中断后重跑，检查通过再将临时目录改名。成品目录中的索引使用扁平的 safetensors 文件名。
+`MAGI2_INT4_URL` 或 `MAGI2_MXFP4_URL` 可覆盖默认来源，支持 Hugging Face 仓库 ID、`hf://` 路径或 HTTPS 仓库目录链接。留空仍使用内置目录。可用 `--revision`、`MAGI2_INT4_REVISION` 或 `MAGI2_MXFP4_REVISION` 指定修订。下载锁定首次解析的提交，默认并发 16 个文件，`MAGI2_DOWNLOAD_WORKERS` 可调整。中断后重跑原命令。
 
-以 G64 为例，下列命令分别演示本地加载、下载和本地转换。按需要选择一种。其余格式使用表中对应变量和精度名称。
+两个发布目录的核心文件均为 1152 个专家分片、41 个稠密分片、音频统计和两份索引，共 1196 个。下载后检查分片头和索引。有 `SHA256.json` 时，核对清单覆盖范围并计算两份索引及音频统计的哈希。首次下载时可设置 `MAGI2_VERIFY_HASHES=1` 全量校验，额外读取整套权重。通过校验后才将临时目录改名。
+
+## 从 BF16 转换
+
+先用 `python prepare_base.py --all` 准备完整原始模型和辅助模型，合计约 954.15 GiB，另需为转换结果预留空间。若已有相同文件，脚本按清单复用。校准时需要空闲设备，已有合适的激活统计可跳过采集。只准备权重时按分支任选一条转换命令。
 
 ```bash
 source env.sh
 export MAGI2_DEVICES=0,1,2,3
-export MAGI2_QUANT=int4
-export MAGI2_RR_DIR=/data/weights/int4-g64
-export MAGI2_QUANT_SOURCE=local
-python prepare_quant.py --quant "$MAGI2_QUANT"
-```
-
-```bash
-export MAGI2_QUANT_SOURCE=download
-export MAGI2_INT4_URL=""  # 填入自己的 Hugging Face 仓库或目录
-python prepare_quant.py --quant int4
-```
-
-```bash
-export MAGI2_BF16_DIR="$MAGI2_CKPT_ROOT/base"
-export MAGI2_QUANT_SOURCE=quantize
-python prepare_quant.py --quant int4
-```
-
-`MAGI2_RR_DIR` 未指定时，保留启动器对 `int4-g64`、相邻 G64 目录、`ckpt/int4` 以及旧版 RedRoman 目录的搜索顺序。要重新量化请显式指向一个新目录。四位量化首次运行需要原始 BF16、Qwen 和空闲加速卡。已设置合适的校准文件时可跳过采集。下载成品不要求原始 BF16 DiT。
-
-main 分支的 NVFP4 和 950DT 的 MXFP4 首次转换分别执行下列命令。两者共用同一个 BF16 根目录约定，输出写入各自的子目录。
-
-```bash
+python prepare_base.py --all
+# main 或 Ascend910B
+python prepare_quant.py --quant int4 --source quantize
 # main（NVIDIA A100）
 python prepare_quant.py --quant nvfp4 --source quantize
 # Ascend950
 python prepare_quant.py --quant mxfp4 --source quantize
 ```
+
+也可以由 `bash example.sh --source quantize` 在启动时转换当前分支的默认四位精度。在 main 分支使用 NVFP4 时，执行 `bash example.sh --quant nvfp4 --source quantize`。动态 INT8 使用 `bash example.sh --quant w8a8`，无需预先生成量化副本。
 
 ## 配方
 

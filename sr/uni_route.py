@@ -18,6 +18,11 @@ from types import SimpleNamespace
 import torch
 from safetensors import safe_open
 
+if __package__:
+    from .assets import uni_path
+else:
+    from assets import uni_path
+
 
 def _api(repo):
     source = Path(repo).resolve() / "src"
@@ -38,16 +43,35 @@ def _pt(path):
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
+def _uni_checkpoint(root, rel):
+    path = uni_path(root, rel)
+    if path.suffix != ".safetensors":
+        return _pt(path)
+    with safe_open(path, framework="pt", device="cpu") as f:
+        config = json.loads((f.metadata() or {}).get("config", "null"))
+        groups = (("plugin_state", "lora_enc_state", "lora_dec_state")
+                  if path.name.startswith("adapter_") else ("state",))
+        if not isinstance(config, dict) or set(groups).intersection(config):
+            raise ValueError(f"Invalid UniLatent config in {path}")
+        config.update({name: {} for name in groups})
+        for key in f.keys():
+            group, _, name = key.partition(".")
+            if not name or group not in groups:
+                raise ValueError(f"Unexpected UniLatent tensor {key} in {path}")
+            config[group][name] = f.get_tensor(key)
+        return config
+
+
 def _plugins(fm, weights, *, wan_only=False):
     """Follow scripts/train_fm_gate.py, keep the Wan22 encoder and LTX23 decoder."""
-    shared = _pt(weights / "substrate/fm_backbone_ema.pt")
+    shared = _uni_checkpoint(weights, "substrate/fm_backbone_ema.pt")
     cfg = shared["config"]
     dims = {key: cfg[key] for key in ("base_dim", "mid_dim", "sub_dim", "canonical_ch")}
     backbone = fm.FMFoundationBackbone(**dims)
     backbone.load_state_dict(shared["state"], strict=True)
     backbone.requires_grad_(False).eval()
     del shared
-    base = _pt(weights / "substrate/fm_known_plugins_ema.pt")
+    base = _uni_checkpoint(weights, "substrate/fm_known_plugins_ema.pt")
     # Both endpoint-specific plugins override the Known-6 defaults. The Wan21
     # identity has no learned projection, so only check the base state here.
     known = torch.nn.ModuleDict(
@@ -64,7 +88,7 @@ def _plugins(fm, weights, *, wan_only=False):
     del base, known
 
     def direction(codec, side):
-        ck = _pt(weights / "adapters" / f"adapter_fm_{codec}_ema.pt")
+        ck = _uni_checkpoint(weights, f"adapters/adapter_fm_{codec}_ema.pt")
         expected = "wan22_4x_wan4x_t2" if side == "enc" else "wan4x_ltx4x"
         if ck["vae"] != codec or ck.get("graft_" + side) != expected:
             raise ValueError(f"Expected {codec} graft_{side}={expected}")

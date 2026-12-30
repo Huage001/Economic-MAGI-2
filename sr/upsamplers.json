@@ -1,0 +1,36 @@
+{
+  "repo": "Huage001/Economic-MAGI-2",
+  "revision": "280f1c18358e97fa81d2031f7242a16e8927699f",
+  "files": {
+    "fm_backbone_ema.safetensors": {
+      "path": "Upsampler_LTX25/fm_backbone_ema.safetensors",
+      "size": 216037648,
+      "sha256": "5c25b12ab041cf122294581fb522a4dcb520db626671a947917ac075ac3d83aa"
+    },
+    "fm_known_plugins_ema.safetensors": {
+      "path": "Upsampler_LTX25/fm_known_plugins_ema.safetensors",
+      "size": 155005168,
+      "sha256": "7634d4c9259a096542a0bd646d9738d87eaf3ec3a0ef4d8f8958813a7a2a021d"
+    },
+    "adapter_fm_wan22_ema.safetensors": {
+      "path": "Upsampler_LTX25/adapter_fm_wan22_ema.safetensors",
+      "size": 172554952,
+      "sha256": "413f2bbe5b05cec4217e1bc7e6d4abc4b97bac69ff07f4c8efd6609c8c44c4f5"
+    },
+    "adapter_fm_ltx23_ema.safetensors": {
+      "path": "Upsampler_LTX25/adapter_fm_ltx23_ema.safetensors",
+      "size": 213679000,
+      "sha256": "f75752daa085f940f283127eb5483af39048f95d1bbee44dd4dcef914914a61a"
+    },
+    "projector.safetensors": {
+      "path": "Upsampler_Wan21/projector.safetensors",
+      "size": 31645112,
+      "sha256": "16ea03e5acfc128fa9e7ec3bb31c72742c6aa96a0e873877736cc324a000c38f"
+    },
+    "decoder_head.safetensors": {
+      "path": "Upsampler_Wan21/decoder_head.safetensors",
+      "size": 8339480,
+      "sha256": "6a00ecd53956020b12c52ed09ed423eb844df86cae2aa930450fd25feea4afd6"
+    }
+  }
+}

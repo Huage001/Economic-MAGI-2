@@ -24,7 +24,7 @@ python prepare_base.py --all
 - 默认写入 `$MAGI2_ASSETS/ckpt`。可在加载 `env.sh` 前设置 `MAGI2_CKPT_ROOT`。下载器尊重 `MAGI2_BF16_DIR` 和 `WAN22_VAE`，若本地检查工具只识别默认布局，请将标准路径软链接到对应的现有目录或文件。
 - `python prepare_base.py --aux --list` 可离线查看版本与目标路径。改用 `--check` 离线核对文件大小，追加 `--verify` 还会读取每个已有文件，核对 LFS SHA-256 或 Git blob 标识。
 - 新下载文件发布前自动校验内容，已有文件异常时报告错误并保留原件。中断后在原目录重复执行即可复用 Hub 暂存数据。默认最多同时下载 8 个文件，支持 `--workers` 和 `MAGI2_DOWNLOAD_WORKERS`。
-- 四位权重由 [prepare_quant.py](../prepare_quant.py) 独立管理，成品仓库地址默认留空。超分另用 `python sr/assets.py --backend ltx`、`wan21` 或 `all`，详见 [Wan 和 LTX 超分权重](SR_ASSETS.md)。
+- 四位权重由 [prepare_quant.py](../prepare_quant.py) 独立管理，默认从 [Huage001/Economic-MAGI-2](https://huggingface.co/Huage001/Economic-MAGI-2) 下载对应的 [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)。超分另用 `python sr/assets.py --backend ltx`、`wan21` 或 `all`，详见 [Wan 和 LTX 超分权重](SR_ASSETS.md)。
 
 ## 1. 目录
 
@@ -67,7 +67,7 @@ MAGI2_QUANT=int8 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 | `MAGI2_MXFP4_SOURCE` | 行为 |
 | --- | --- |
-| `auto`（默认） | 已有清单就加载并核对。否则有 `MAGI2_MXFP4_URL` 就下载，未配置 URL 就从 BF16 转换。 |
+| `auto`（默认） | 优先复用成品或续跑未完成的转换。新任务直接下载 MXFP4。 |
 | `local` | 只校验和加载本地成品。 |
 | `download` | 在成品缺失时，从配置的 Hugging Face 仓库下载。 |
 | `quantize` | 在成品缺失时，按 [量化脚本说明](../opt/quant/README.md) 先准备校准数据，再将 BF16 转换成 MXFP4。 |
@@ -82,10 +82,10 @@ MAGI2_MXFP4_SOURCE=quantize MAGI2_MXFP4_SMOOTH=head025 \
   MAGI2_MXFP4_DIR="$MAGI2_CKPT_ROOT/mxfp4-head025" bash opt/serve_magi2.sh start
 ```
 
-下载地址预留在 [env.sh](../env.sh) 的 `MAGI2_MXFP4_URL`，默认留空。填入 Hugging Face 模型仓库链接或 `组织/模型名`，文件需位于仓库根目录，私有模型通过本地 Hugging Face 登录凭据或 `HF_TOKEN` 鉴权。`MAGI2_MXFP4_REVISION` 默认 `main`，可指定提交版本，`MAGI2_DOWNLOAD_WORKERS` 默认 16。下载进程单独启用网络，使用 Hub 自带断点续传，先写入目标旁的暂存目录，校验清单后再发布。推理进程保持离线。
+默认使用 `hf://Huage001/Economic-MAGI-2/MXFP4`，可用 `MAGI2_MXFP4_URL` 指向其他模型目录。`MAGI2_MXFP4_REVISION` 默认 `main`，可指定提交版本，`MAGI2_DOWNLOAD_WORKERS` 默认 16。下载进程单独启用网络，使用 Hub 自带断点续传，先写入目标旁的暂存目录，校验清单后再发布。推理进程保持离线。
 
 ```bash
-# 配置好 MAGI2_MXFP4_URL 后执行，示例仅展示可覆盖的并发数
+# 使用内置 MXFP4 路径，可调整下载并发数
 MAGI2_MXFP4_SOURCE=download MAGI2_DOWNLOAD_WORKERS=16 bash opt/serve_magi2.sh start
 ```
 
@@ -93,14 +93,14 @@ MAGI2_MXFP4_SOURCE=download MAGI2_DOWNLOAD_WORKERS=16 bash opt/serve_magi2.sh st
 
 ## 4. UniLatent 和两个 Wan VAE
 
-按 [sr/manifest.json](../sr/manifest.json) 取得 `RedRoman/UniLatent` 的 12 个文件。每行 `path` 相对于 `UNI_ROOT`，默认是 `$MAGI2_SR_CKPT_ROOT/UniLatent`。下方花括号表示多份独立文件。
+使用 `python sr/assets.py --backend ltx` 从 [Upsampler_LTX25](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) 下载以下四个 safetensors，从 [RedRoman/UniLatent](../sr/manifest.json) 下载八份 support profiles。已有旧目录中的 .pt 文件可以复用。
 
 ```text
 UniLatent/
-  adapters/adapter_fm_wan22_ema.pt
-  adapters/adapter_fm_ltx23_ema.pt
-  substrate/fm_backbone_ema.pt
-  substrate/fm_known_plugins_ema.pt
+  adapter_fm_wan22_ema.safetensors
+  adapter_fm_ltx23_ema.safetensors
+  fm_backbone_ema.safetensors
+  fm_known_plugins_ema.safetensors
   support_profiles/support_wan22_T{33,49,65}.npz
   support_profiles/support_wan21_T{33,49,65}.npz
   support_profiles/support_ltx23_T{33,65}.npz
@@ -149,24 +149,24 @@ MAGI2_QUANT=mxfp4 bash sr/run_sr.sh check
 
 ## 6. 可选的 Wan 2.1 FlashVSR
 
-把 [FlashVSR 权重清单](../sr/vendor/flash/weights.sha256) 中的五个文件放在 `$MAGI2_SR_CKPT_ROOT/FlashVSR/weights/`，或通过 `WAN21_FLASH_WEIGHTS` 指向实际目录。
+运行 `python sr/assets.py --backend wan21` 自动从 [Upsampler_Wan21](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_Wan21) 下载配套投影器和解码头，并获取其余上游组件。默认目录 `$MAGI2_ASSETS/sr/ckpt/FlashVSR/weights/`，也可设置 `WAN21_FLASH_WEIGHTS`。
 
 | 文件 | 来源和作用 |
 | --- | --- |
 | [diffusion_pytorch_model_streaming_dmd.safetensors](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/blob/main/diffusion_pytorch_model_streaming_dmd.safetensors) | 官方 FlashVSR-v1.1 的 30 层单步 DiT |
 | [TCDecoder.ckpt](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/blob/main/TCDecoder.ckpt) | 官方 Tiny 条件解码器，沿用高分辨率 latent 对应的首层卷积及后续解码层 |
 | [posi_prompt.pth](https://github.com/OpenImagingLab/FlashVSR/blob/main/examples/WanVSR/prompt_tensor/posi_prompt.pth) | 官方预计算文本条件，初始化交叉注意力 KV 缓存 |
-| `projector_21000.pt` | 配套的 Wan latent 投影器，生成 DiT 条件和解码用的 256 通道特征 |
-| `decoder_head_1950.safetensors` | 配套的解码条件网络，第二阶段第 1,950 步，2,084,480 个参数 |
+| `projector.safetensors` | 配套的 Wan latent 投影器，生成 DiT 条件和解码用的 256 通道特征 |
+| `decoder_head.safetensors` | 配套的解码条件网络，第二阶段第 1,950 步，2,084,480 个参数 |
 
-[官方 Tiny 示例](https://github.com/OpenImagingLab/FlashVSR/blob/main/examples/WanVSR/infer_flashvsr_v1.1_tiny.py) 用 `LQ_proj_in.ckpt` 接收 RGB 视频。本链路用 UniLatent 把 MAGI 的 Wan 2.2 latent 映射到 Wan 2.1，直接交给上述投影器。最后两个文件必须配套，下载官方仓库后仍需单独准备。加载时会检查解码头记录的投影器及 TCDecoder 哈希。
+[官方 Tiny 示例](https://github.com/OpenImagingLab/FlashVSR/blob/main/examples/WanVSR/infer_flashvsr_v1.1_tiny.py) 用 `LQ_proj_in.ckpt` 接收 RGB 视频。本链路用 UniLatent 把 MAGI 的 Wan 2.2 latent 映射到 Wan 2.1，直接交给上述投影器。最后两个文件必须配套，已纳入自动下载。加载时会检查解码头记录的投影器及 TCDecoder 哈希。
 
 在[分块推理](../sr/flash_grid.py)中，[解码头](../sr/vendor/flash/wan_sr/adapter.py)拼接 256 通道特征和原始 16 通道 Wan latent，输出 512 通道条件。TCDecoder 首层保留处理高分辨率 latent 的 16 个输入通道及偏置，用这份条件替代原本由 768 个 RGB 条件通道计算的贡献，在第一次 ReLU 前相加。这里无需读取原片或按 RGB 参考校色。×4 在 latent 空间串联两次 ×2，最后只解码一次。
 
 默认目录可按下面的命令校验。
 
 ```bash
-(cd "$MAGI2_SR_CKPT_ROOT/FlashVSR" && sha256sum -c "$MAGI2_HOME/sr/vendor/flash/weights.sha256")
+python sr/assets.py --backend wan21 --check --verify
 ```
 
 常驻模式下 Wan 与 LTX 共用服务，需要以上第 4、5 节文件。`GET /health` 的 `sr_backends` 应含 `wan21`。独立后处理时按[超分清单](SR_ASSETS.md)单独准备 Wan 权重即可。只有基础模型时，设置 `MAGI2_RESIDENT_SR=0`。

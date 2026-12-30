@@ -127,12 +127,10 @@ def preflight(phases, context):
         files.extend(uni[k] for k in ("wan_vae", "anchor_vae"))
         if "map" in phases:
             files.append(uni["ltx_vae"])
-        for e in json.loads((BASE / "manifest.json").read_text()):
-            if "map" not in phases and "ltx" in e["path"]:
-                continue
-            f = uni["weights"] / e["path"]
-            if not f.is_file() or f.stat().st_size != e["size"]:
-                failed.append(str(f))
+        from assets import uni_inventory
+        for asset in uni_inventory(uni["weights"], need_ltx="map" in phases):
+            if not asset.dest.is_file() or asset.dest.stat().st_size != asset.size:
+                failed.append(str(asset.dest))
     if "wan21" in phases:
         from flash_backend import WEIGHTS, available
         if not available():
