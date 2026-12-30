@@ -1,99 +1,101 @@
-# Ascend 950DT 验证记录
+# Ascend 950DT validation results
 
-## MXFP4 成品使用的校准
+**English** · [中文](VALIDATION_zh.md)
 
-原转换器 `opt/quant/quantize_magi2_4bit.py` 同时支持多套配方。这里核对实际产物，不能仅从原脚本的参数默认值推断。分支内的实现为 [quantize_mxfp4.py](../opt/quant/quantize_mxfp4.py) 和 [collect_calib_amax.py](../opt/quant/collect_calib_amax.py)。
+## Calibration used for the MXFP4 checkpoint
 
-1. 原部署的 `logs/calib_amax.log` 记录三条提示词，每条采样四个去噪步。原始激活峰值文件有 72 个张量，写入时间早于 MXFP4 专家分片。`logs/quantize_4bit.log` 记录 `mx_smooth=(gu:head025, dn:none)`。
-2. `mxfp4_manifest.json` 的格式为 `magi2-mxfp4-h32-g32-v1`，`smooth_gu=head025`、`smooth_dn=none`。检查全部分片头，576 个 Gate/Up 分片均含非恒等的 `inv`，576 个 Down 分片都不含 `inv`。
-3. 从原始 BF16 取 `block.layers.2.mlp.moe_mlp.W_gate_up` 的前 256 个专家，对比现有 `experts-001-000000.safetensors`。两次使用相同的 H32、MX 格式与分组。下表列的是存储字节或元素差异，不是视频误差。
+The original converter, `opt/quant/quantize_magi2_4bit.py`, supported several recipes. Its default arguments alone cannot identify the recipe used to produce a checkpoint. The checks below examine the actual files. This branch implements conversion and calibration in [quantize_mxfp4.py](../opt/quant/quantize_mxfp4.py) and [collect_calib_amax.py](../opt/quant/collect_calib_amax.py).
 
-| 对比 | `qw` 不同字节 / 总字节 | `sw` 不同字节 / 总字节 | `inv` 不同 BF16 元素 |
+1. The original deployment recorded three prompts in `logs/calib_amax.log`, with four denoising steps sampled per prompt. The activation peak file contained 72 tensors and predated the MXFP4 expert shards. The entry in `logs/quantize_4bit.log` was `mx_smooth=(gu:head025, dn:none)`.
+2. The format in `mxfp4_manifest.json` was `magi2-mxfp4-h32-g32-v1`, with `smooth_gu=head025` and `smooth_dn=none`. Inspection of every shard header confirmed that all 576 Gate/Up shards contained a non-identity `inv` and all 576 Down shards omitted `inv`.
+3. The comparison used the first 256 experts of `block.layers.2.mlp.moe_mlp.W_gate_up` from the original BF16 weights and the existing `experts-001-000000.safetensors`. Both conversions used the same H32 transform, MX format and grouping. The table measures differences in stored bytes or elements. It does not measure video error.
+
+| Comparison | `qw` differing / total bytes | `sw` differing / total bytes | `inv` differing BF16 elements |
 | --- | ---: | ---: | ---: |
-| 不平滑 `none` | 245,076,467 / 268,435,456 | 16,777,216 / 16,777,216 | 不产生 `inv` |
-| 原始统计 + `head025` | 0 / 268,435,456 | 0 / 16,777,216 | 0 / 512 |
+| No smoothing (`none`) | 245,076,467 / 268,435,456 | 16,777,216 / 16,777,216 | No `inv` generated |
+| Original statistics + `head025` | 0 / 268,435,456 | 0 / 16,777,216 | 0 / 512 |
 
-此外，在独立目录复用其他分片并模拟中断，启动准备流程实际补算第 2 层首个头的 Gate/Up 和 Down。生成的索引和清单与原件一致，两个分片所有张量逐元素一致。本次没有从零重新采集全套激活，也没有重做 1,152 个分片。无需任何校准数据即可加载现有成品或运行动态 INT8。
+A separate test simulated an interruption in an isolated directory. The startup preparation step reused the remaining shards and rebuilt Gate/Up and Down for the first head of layer 2. The index and manifest matched the originals. Every tensor in both shards matched element by element. This test did not recollect all activation statistics or rebuild all 1,152 shards. Loading an existing checkpoint and running dynamic INT8 both work without calibration data.
 
-## Ascend950 分支回归
+## Ascend950 branch regression tests
 
-4 卡、同一提示词 `A red fox walks through fresh snow among pine trees.`、seed 42，使用独立端口、真实 40 层和常驻 TP4 LTX。下表时间为客户端 `wall_s`，不含模型首次启动，包含请求、解码、音视频封装和所选超分。短片用来验证配置，不宜直接用于比较量化速度。
+The runs used 4 devices, a dedicated port, all 40 layers and a resident TP4 LTX model. Each used the prompt `A red fox walks through fresh snow among pine trees.` and seed 42. Client `wall_s` includes the request, decoding, audio/video muxing and any selected super-resolution. It excludes initial model startup. The short clips check configuration and are unsuitable for direct quantization speed comparisons.
 
-| MXFP4 场景 | 原片 | 超分结果 | 耗时 |
+| MXFP4 configuration | Base video | Upscaled video | Time |
 | --- | --- | --- | ---: |
-| 全注意力预热，TeaCache 开启 | 448×256，25 帧，12.5 fps | 关闭 | 11.373 s |
-| 10 秒，稀疏注意力和 TeaCache，完整 16 步 | 896×512，125 帧，12.5 fps | 1792×1024，249 帧，25 fps | 77.451 s |
-| 自定义分辨率，关闭稀疏和 TeaCache，75% 交接，噪声 0.4，LTX 1 步 | 448×256，50 帧，25 fps | 896×512，50 帧，25 fps | 9.282 s |
+| Full attention warmup with TeaCache | 448×256, 25 frames, 12.5 fps | Off | 11.373 s |
+| 10 seconds, sparse attention and TeaCache, all 16 steps | 896×512, 125 frames, 12.5 fps | 1792×1024, 249 frames, 25 fps | 77.451 s |
+| Custom dimensions, sparse attention and TeaCache off, 75% handoff, noise 0.4, 1 LTX step | 448×256, 50 frames, 25 fps | 896×512, 50 frames, 25 fps | 9.282 s |
 
-第三条记录的 `base_steps=12`、`x0_predicted=true`。核对 MP4 的帧数、尺寸、帧率和音轨。10 秒样例在原部署和分支中均跳过第 6、8、10 步，成片并非逐字节相同。以原部署的 4 卡结果为参考，每 4 帧抽样一次，按解码后的 RGB8 计算总体 PSNR，原片约 28.10 dB，超分约 24.97 dB。仅用于记录该次复跑的差异，无法从中判断主观画质优劣。
+The third run recorded `base_steps=12` and `x0_predicted=true`. The MP4 checks covered frame count, dimensions, frame rate and audio tracks. For the 10-second sample, both the original deployment and this branch skipped steps 6, 8 and 10. The output files differed at the byte level. Using the original 4-device run as the reference, sampling every 4 frames and computing aggregate PSNR on decoded RGB8 gave about 28.10 dB for the base video and 24.97 dB after upscaling. These numbers describe the difference on this rerun only. They do not establish subjective quality.
 
-最终启动器另在 4 至 7 号卡验证了 40 层 Rust MXFP4 加常驻 TP4。448×256、2 秒、12.5 fps，稀疏与 TeaCache 开启，75% 交接，LTX 1 步。首条请求用时 13.794 秒，成片 896×512、49 帧、25 fps，含一条音轨。
+A separate test of the final launcher used devices 4 through 7, the 40-layer Rust MXFP4 implementation and resident TP4 LTX. It ran 448×256 for 2 seconds at 12.5 fps with sparse attention and TeaCache enabled, a 75% handoff and 1 LTX step. The first request took 13.794 seconds and produced 49 frames at 896×512 and 25 fps with one audio track.
 
-## Wan 2.1 FlashVSR 10 秒实测
+## Wan 2.1 FlashVSR benchmarks for 10-second videos
 
-在 4 张 950DT 上运行 40 层 Rust MXFP4-H32，沿用上面的狐狸提示词和 seed 42。先按[清单](../sr/vendor/flash/weights.sha256)核对了全部 5 个文件的 SHA-256。下表每条视频均为 10 秒，基础阶段显式开启 `--sparse --teacache`，超分设置 `FLASHVSR_ATTN=bsa`。
+The 40-layer Rust MXFP4-H32 runs used 4 Ascend 950DT devices with the same fox prompt and seed 42. All 5 files passed SHA-256 checks against the [manifest](../sr/vendor/flash/weights.sha256). Every video lasted 10 seconds. Base generation explicitly enabled `--sparse --teacache`, and super-resolution used `FLASHVSR_ATTN=bsa`.
 
-| 输入 | 交接 | 输出 | 帧率和帧数 | 基础生成 | Wan 超分 | Wan BSA 调用 |
+| Input | Handoff | Output | Frame rate and count | Base generation | Wan upscaling | Wan BSA calls |
 | --- | --- | --- | --- | ---: | ---: | ---: |
-| 448×256 | 16/16 | ×2 → 896×512 | 12.5 fps，125 帧 | 15.215 s | 3.742 s | 840 |
-| 448×256 | 16/16 | ×4 → 1792×1024 | 12.5 fps，125 帧 | 同一份输入 | 8.791 s | 2,520 |
-| 896×512 | 16/16 | ×2 → 1792×1024 | 12.5 fps，125 帧 | 48.863 s | 8.450 s | 1,680 |
-| 896×512 | 16/16 | ×4 → 3584×2048 | 12.5 fps，125 帧 | 同一份输入 | 32.140 s | 7,980 |
-| 1280×720 | 16/16 | ×2 → 2560×1440 | 12.5 fps，125 帧 | 115.004 s | 17.305 s | 3,360 |
-| 1280×720 | 16/16 | ×4 → 5120×2880 | 12.5 fps，125 帧 | 同一份输入 | 80.810 s | 19,740 |
-| 448×256 | 12/16 | ×4 → 1792×1024 | 25 fps，250 帧 | 18.312 s | 15.808 s | 5,400 |
+| 448×256 | 16/16 | ×2 → 896×512 | 12.5 fps, 125 frames | 15.215 s | 3.742 s | 840 |
+| 448×256 | 16/16 | ×4 → 1792×1024 | 12.5 fps, 125 frames | Same input | 8.791 s | 2,520 |
+| 896×512 | 16/16 | ×2 → 1792×1024 | 12.5 fps, 125 frames | 48.863 s | 8.450 s | 1,680 |
+| 896×512 | 16/16 | ×4 → 3584×2048 | 12.5 fps, 125 frames | Same input | 32.140 s | 7,980 |
+| 1280×720 | 16/16 | ×2 → 2560×1440 | 12.5 fps, 125 frames | 115.004 s | 17.305 s | 3,360 |
+| 1280×720 | 16/16 | ×4 → 5120×2880 | 12.5 fps, 125 frames | Same input | 80.810 s | 19,740 |
+| 448×256 | 12/16 | ×4 → 1792×1024 | 25 fps, 250 frames | 18.312 s | 15.808 s | 5,400 |
 
-基础耗时取 `job.json` 的 `timings.total_s`，超分耗时取 `result.wan21.x{2,4}.json` 的 `wall_s`，包括映射、激活、分块推理、卸载和封装。两列均不含服务启动和客户端等待，复用文本缓存和已加载的 Wan 权重。每组 ×2 和 ×4 读取同一份导出，每次 ×4 都从低分辨率 latent 重新跑两级。上述为单次实测。
+Base time is `timings.total_s` from `job.json`. Super-resolution time is `wall_s` from `result.wan21.x{2,4}.json` and includes mapping, model activation, tiled inference, offloading and muxing. Both exclude service startup and client wait time. The runs reused cached text conditioning and loaded Wan weights. Each ×2 and ×4 pair shared one export. Every ×4 run started from the low-resolution latent and ran both stages again. Each entry is a single measurement.
 
-Wan 按空间块分配计算，每卡一份模型。448×256 的首级只有两块，896×512 的首级有四块。所有请求的 `loads_by_rank` 均为 `[1,1,1,1]`，请求之间 DiT 回到主机内存。未发生稠密注意力回退。表中记录的是调用次数，不能用来推算稀疏率。
+Wan distributes spatial tiles across devices, with one model replica per device. The first stage used only two tiles at 448×256 and four at 896×512. Every request recorded `loads_by_rank` of `[1,1,1,1]`. The DiT returned to host memory between requests. There was no fallback to dense attention. The BSA call counts do not indicate sparsity.
 
-720p ×4 的两级分别有 8 块和 39 块，用时 5.208 秒和 36.732 秒。生成 5120×2880 成片时，拼接、编码和音视频封装合计用时 35.482 秒，约占本次超分时间的 44%。从主机内存激活 Wan 用时 0.311 秒。
+For 720p ×4, the two stages processed 8 and 39 tiles in 5.208 and 36.732 seconds, respectively. Stitching, encoding and muxing the 5120×2880 output took 35.482 seconds in total, about 44% of this super-resolution run. Activating Wan from host memory took 0.311 seconds.
 
-逐帧解码核查了尺寸、帧数、帧间隔和画面变化。各条超分任务的输入 PCM 哈希均与原始导出相符，输出 AAC 解码为 44.1 kHz 双声道，每声道 441,000 个样本。Wan 只做空间超分。
+Frame-by-frame decoding verified dimensions, frame counts, frame intervals and visual changes. Every upscaling job had an input PCM hash matching the original export. Output AAC decoded to 44.1 kHz stereo with 441,000 samples per channel. Wan only increases spatial resolution.
 
-25 fps 请求在第 12 步由 velocity 预测 x₀，再执行 Wan ×4。客户端从发出请求到成片用时 34.295 秒。原片和超分输出均按 25 fps 规则在 249 帧后复制一次末帧。
+The 25 fps request predicted x₀ from the velocity at step 12, then ran Wan ×4. The client measured 34.295 seconds from request to final video. Following the 25 fps convention, both the base and upscaled videos duplicated the last frame once after 249 frames.
 
-### 256p 下的基础阶段对照
+### Base generation comparison at 256p
 
-固定 448×256、10 秒、12.5 fps、16 步、Wan ×4。各组共用相同的提示词、种子和常驻服务。表中合计为两个阶段耗时之和。
+All configurations used 448×256, 10 seconds, 12.5 fps, 16 steps and Wan ×4 with the same prompt, seed and persistent service. The total is the sum of the two stage times.
 
-| 基础注意力 | TeaCache | 基础生成 | Wan ×4 | 合计 |
+| Base attention | TeaCache | Base generation | Wan ×4 | Total |
 | --- | --- | ---: | ---: | ---: |
-| 全注意力 | 关闭 | 16.674 s | 8.950 s | 25.624 s |
-| 全注意力 | 开启 | 13.684 s | 8.849 s | 22.533 s |
-| 强制混合稀疏 | 关闭 | 16.386 s | 8.793 s | 25.179 s |
-| 强制混合稀疏 | 开启 | 15.215 s | 8.791 s | 24.006 s |
+| Full attention | Off | 16.674 s | 8.950 s | 25.624 s |
+| Full attention | On | 13.684 s | 8.849 s | 22.533 s |
+| Forced hybrid sparse | Off | 16.386 s | 8.793 s | 25.179 s |
+| Forced hybrid sparse | On | 15.215 s | 8.791 s | 24.006 s |
 
-本次最快的是全注意力加 TeaCache，对应默认自动策略。该尺寸正好有 14,336 个视频 token，低于自动开启稀疏的 14,337 阈值。两组 TeaCache 都跳过了第 6、8、10 步。检查四组 ×4 成片第 1、5、9 秒的抽帧，未发现明显网格伪影。单个种子的抽帧无法反映全部场景的时序稳定性。
+Full attention with TeaCache was fastest in this test, matching the default automatic policy. This resolution has exactly 14,336 video tokens, just below the automatic sparse attention threshold of 14,337. Both TeaCache runs skipped steps 6, 8 and 10. Frames sampled at 1, 5 and 9 seconds from all four ×4 videos showed no obvious grid artifacts. Frames from one seed cannot establish temporal stability across all scenes.
 
-## INT8 启动量化
+## INT8 quantization at startup
 
-4 卡从原始 BF16 分片启动，关闭持久化专家缓存。冷启动计时包含共享盘读取、量化、Qwen、两套 VAE 及常驻 TP4 超分预热，服务报告 652.42 秒。测试期间手动并行预读了部分尚未加载的 BF16 分片，实际时间依存储与文件缓存状态变化。40 层全部载入，每卡专家量化数据 108.63 GiB，60 个头常驻，84 个头从主机流式读入，使用 3 个预取槽。
+The 4-device run started from original BF16 shards with the persistent expert cache disabled. The service reported a cold start of 652.42 seconds, including shared storage reads, quantization, Qwen, both VAEs and resident TP4 super-resolution warmup. Some pending BF16 shards were manually prefetched in parallel during the test. Actual timing depends on storage and the filesystem cache. All 40 layers loaded. Each device had 108.63 GiB of quantized expert data, with 60 heads resident and 84 streamed from the host through 3 prefetch slots.
 
-全注意力首条请求为 448×256、2 秒、12.5 fps、TeaCache、75% 交接、LTX 1 步。端到端 37.119 秒，含首次文本编码 4.256 秒和去噪 30.080 秒。视频为 896×512、49 帧、25 fps，含一条音轨。
+The first request used full attention at 448×256 for 2 seconds at 12.5 fps, TeaCache, a 75% handoff and 1 LTX step. End-to-end time was 37.119 seconds, including 4.256 seconds for initial text encoding and 30.080 seconds for denoising. The result had 49 frames at 896×512 and 25 fps with one audio track.
 
-在同一 INT8 进程上连续发起第二条请求，改用 Spark-H3 + BSA，其余设置相同。总耗时 32.631 秒，基础生成 30.634 秒、超分 1.823 秒。帧数、分辨率、帧率和音轨核验通过。第二条请求复用了文本缓存，因此两次耗时不能直接用于计算稀疏收益。两次超分均记录 `audio_forward=true`、`audio_noise=0`。
+The next request on the same INT8 process switched to Spark-H3 + BSA and kept all other settings. It took 32.631 seconds in total, with 30.634 seconds for base generation and 1.823 seconds for super-resolution. The frame count, dimensions, frame rate and audio track passed verification. The second request reused cached text conditioning, so the timing difference cannot isolate the benefit of sparse attention. Both super-resolution runs recorded `audio_forward=true` and `audio_noise=0`.
 
-## 原部署多卡参考
+## Multi-device reference from the original deployment
 
-同一台 950DT 上移植前的 MXFP4-H32 原始部署，10 秒样例、相同 896×512 到 1792×1024 设定。启动时间单列，使用预热后的请求比较。本表没有把旧部署数据计作新分支的全卡数复测。
+These numbers come from the original MXFP4-H32 deployment on the same 950DT machine before the port. All runs used the same 10-second 896×512 to 1792×1024 configuration. Startup time is listed separately. Compare requests after warmup. These historical runs do not establish coverage of every device count on the new branch.
 
-| 卡数 | 任务启动至就绪 | 基础生成 | LTX 超分 | 端到端 |
+| Devices | Launch to ready | Base generation | LTX upscaling | End to end |
 | ---: | ---: | ---: | ---: | ---: |
 | 8 | 112.50 s | 26.17 s | 21.00 s | 47.34 s |
 | 4 | 79.70 s | 49.99 s | 26.43 s | 76.60 s |
 | 2 | 92.75 s | 99.34 s | 37.56 s | 137.08 s |
 | 1 | 114.67 s | 182.70 s | 52.75 s | 235.64 s |
 
-## 复现检查
+## Reproduce the checks
 
 ```bash
 source env.sh
 python opt/native/check_950.py --load
 python -m unittest test_generate test_startup inference.server.test_a5 quant.test_quantize
 source sr/ltx_env.sh
-# 选择一张空闲卡
+# Select an idle device
 ASCEND_RT_VISIBLE_DEVICES=0 LTX_TEST_NPU=npu:0 python -m unittest discover -s sr -p 'test_*.py'
 ```
 
-在 950 上从源码编译 Rust、C++ 桥接和 14 个 Ascend C 扩展，17 个二进制文件通过架构检查，运行时库加载与算子注册检查通过。基础与启动测试 54 项、超分测试 51 项全部通过。覆盖了动态 INT8、MXFP4、API、分卡、稀疏与 TeaCache、两种超分的显存交接，以及 950 原生 BSA 与参考计算的数值比较。MXFP4 下载地址预留，下载阶段仅用模拟仓库验证暂存和发布逻辑。
+The 950 build compiled Rust, the C++ bridge and 14 Ascend C extensions from source. All 17 binaries passed architecture checks. Runtime libraries loaded and operators registered successfully. All 54 base and startup tests and all 51 super-resolution tests passed. Coverage included dynamic INT8, MXFP4, the API, device assignment, sparse attention, TeaCache, device memory handoff for both upscalers and a numerical comparison of native 950 BSA against the reference. At the time of testing, the MXFP4 download URL was a placeholder. Only staging and publication were tested with a mock repository.

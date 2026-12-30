@@ -1,63 +1,65 @@
-# Ascend950 推理指南
+# Ascend950 inference guide
 
-## 一次运行完整链路
+**English** · [中文](USAGE_zh.md)
 
-在仓库根目录按[权重说明](WEIGHTS.md)设置路径。`bash example.sh` 和不带任何参数的 `bash run.sh` 执行同一个示例。未指定设备时默认使用 4 张卡，950DT 使用 MXFP4。
+## Run the full pipeline in one command
 
-默认生成 896×512、12.5 fps、10 秒的原片，再经 LTX 空间和时间各 ×2，输出 1792×1024、25 fps、249 帧的视频。LTX 默认细化两步，视频 sigma 为 `0.725 → 0.421875 → 0`。音频保持干净并参与联合前向，封装时使用原始音轨。
+From the repository root, set the paths as described in the [weights guide](WEIGHTS.md). `bash example.sh` and `bash run.sh` with no arguments run the same example. If you omit the device list, the example uses 4 devices. On the 950DT, it uses MXFP4.
+
+By default, MAGI generates a 10-second base video at 896×512 and 12.5 fps. LTX applies 2× spatial and 2× temporal upsampling, producing 249 frames at 1792×1024 and 25 fps. The default LTX refinement uses two steps with the video sigma schedule `0.725 → 0.421875 → 0`. The audio participates in the joint forward passes without added noise. The final video is muxed with the original audio track.
 
 ```bash
 source env.sh
-# 离线预览，不加载权重
+# Preview offline without loading weights
 bash example.sh --dry-run
-# 首次运行先准备文本编码器和 VAE
+# Prepare the text encoder and VAE before the first run
 python prepare_base.py --aux
-# 运行默认任务，结束后释放本次启动的服务
+# Run the default job and stop any service it started when the job finishes
 bash example.sh
-# 也可另选设备与超分后端
+# Alternatively, select the devices and super-resolution backend
 bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 ```
 
-示例在 1、2、4、8 张卡上默认使用常驻 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录。缺少默认四位模型时，启动器从 `hf://Huage001/Economic-MAGI-2/MXFP4` 下载本分支所需的文件。已有全部权重可用 `MAGI2_SR_SOURCE=local bash example.sh --source local` 离线运行。
+By default, the example keeps LTX resident on 1, 2, 4, or 8 devices. Wan runs in separate stages by default. Set `MAGI2_RESIDENT_SR=0` to force separate stages. The launcher looks for quantized weights in the local directory first. If the default 4-bit model is missing, it downloads the files this branch needs from `hf://Huage001/Economic-MAGI-2/MXFP4`. If you already have all the weights, run `MAGI2_SR_SOURCE=local bash example.sh --source local` to work offline.
 
-选择动态 INT8 或本地四位量化时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。详见[量化配方](QUANT_RECIPES.md)和[超分资源](SR_ASSETS.md)。
+For dynamic INT8 or local 4-bit quantization, first run `python prepare_base.py --all` to prepare the original BF16 model and auxiliary models. Use `--quant w8a8` for dynamic INT8 or `--source quantize` for 4-bit conversion. See the [quantization recipes](QUANT_RECIPES.md) and [super-resolution assets](SR_ASSETS.md).
 
-`bash run.sh` 带参数时沿用原片入口，例如 `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`。已有常驻服务时，使用 `generate.py` 提交请求。该客户端默认只生成原片，可加 `--sr` 开启 LTX，或加 `--export-latent` 仅额外导出 Wan latent，供[独立后处理](../sr/COLD.md)使用。
+With arguments, `bash run.sh` uses the base video generation entry point, as in `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`. If the resident service is already running, submit requests with `generate.py`. The client generates only the base video by default. Add `--sr` to enable LTX, or use `--export-latent` to also save the Wan latent for [standalone post-processing](../sr/COLD.md).
 
-## 使用常驻服务
+## Use the resident service
 
-执行 `source env.sh`。客户端会按 `/health` 中的 `world_size` 把后处理交给同一组进程。每个代码目录管理一个服务，默认日志在 `logs/magi2_api.log`，任务在 `output/api_videos/<job_id>/`。客户端和服务要能访问相同的任务目录与本地套接字。
+Run `source env.sh`. The client reads `world_size` from `/health` and sends post-processing to the same group of processes. Each checkout manages one service. By default, the service writes logs to `logs/magi2_api.log` and saves jobs in `output/api_videos/<job_id>/`. The client and service must both have access to the same job directory and local socket.
 
-### 分卡与模型
+### Devices and model selection
 
 ```bash
-export MAGI2_DEVICES=0,1,2,3       # 也可设为 0、0,1 或 0,1,2,3,4,5,6,7
+export MAGI2_DEVICES=0,1,2,3       # Also accepts "0", "0,1", or "0,1,2,3,4,5,6,7"
 export MAGI2_API_PORT=8088
-export MAGI2_QUANT=mxfp4           # 或 int8
-export MAGI2_RESIDENT_SR=1          # 仅生成原片时可以设为 0
+export MAGI2_QUANT=mxfp4           # Or int8
+export MAGI2_RESIDENT_SR=1          # Set to 0 if you only need the base video
 bash opt/serve_magi2.sh start
 curl -fsS "http://127.0.0.1:$MAGI2_API_PORT/health"
 ```
 
-`start` 先准备量化权重，再启动后台服务。`logs` 查看进度，`status` 查看状态，`stop` 和 `restart` 会检查是否有排队或运行中的任务。更改卡数或量化模式需要重启。`generate.py --quant` 只校验当前模型。单次运行基础模型也可以用以下命令，先确保选中的卡空闲。
+The `start` command prepares the quantized weights and starts the service in the background. Use `logs` to monitor progress and `status` to check service status. Both `stop` and `restart` check for queued or running jobs. Restart the service after changing the device count or quantization mode. The `generate.py --quant` option only checks the currently loaded model. To run the base model once, make sure the selected devices are idle and run the following command.
 
 ```bash
 MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
   --resolution 448x256 --fps 12.5 --seconds 2 --seed 42
 ```
 
-`run.sh --plan` 只读参数，`--check` 核对已有模型与运行依赖。正常运行支持 `--prompt-file`、`--image`、`--reference-groups` 和 `--samples`，详见 `bash run.sh --help`。服务与一次性推理共用 [Ascend950 参数](../opt/a5_env.sh)。
+`run.sh --plan` only reads the arguments. Use `--check` to verify existing models and runtime dependencies. Normal runs support `--prompt-file`, `--image`, `--reference-groups`, and `--samples`. See `bash run.sh --help` for details. The service and one-off inference runs share the same [Ascend950 settings](../opt/a5_env.sh).
 
-| 卡数 | Qwen 流水并行 | 每卡每个 MoE 层负责的头数 | Rust 分块上限 | 常驻 LTX |
+| Devices | Qwen pipeline parallelism | Heads per MoE layer per device | Rust chunk size limit | Resident LTX |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1 | 16 | 20480 | TP1 |
 | 2 | 2 | 8 | 24576 | TP2 |
 | 4 | 4 | 4 | 24576 | TP4 |
 | 8 | 8 | 2 | 39000 | TP8 |
 
-MAGI 采用序列并行。全注意力默认本地 Q、合并的 KV All-Gather，保留 GQA 和多模态边界，可传 `attn_sp=ulysses` 对照。稀疏注意力按头做 Ulysses 交换。MoE 独立按头分区，每头 256 个专家。显存不足时按头从主机流式读入。超分按需暂时卸载 MAGI 专家，再按预算恢复。
+MAGI uses sequence parallelism. By default, full attention keeps Q local and uses a combined KV All-Gather, preserving GQA and the boundaries between modalities. Pass `attn_sp=ulysses` for comparison. Sparse attention uses a Ulysses exchange across heads. MoE partitions heads independently, with 256 experts per head. When device memory is tight, MAGI streams experts from the host one head at a time. Super-resolution temporarily offloads MAGI experts as needed and restores them within the memory budget.
 
-## 请求参数
+## Request parameters
 
 ```bash
 p="A red fox walks through fresh snow among pine trees."
@@ -69,35 +71,35 @@ python generate.py --prompt "$p" --resolution 256p --fps 12.5 --seconds 10 \
   --sr-backend wan21 --sr-scale 4 --sr-start 100% --dry-run
 ```
 
-| 参数 | 行为 |
+| Parameter | Behavior |
 | --- | --- |
-| `--resolution` | `256p` 为 448×256，`512p` 与 `540p` 均为 896×512，`720p` 为 1280×720。自定义 `宽x高` 的两边须为 16 的倍数，超分每边至少 128 像素。 |
-| `--fps`、`--seconds` | 12.5 或 25 fps，时长 0.5 至 20 秒。按 VAE 时间步取整。用 `--dry-run` 预览帧数和尺寸，不分配显存。长视频和大尺寸仍可能超出显存。 |
-| `--sparse`、`--no-sparse` | 强制混合稀疏或全注意力。省略时，少于 14337 个视频 token 用全注意力，其他用前 4 步 Spark-H3（R=0）和后 12 步 BSA。两段默认均保留 10%。 |
-| `--teacache`、`--no-teacache` | 默认开启，阈值 0.25，最多连续跳 1 次。只作用于基础阶段。 |
-| `--sr-start` | 默认 100%。`75%`、`75` 或 `0.75` 对应 16 步中的 12 步，按向上取整计算。提前结束时使用最后一步 velocity 预测干净样本 x₀ 再交接，需开启超分或导出 latent。 |
-| `--no-sr`、`--sr` | 默认只生成原片。`--sr` 等价于选择 `--sr-backend ltx`。 |
-| `--export-latent` | 只保存原片和 Wan latent，可与 `--sr-start` 配合。与 `--sr`、`--no-sr`、`--sr-backend` 互斥。 |
-| `--sr-backend ltx` | 空间 ×2。12.5 fps 输入再做时间 ×2，25 fps 输入保持帧数。复用固定文本条件和常驻 INT8 LTX，视频块稀疏默认保留 20%。音频参与细化前向，不加噪，复用原音轨。 |
-| `--ltx-noise`、`--ltx-steps` | 默认 0.725 和 2，噪声范围 [0,1]。单独将任一选项设为 0 时跳过 DiT，仅上采样和解码。零值不可与显式正值同时使用。 |
-| `--sr-backend wan21 --sr-scale 2` | Wan 2.1 FlashVSR 可选 ×2 或 ×4，保留原帧率、帧数和音轨。启动前设置 `FLASHVSR_ATTN=auto`、`bsa` 或 `dense`。独立执行默认使用 bsa，要求 950 原生 128×128 BSA。常驻服务默认使用 auto。 |
+| `--resolution` | `256p` selects 448×256, `512p` and `540p` select 896×512, and `720p` selects 1280×720. For custom dimensions in `WIDTHxHEIGHT` format, both dimensions must be multiples of 16. Super-resolution requires at least 128 pixels per side. |
+| `--fps`, `--seconds` | Choose 12.5 or 25 fps and a duration of 0.5 to 20 seconds. The frame count is rounded to match the VAE temporal stride. Use `--dry-run` to preview the frame count and dimensions without allocating device memory. Long videos and high resolutions may still exhaust device memory. |
+| `--sparse`, `--no-sparse` | Force hybrid sparse attention or full attention. If you omit both flags, MAGI uses full attention for fewer than 14337 video tokens. For longer inputs, it uses Spark-H3 (R=0) for the first 4 steps and BSA for the last 12 steps. Both phases default to 10% retention. |
+| `--teacache`, `--no-teacache` | Enabled by default with a threshold of 0.25. TeaCache can skip at most 1 step in a row and applies only to base generation. |
+| `--sr-start` | Defaults to 100%. MAGI rounds the step count up. The values `75%`, `75`, and `0.75` all select 12 of the 16 steps. At early handoff, MAGI uses the velocity from the last executed step to predict the clean sample x₀ before passing it on. Early handoff requires super-resolution or latent export. |
+| `--no-sr`, `--sr` | By default, the client generates only the base video. Using `--sr` is equivalent to selecting `--sr-backend ltx`. |
+| `--export-latent` | Saves only the base video and the Wan latent. You can combine it with `--sr-start`. It is mutually exclusive with `--sr`, `--no-sr`, and `--sr-backend`. |
+| `--sr-backend ltx` | Applies 2× spatial upsampling. For 12.5 fps input, LTX also applies 2× temporal upsampling. For 25 fps input, it preserves the frame count. The service reuses fixed text conditioning and the resident INT8 LTX model. Block-sparse video attention defaults to 20% retention. Audio participates in the refinement passes without added noise. The output uses the original audio track. |
+| `--ltx-noise`, `--ltx-steps` | The defaults are 0.725 and 2, respectively. Noise strength must be in [0,1]. Setting either option to 0 on its own skips the DiT and runs only upsampling and decoding. You cannot set one option to zero and explicitly give the other a positive value. |
+| `--sr-backend wan21 --sr-scale 2` | Wan 2.1 FlashVSR supports 2× or 4× upscaling and preserves the original frame rate, frame count, and audio track. Before startup, set `FLASHVSR_ATTN=auto`, `bsa`, or `dense`. Standalone runs default to `bsa` and require native 128×128 BSA on the 950. The resident service defaults to `auto`. |
 
-LTX 视频初始值为 `(1 - sigma) * 上采样结果 + sigma * 高斯噪声`。未指定 `--ltx-noise` 时，初始强度等于所选时间表的第一个 sigma。
+LTX initializes the video as `(1 - sigma) * upsampled_video + sigma * gaussian_noise`. If you omit `--ltx-noise`, the initial noise strength is the first sigma in the selected schedule.
 
-| `--ltx-steps` | 视频 sigma 时间表 |
+| `--ltx-steps` | Video sigma schedule |
 | --- | --- |
 | 1 | `0.421875 → 0` |
-| 2（默认） | `0.725 → 0.421875 → 0` |
-| 3（原版） | `0.909375 → 0.725 → 0.421875 → 0` |
-| 4 至 2048 | 按原版三步曲线在步序上做线性插值 |
+| 2 (default) | `0.725 → 0.421875 → 0` |
+| 3 (original) | `0.909375 → 0.725 → 0.421875 → 0` |
+| 4 to 2048 | LTX linearly interpolates the original three-step schedule by step index. |
 
-显式指定 `--ltx-noise` 会按比例缩放所选时间表。强度为 1 时初始视频完全由噪声替代。12.5 fps 输入需要时间 ×2 放大器。LTX 2.5 和 2.3 的时间 ×2 权重 SHA-256 相同，可复用任一文件，路径见[超分资源](SR_ASSETS.md)。
+Setting `--ltx-noise` explicitly scales the selected schedule proportionally. At a strength of 1, the initial video consists entirely of noise. Inputs at 12.5 fps require the 2× temporal upsampler. The LTX 2.5 and 2.3 weights for this upsampler have the same SHA-256 hash, so you can use either file. See [super-resolution assets](SR_ASSETS.md) for paths.
 
-12.5 fps、10 秒原片为 125 帧，LTX 生成 249 帧。客户端 JSON 的 `output_path` 指向最终成片，`generation.output_path` 指向原片，`wall_s` 包含请求与后处理耗时。服务会在 `sr_backends` 中列出可用模型。Wan 复用常驻超分服务时，需在 LTX 一套权重之外准备额外 5 个 FlashVSR 文件。独立运行 Wan 无需 LTX，详见[分阶段说明](../sr/COLD.md)。
+A 10-second base video at 12.5 fps contains 125 frames. LTX produces 249 frames. In the client’s JSON output, `output_path` points to the final video and `generation.output_path` points to the base video. The `wall_s` value includes time spent on the request and post-processing. The service lists available models in `sr_backends`. To run Wan through the resident super-resolution service, prepare the 5 FlashVSR files in addition to the LTX weights. Standalone Wan runs do not require LTX. See the [instructions for running the stages separately](../sr/COLD.md).
 
-## HTTP 分阶段调用
+## Run the stages separately over HTTP
 
-`enable_sr` 让服务额外导出 `sample_000.wan.safetensors`。原片接口不会自动执行第二阶段。以下示例假设 4 卡服务，其他卡数把 `--workers` 改成实际 rank 数。
+Setting `enable_sr` tells the service to export `sample_000.wan.safetensors` alongside the base video. The base generation endpoint does not start the second stage automatically. This example assumes a 4-device service. For other device counts, set `--workers` to the actual number of ranks.
 
 ```bash
 result=$(curl -fsS "http://127.0.0.1:${MAGI2_API_PORT:-8088}/v1/videos/generations" \
@@ -105,8 +107,8 @@ result=$(curl -fsS "http://127.0.0.1:${MAGI2_API_PORT:-8088}/v1/videos/generatio
   -d '{"prompt":"A fox in autumn woods.","resolution":"512p","fps":12.5,"seconds":10,"seed":42,"enable_sr":true,"sr_start":0.75,"sparse_attention":true,"teacache":true}')
 job=$(python -c 'import json,sys; print(json.load(sys.stdin)["job_dir"])' <<<"$result")
 bash sr/run_sr.sh post --job "$job" --workers 4 --backend ltx --ltx-noise 0.6 --ltx-steps 2
-# 使用同一份导出走 Wan，需先备齐 FlashVSR 权重
+# To run Wan on the same export, prepare all FlashVSR weights first
 bash sr/run_sr.sh post --job "$job" --workers 4 --backend wan21 --scale 2
 ```
 
-默认监听本机。服务没有内置鉴权，跨机器使用可通过 SSH 转发本地端口，后处理仍需在服务所在机器运行。
+By default, the service listens on localhost. It has no built-in authentication. For access from another machine, use SSH local port forwarding. Post-processing must still run on the service host.
