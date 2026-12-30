@@ -12,6 +12,7 @@ case "${1:-}" in
 esac
 source opt/int4_env.sh
 source opt/device_env.sh
+if [[ "${MAGI2_QUANT:-}" == bf16 ]]; then source opt/bf16_env.sh; fi
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_ROPE="${MAGI2_ROPE:-native}"
 export MAGI2_ATTN="${MAGI2_ATTN:-auto}"
@@ -145,7 +146,9 @@ res_val = os.getenv('MAGI2_EXPERT_RESIDENT_GIB', 'auto'); limits(1,1,0, 16.0 if 
 print(f"SP={world} EP={world} CFG=1 mode={os.getenv('MAGI2_PARALLEL')} route={os.getenv('MAGI2_MOE_ROUTE')} "
       f"GMM={os.getenv('MAGI2_ASCEND_GMM','1')} fusions={os.getenv('MAGI2_ASCEND_FUSIONS')} "
       f"mhc={os.getenv('MAGI2_MHC')} warmup={os.getenv('MAGI2_WARMUP')} parallel_vae={os.getenv('MAGI2_PARALLEL_VAE')} export={os.getenv('MAGI2_SR_EXPORT','0')}")
-print(f"W8A8 expert resident cap={os.getenv('MAGI2_EXPERT_RESIDENT_GIB')} GiB reserve={os.getenv('MAGI2_HBM_RESERVE_GIB')} "
+if os.getenv("MAGI2_QUANT") == "bf16":
+    print(f"BF16 unquantized, host-streamed experts, text={os.environ['MAGI2_TEXT_MODE']}")
+print(f"Expert resident cap={os.getenv('MAGI2_EXPERT_RESIDENT_GIB')} GiB reserve={os.getenv('MAGI2_HBM_RESERVE_GIB')} "
       f"GiB prefetch={os.getenv('MAGI2_PREFETCH')} protect_first_frame={plan.protect_first_frame} "
       f"TeaCache={tea.enabled}")
 print(" | ".join(f"{i+1}={plan.stage(i, video_tokens)}" for i in range(steps)))

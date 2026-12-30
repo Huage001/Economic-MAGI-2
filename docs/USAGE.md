@@ -22,11 +22,27 @@ bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 
 By default, the example keeps LTX resident on 8 devices. On 1, 2, or 4 devices, it unloads MAGI before running LTX separately. Wan runs in separate stages by default. Set `MAGI2_RESIDENT_SR=0` to force separate stages. The launcher looks for quantized weights in the local directory first. If the default 4-bit model is missing, it downloads the files this branch needs from `hf://Huage001/Economic-MAGI-2/INT4-G64`. If you already have all the weights, run `MAGI2_SR_SOURCE=local bash example.sh --source local` to work offline.
 
-For dynamic INT8 or local 4-bit quantization, first run `python prepare_base.py --all` to prepare the original BF16 model and auxiliary models. Use `--quant w8a8` for dynamic INT8 or `--source quantize` for 4-bit conversion. See the [quantization recipes](QUANT_RECIPES.md) and [super-resolution assets](SR_ASSETS.md).
+For BF16 inference, dynamic INT8, or local 4-bit quantization, first run `python prepare_base.py --all` to prepare the original BF16 model and auxiliary models. Use `--quant w8a8` for dynamic INT8 or `--source quantize` for 4-bit conversion. See the [quantization recipes](QUANT_RECIPES.md) and [super-resolution assets](SR_ASSETS.md).
 
 With arguments, `bash run.sh` uses the base video generation entry point, as in `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`. If the resident service is already running, submit requests with `generate.py`. The client generates only the base video by default. Add `--sr` to enable LTX, or use `--export-latent` to also save the Wan latent for [standalone post-processing](../sr/COLD.md).
 
+### Use the original BF16 weights
+
+Once you have the full checkpoint, choose one command below and run it on idle devices. `--quant bf16` selects the precision for MAGI. The LTX super-resolution DiT still uses INT8.
+
+```bash
+# Run the full example with LTX super-resolution by default
+bash example.sh --quant bf16
+
+# Generate only the MAGI base video
+bash run.sh --quant bf16 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10
+```
+
+In BF16 mode, MAGI keeps expert weights in host memory by default and streams them to the devices one head at a time. This requires substantial host RAM and transfer bandwidth. If MAGI and the SR model cannot fit in device memory together, use `MAGI2_RESIDENT_SR=0 bash example.sh --quant bf16` to run them in separate stages.
+
 ## Use the resident service
+
+Start a BF16 service with `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh start`. To switch a running service, use `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh restart`. Once `/health` reports `bf16` in the `quant` field, run `python generate.py --quant bf16 --prompt "A fox in snow."`. The client checks the loaded precision and skips the generation request if it differs.
 
 Once the 8-device service is running, you can call it on local port 8088 from the repository root. On 1, 2, 4, or 8 devices, you can also use `--export-latent` and then follow the [instructions for running super-resolution separately](../sr/COLD.md). Use `--dry-run` to check the dimensions and frame count without invoking the model.
 
@@ -40,7 +56,7 @@ In the JSON response, `output_path` points to the final video and `wall_s` inclu
 
 | Option | Effect |
 | --- | --- |
-| `--quant int4` / `--quant w8a8` | Checks the quantization of the resident model. If you omit this option, the client uses `MAGI2_QUANT` or follows the service configuration. Both [INT4](INT4.md) and [W8A8](W8A8.md) support 1, 2, 4, or 8 devices. Restart the service to switch quantization modes. |
+| `--quant int4` / `--quant w8a8` / `--quant bf16` | Checks the precision of the resident model. If you omit this option, the client uses `MAGI2_QUANT` or follows the service configuration. [INT4](INT4.md), [W8A8](W8A8.md), and BF16 can use 1, 2, 4, or 8 devices. Restart the service to switch precision. |
 | `--resolution` | 256p selects 448×256, 512p (the default) and its alias 540p select 896×512, and 720p selects 1280×720. You can also specify width and height directly, as in `656x368` or `368x656`. Both dimensions must be multiples of 16. Super-resolution requires at least 128 pixels per side. |
 | `--fps 12.5` | The default. LTX applies 2× spatial and 2× temporal upsampling. For a 10-second input with 125 frames, LTX interpolates between adjacent frames to produce 249 frames at 25 fps. The video track lasts 9.96 seconds and the audio track lasts 10 seconds. |
 | `--fps 25` | Super-resolution increases only the spatial resolution and keeps the frame rate at 25 fps. A 10-second output has 250 frames. The last frame follows the same rule as in base generation. |
@@ -162,7 +178,7 @@ BF16 rounding can affect subsequent dynamic block selection, so differences may 
 
 ## Resource use and timing
 
-- On 8 devices, MAGI uses SP8 and MoE sharding. The example defaults to G64 W4A16 and also supports dynamic INT8. The 8-device LTX service uses resident W8A8 weights with TP8, block-sparse attention with 20% retention, and two joint refinement steps. The audio participates in the joint forward passes without added noise or updates. The final audio track is encoded from the original PCM to AAC.
+- On 8 devices, MAGI uses SP8 and MoE sharding. The example defaults to G64 W4A16 and also offers the original BF16 weights or dynamic INT8. The 8-device LTX service uses resident W8A8 weights with TP8, block-sparse attention with 20% retention, and two joint refinement steps. The audio participates in the joint forward passes without added noise or updates. The final audio track is encoded from the original PCM to AAC.
 - The Wan 2.1 backend is adapted from `magi_rr_flash_grid_20261229/code/grid.py`. It reuses the resident UniLatent source encoder to map 48-channel Wan 2.2 latents to 16-channel Wan 2.1 latents. FlashVSR uses a fixed `posi_prompt.pth` and crops noise patches from a global noise field generated with seed 0. It blends the results in overlapping windows. The original audio bypasses FlashVSR and is muxed directly into the output. Each device loads the model on first use. Between jobs, the DiT parameters stay in host memory and LTX remains resident. The eight processes divide the spatial tiles among themselves. Small images may have fewer than eight tiles. Tiling and mapping windows adapt to the input shape, so results may differ from those of the original script with its fixed grid.
 - Wan 2.1 can run independently on 1, 2, 4, or 8 idle devices or use the 8-device resident service. Higher resolutions, longer videos, and 4× upscaling all require more temporary disk space.
 - At startup, the resident W8A8 service pins host memory for restoring experts. The extra host memory required depends on how many expert heads remain resident on each device. To disable this preallocation, set `MAGI2_PREPIN_RESTORE=0` before startup. Expert restoration runs concurrently with muxing. The `post.wall_s` value already includes `post.restore_max_s`. The `post.after_mux_s` value includes wait time and final coordination across devices. The `generation.timings.moe_transfer_wait` metric counts only events where the primary device’s compute stream waits for expert transfers.

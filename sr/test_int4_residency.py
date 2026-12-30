@@ -212,6 +212,20 @@ class Service(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_bf16_needs_no_resident_expert_pool(self):
+        self.pipe.quant = "bf16"
+        moe = NS(num_heads=16, local_heads=2, head_start=0)
+        self.pipe.model = NS(_expert_pool=False, _loaded_layer_info={"quant_mode": "bf16"},
+                             block=NS(layers=[NS(mlp=NS(moe_mlp=moe))]))
+        sr = self.cls(self.pipe)
+        for enabled in (False, True):
+            sr.enable_overlap = enabled
+            result = sr.run(self.root)
+            self.assertGreaterEqual(result["min_free_gib"], 26)
+            self.assertEqual(sr.before_generate(), 0)
+            self.assertEqual(sr.status()["parked_heads"], 0)
+            self.assertIs(self.pipe.model._expert_pool, False)
+
     def test_warmup_ltx_and_large_generation(self):
         sr = self.cls(self.pipe)
         self.assertEqual(sr.status()["int4"]["resident_heads"], 19)

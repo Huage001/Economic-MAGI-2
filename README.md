@@ -6,9 +6,9 @@ This is the **Ascend910B** branch. Generate a video with stereo sound in MAGI-2,
 
 | Branch | Device | Default experts | Other modes | Example ranks |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | dynamic INT8, NVFP4 reference | 8 |
-| Ascend910B | Ascend 910B | G64 INT4 W4A16 | dynamic INT8 | 8 |
-| Ascend950 | Ascend 950DT | MXFP4 W4A4 | dynamic INT8 | 4 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, NVFP4 reference | 8 |
+| Ascend910B | Ascend 910B | G64 INT4 W4A16 | BF16, dynamic INT8 | 8 |
+| Ascend950 | Ascend 950DT | MXFP4 W4A4 | BF16, dynamic INT8 | 4 |
 
 **Default example** · `bash example.sh` generates 896×512 at 12.5 fps for a 10 s request, then runs LTX ×2 at 25 fps. The 125 input frames produce 249 frames at 1792×1024. Interpolation preserves the endpoints, so the video stream spans 9.96 s and the audio spans 10 s. The default seed is 42.
 
@@ -40,7 +40,7 @@ bash example.sh --dry-run
 
 The last command prints geometry and the sampling plan without allocating devices. For an existing compatible LTX dependency directory, set `LTX_DEPS` before launching. Check `torchaudio` against the installed torch version if audio imports fail.
 
-## 2. Prepare MAGI and choose one quantization route
+## 2. Prepare MAGI and choose the inference precision
 
 The [base manifest](manifest.json) pins [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) and auxiliary models. Set `HF_TOKEN` in your shell or sign in under the same `HF_HOME` using `HF_HUB_OFFLINE=0 hf auth login`. Keep credentials out of files and URLs. Download commands enable network access for their own process. Inference reads local files.
 
@@ -65,15 +65,17 @@ Point `MAGI2_RR_DIR` at the folder containing the manifest. Download [INT4-G64](
 python prepare_quant.py --quant int4 --source download
 ```
 
-**Local conversion or dynamic INT8** needs the full 79-file set (about 954.15 GiB). Budget additional space for converted files. Run one of the following launch commands after preparing SR in section 3.
+**BF16 inference, dynamic INT8, and local conversion** all require the full set of 79 files. The original MAGI BF16 weights take about 898.81 GiB on disk, or 954.15 GiB with the auxiliary models. Allow extra space for any converted files. Run one of the following launch commands after preparing SR in section 3.
 
 ```bash
 python prepare_base.py --all
+bash example.sh --quant bf16
 bash example.sh --quant int4 --source quantize
 bash example.sh --quant int8
 ```
 
-- `--source auto` is the default. A complete local checkpoint wins. Otherwise the launcher resumes a conversion in progress or downloads INT4-G64. Use a fresh destination for a different recipe. `--source local` disables conversion and downloads for the quantized model. `MAGI2_SR_SOURCE=local` also makes SR preparation check-only.
+- `--quant bf16` loads the original MAGI weights directly, skips calibration and packing, and keeps routing in FP32. Streaming experts from the host one head at a time requires substantial host RAM and transfer bandwidth. For base video only, run `bash run.sh --quant bf16 --prompt "A fox in snow."`. Each SR backend keeps its own precision, including INT8 for the LTX DiT.
+- Four-bit models default to `--source auto`. A complete local checkpoint wins. Otherwise the launcher resumes a conversion in progress or downloads INT4-G64. Use a fresh destination for a different recipe. `--source local` disables conversion and downloads for the quantized model. `MAGI2_SR_SOURCE=local` also makes SR preparation check-only.
 - `int8` and `w8a8` use the [vLLM dynamic INT8 recipe](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py). Weights are quantized symmetrically per output channel at load time. Activations are dynamically quantized per token. Routers and output heads stay floating point. No calibration set or vLLM runtime is required. `MAGI2_W8A8_CACHE` optionally stores packed weights.
 - Four-bit conversion follows [RedRoman](https://github.com/RedRoman/MAGI-2-INT4). The launcher collects activation maxima on first use or reads `RR_CALIBRATION`. G64 smooths each expert channel and fits signed INT4 scales by minimizing the error within each group of 64. Calibrated G64 on 910B uses W4A16. Eight ranks keep packed experts resident by default. Smaller groups stream FP16-NZ tiles. Smoothed checkpoints require inverse scaling and are incompatible with the legacy Rust path that omits it. See [910B](docs/910B.md) and [INT4](docs/INT4.md).
 
@@ -147,7 +149,7 @@ python generate.py --prompt "A fox in autumn woods, leaves rustling." --resoluti
 bash opt/serve_magi2.sh stop
 ```
 
-- The direct `generate.py` client defaults to base only. Add `--sr` for LTX. Set precision before starting the service. Use `MAGI2_API_PORT` to change the default port 8088.
+- The direct `generate.py` client defaults to base only. Add `--sr` for LTX. For BF16, run `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh start`. Use `restart` in place of `start` to switch a running service. The client’s `--quant bf16` flag only checks the loaded precision. Use `MAGI2_API_PORT` to change the default port 8088.
 - Full attention keeps Q local and exchanges packed KV once. `MAGI2_ATTN_SP=ulysses` enables the two All-to-All control. Sparse attention uses Ulysses, Spark-H3 for steps 1–4 and block sparse attention for steps 5–16. The backend is [Ascend-H3](https://github.com/Huage001/Ascend-H3) + AscendC BSA. `MAGI2_SPARK_KEEP` and `MAGI2_BLOCK_KEEP` each default to 0.10. TeaCache uses `MAGI2_TEACACHE_THRESHOLD=0.25` and `MAGI2_TEACACHE_MAX_SKIP=1` in the service.
 - Sequence-parallel ranks split MoE experts. Resident LTX uses tensor parallelism and keeps 20% of video attention blocks. The fixed context avoids encoding a new SR prompt. Clean audio participates in each forward pass and is never noised or updated. A 25 fps base skips the temporal upscaler.
 - The eight-rank example keeps LTX resident. Smaller groups run SR after the base workers exit. Set `MAGI2_RESIDENT_SR=0` for staged execution. Wan defaults to staged execution so it only needs its 16 files. See [staged SR](sr/COLD.md) and [advanced options](docs/USAGE.md).

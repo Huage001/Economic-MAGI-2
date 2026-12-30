@@ -4,6 +4,7 @@ import os
 
 import torch
 from inference.infra import parallel
+from inference.infra.precision import int8_enabled
 from . import ascend_fusions as af
 from .magi2 import attention_with_sinks, rms_norm, swiglu7
 from .moe_route import dispatch, combine
@@ -31,7 +32,7 @@ def warmup(device):
         y = parallel.head_to_seq(attention_with_sinks(q, k, v, sink, q.shape[0]))
     heads = parallel.seq_to_head_async(x)()
     part = heads[:, 0].contiguous()
-    if os.getenv("MAGI2_W8A8", "0") == "1":
+    if int8_enabled("MAGI2_W8A8"):
         # Two equally weighted experts per token. Exercise both dynamic
         # quantizations and the same post-routing kernel as a full head.
         ids = torch.arange(2, dtype=torch.int32, device=device).repeat(len(part), 1)

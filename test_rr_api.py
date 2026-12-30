@@ -36,6 +36,24 @@ class RedRomanApiTests(unittest.IsolatedAsyncioTestCase):
         self.health = routes["GET", "/health"]
         self.submit_video = routes["POST", "/v1/videos/generations"]
 
+    async def test_bf16_health_and_mode_guard(self):
+        model = SimpleNamespace(_expert_pool=False, _loaded_layer_info={"quant_mode": "bf16"},
+                                modules=lambda: [SimpleNamespace(local_heads=2)])
+        dispatcher = SimpleNamespace(needs_restart=False, jobs={}, started_ts=time.time(), submit=self.submit)
+        pipeline = SimpleNamespace(device="cpu", model=model, pp_text_encoder=None)
+        app = api_server._create_app(dispatcher, pipeline, load_sec=1)
+        routes = {(r.method, r.resource.canonical): r.handler for r in app.router.routes()}
+        self.submit_video = routes["POST", "/v1/videos/generations"]
+        device = SimpleNamespace(memory_allocated=lambda _: 0, mem_get_info=lambda _: (2**30, 2**31),
+                                 get_device_name=lambda _: "test")
+        with patch.object(api_server.torch, "npu", device, create=True):
+            data = json.loads((await routes["GET", "/health"](None)).body)
+        self.assertEqual(data["quant"], "bf16")
+        self.assertEqual(data["expert_pool"]["type"], "BF16HostStream")
+        self.assertEqual(data["expert_pool"]["streamed_heads"], 2)
+        self.assertEqual((await self.post(quant="w8a8")).status, 409)
+        self.assertEqual((await self.post(quant="bf16")).status, 202)
+
     async def post(self, **options):
         body = {"async": True, "prompt": "A red fox.", "resolution": "512p", "fps": 12.5, **options}
         return await self.submit_video(SimpleNamespace(json=AsyncMock(return_value=body)))

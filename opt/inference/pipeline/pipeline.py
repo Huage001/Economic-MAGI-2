@@ -20,6 +20,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -30,6 +31,7 @@ from PIL import Image
 from inference.common.magi2_config import Magi2Config
 from inference.infra import parallel
 from inference.infra.checkpoint import load_model
+from inference.infra.precision import bf16_requested, text_encoder_mode
 from inference.model.ear_vae import AudioVAE
 from inference.model.magi2 import Magi2Transformer
 from inference.model.teacache import TeaCache
@@ -257,12 +259,15 @@ class Magi2Pipeline:
         if os.environ.get("MAGI2_QUANT") == "int4":
             from ascend_rr.loader import load_model as loader
             from magi2_int4.convert import AUDIO
-            from pathlib import Path
 
             root = Path(os.environ["MAGI2_RR_DIR"]).resolve(strict=True)
             ec.model_path = str(root)
             ec.audio_latent_stats_path = str(root / AUDIO)
             ec.offload_text_encoder = True
+        elif bf16_requested() and os.getenv("MAGI2_BF16_DIR"):
+            root = Path(os.environ["MAGI2_BF16_DIR"]).expanduser().resolve(strict=True)
+            ec.model_path = str(root)
+            ec.audio_latent_stats_path = str(root / "audio_latent_stats.safetensors")
         self.model = loader(config.arch_config, ec.model_path, device)
         print_mem_info_rank_0("[magi2] after DiT load")
         self.last_timings: dict = {}
@@ -273,7 +278,7 @@ class Magi2Pipeline:
             if (device.type == "npu" and parallel.world_size() in (4, 8))
             else ("stream" if device.type == "npu" else "cpu")
         )
-        text_mode = os.getenv("MAGI2_TEXT_MODE", default_text_mode).strip().lower()
+        text_mode = text_encoder_mode(default_text_mode)
         self.pp_text_encoder = None
         self.text_encoder = None
         if text_mode in ("pp_w8a8", "pp_bf16") and device.type == "npu":

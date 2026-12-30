@@ -24,7 +24,7 @@ def _offload_cache(hidden) -> bool:
         return hidden.nbytes >= 256 * 1024**2
     # At SP1 the two cached 720p/10s residuals can occupy >10 GiB.
     # Keep short clips resident and leave the SP4/8 policy unchanged.
-    if os.getenv("MAGI2_W8A8") == "1" or os.getenv("MAGI2_QUANT") == "w8a8":
+    if os.getenv("MAGI2_W8A8") == "1" or os.getenv("MAGI2_QUANT") in ("bf16", "w8a8"):
         ranks = dist.get_world_size() if dist.is_initialized() else 1
         return ranks <= 2 and hidden.nbytes >= 1024**3
     return False

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -58,6 +59,27 @@ class ExampleTests(unittest.TestCase):
                 self.assertEqual(plan["ltx_steps"], 2)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             example.prepare(["--quant", "int8", "--source", "download"])
+
+    def test_bf16_service_and_shell(self):
+        for n in (1, 2, 4, 8):
+            ids = ",".join(map(str, range(n)))
+            with self.subTest(n=n), patch.dict(os.environ, {}, clear=True):
+                req, plan, _, _, resident, workers = example.prepare([
+                    "--devices", ids, "--quant", "bf16", "--source", "local", "--dry-run"])
+                self.assertEqual((req["quant"], workers, plan["sr_backend"]), ("bf16", n, "ltx"))
+                self.assertEqual(os.environ["MAGI2_QUANT"], "bf16")
+                self.assertEqual(resident, n == 8 or (example.ROOT / "opt/a5_env.sh").is_file())
+                shell = """source opt/bf16_env.sh
+                    echo "$MAGI2_TEXT_MODE $MAGI2_W8A8 $MAGI2_W8A8_DENSE $MAGI2_KV_COMM_INT8 $MAGI2_PREFETCH"
+                    test -z "${MAGI2_W8A8_CACHE:-}"
+                """
+                env = dict(os.environ, NPROC=str(n), MAGI2_TEXT_MODE="pp_w8a8", MAGI2_W8A8="1",
+                           MAGI2_W8A8_DENSE="1", MAGI2_KV_COMM_INT8="1", MAGI2_W8A8_CACHE="stale")
+                result = subprocess.check_output(["bash", "-ec", shell], cwd=example.ROOT, env=env, text=True)
+                self.assertEqual(result.split(), ["pp_bf16" if n >= 4 else "stream", "0", "0", "0", "0"])
+        for mode in ("quantize", "download"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                example.prepare(["--quant", "bf16", "--source", mode])
 
     def test_devices(self):
         for ids in ("0,0", "0,1,2", "0,", "-1"):

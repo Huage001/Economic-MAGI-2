@@ -13,14 +13,14 @@ source env.sh
 # If you have or plan to download a four-bit checkpoint, get only Qwen, EAR VAE, Turbo VAE, and Wan 2.2 VAE.
 python prepare_base.py --aux
 
-# Start from BF16 for dynamic INT8, calibration data collection, or local four-bit conversion.
+# Run BF16 directly, use dynamic INT8, collect calibration data, or convert to four bits locally.
 python prepare_base.py --all
 ```
 
 | Option | Files | Estimated size |
 | --- | --- | ---: |
 | `--aux` | The 32 auxiliary files in the [original manifest](../manifest.json). The four-bit checkpoint directory must include `audio_latent_stats.safetensors`. | 55.34 GiB |
-| `--all` | The auxiliary files above plus 47 BF16 files, including 41 DiT shards. | 954.15 GiB |
+| `--all` | The auxiliary files above plus 47 original BF16 files (about 898.81 GiB, including 41 DiT shards). | 954.15 GiB |
 
 - Downloads require `huggingface_hub`. If authentication is required, set `HF_TOKEN` to a read-only token or use the login saved under the appropriate `HF_HOME`. Only the download command enables network access. Inference stays offline.
 - The default destination is `$MAGI2_ASSETS/ckpt`. To change it, set `MAGI2_CKPT_ROOT` before sourcing `env.sh`. The downloader also honors `MAGI2_BF16_DIR` and `WAN22_VAE`. If a local check expects the default layout, create a symlink at the standard path pointing to the existing directory or file.
@@ -34,7 +34,7 @@ MAGI loads models from local files. Obtain the specified revision of each model 
 | --- | --- |
 | RedRoman G64 INT4 on 1, 2, 4, or 8 NPUs | [Prepare the INT4 directory and check the shards](INT4.md). Only the auxiliary models from section 2 are required. For optional SR, see sections 4–6. |
 | MAGI base video only | Follow sections 1 and 2. To switch to calibrated INT4, see section 3. Set `MAGI2_RESIDENT_SR=0` when starting the service. |
-| Resident LTX SR on eight NPUs | Follow sections 1, 2, 4, and 5. Use the default W8A8 DiT or replace it with the INT4 version described above. |
+| Resident LTX SR on eight NPUs | Follow sections 1, 2, 4, and 5. Choose the default W8A8 DiT, the original BF16 weights, or the INT4 weights described above. |
 | Resident Wan 2.1 / FlashVSR on eight NPUs | Add the 5 files from section 6 to the resident LTX setup. Both backends share UniLatent, and the service loads LTX first at startup. |
 
 ## 1. Set paths and install dependencies
@@ -54,7 +54,7 @@ source env.sh
 - `MAGI2_VENV/bin/python` must be able to import the Python packages this branch requires. The Qwen loader requires `transformers==5.17.0`. Check your dependencies against [requirements-venv.txt](../requirements-venv.txt) and install the hardware runtime separately.
 - Install the SR dependencies in the same virtual environment or put packages built for your Python version and platform in the directories specified by `MAGI2_SR_DEPS` and `LTX_DEPS`. Packages such as `av`, `colour`, and `scipy` must be directly importable from those directories. Preserve the source layout under `sr/vendor/uni/`, `sr/vendor/ltx/`, and `sr/vendor/flash/`. The launch scripts set the import paths. Run `source sr/ltx_env.sh` only when debugging LTX separately.
 
-## 2. Original MAGI weights and default W8A8 quantization
+## 2. Original MAGI BF16 weights and default W8A8 quantization
 
 [manifest.json](../manifest.json) lists 79 files totaling about 954.15 GiB. Each entry specifies a Hugging Face `repo`, a pinned `revision`, and the `path` within that revision. Store each file under `$MAGI2_CKPT_ROOT/<folder>/<path>`. Preserve the original filenames and subdirectories, including all hidden files, licenses, and documentation listed in the manifest.
 
@@ -81,6 +81,15 @@ python opt/preflight.py --complete
 ```
 
 To verify file contents, compare each file with its `sha256` value wherever the manifest provides one. `git_blob` is the Git object ID. Files containing only a Git LFS pointer fail the size check.
+
+**Original BF16 inference** reads the same files as W8A8. By default, all 41 DiT shards, the index, and the audio statistics belong in `$MAGI2_CKPT_ROOT/base`. Run `python prepare_base.py --all` to download the base and auxiliary models. You can reuse a complete local copy. The `--aux` option alone fetches only the auxiliary models. The command `python prepare_quant.py --quant bf16` skips downloading and packing weights.
+
+The commands below check file sizes offline and start a BF16 service for base video only. The 954.15 GiB estimate covers disk space. Inference also requires substantial host RAM and I/O bandwidth to store and stream nonresident experts one head at a time.
+
+```bash
+python prepare_base.py --all --check
+MAGI2_QUANT=bf16 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
+```
 
 By default, the service enables `MAGI2_W8A8=1` and `MAGI2_W8A8_DENSE=1`, quantizes the weights on first load, and keeps them only in host memory. The routed experts alone take about **434.53 GiB**. Set `MAGI2_W8A8_CACHE` to enable disk caching. Keep the original weights. If you plan to switch between different numbers of NPUs, see [Prepack W8A8 weights for multiple device counts](W8A8.md).
 

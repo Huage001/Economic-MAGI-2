@@ -772,11 +772,11 @@ class Magi2Transformer(nn.Module):
         # SP1 at 720p has a 5.29 GiB [115657,24576] embedding. For host
         # TeaCache the sorted stream can reuse it throughout the block stack.
         quant = os.getenv("MAGI2_QUANT") or getattr(self, "_loaded_layer_info", {}).get("quant_mode")
-        long_w8 = (
-            quant == "w8a8" and len(hidden) > 65536
+        long_stream = (
+            quant in ("bf16", "w8a8") and len(hidden) > 65536
             and hidden.device.type == "npu" and parallel.world_size() == 1
         )
-        consume = long_w8 and ctx.identity_perm and _offload_cache(hidden)
+        consume = long_stream and ctx.identity_perm and _offload_cache(hidden)
 
         def reorder(rows, indices):
             if not ctx.token_chunk:
@@ -812,7 +812,7 @@ class Magi2Transformer(nn.Module):
                     pool.begin()
                 # Bound outstanding block-sparse workspaces on long clips.
                 pace = (
-                    (os.environ.get("MAGI2_QUANT") == "int4" or long_w8)
+                    (os.environ.get("MAGI2_QUANT") == "int4" or long_stream)
                     and rows.device.type == "npu"
                     and valid > 65536
                     and ctx.stage == "block"

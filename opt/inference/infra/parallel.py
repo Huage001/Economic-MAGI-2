@@ -19,6 +19,8 @@ import torch
 import torch_npu  # noqa: F401
 import torch.distributed as dist
 
+from inference.infra.precision import int8_enabled
+
 
 def init_distributed() -> torch.device:
     """Join the torchrun world (if any) and pick this rank's NPU."""
@@ -154,7 +156,7 @@ def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
     ws = world_size()
     if ws == 1:
         return lambda: (k, v)
-    if k.device.type == "npu" and os.getenv("MAGI2_KV_COMM_INT8", "0") == "1":
+    if k.device.type == "npu" and int8_enabled("MAGI2_KV_COMM_INT8"):
         rows, g, d = k.shape
         packed = torch.stack((k, v), dim=1).contiguous()
         q_kv, s_kv = torch_npu.npu_dynamic_quant(packed.view(-1, d), dst_type=torch.int8)

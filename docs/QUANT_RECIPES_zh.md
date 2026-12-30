@@ -1,4 +1,4 @@
-# MAGI-2 量化准备
+# MAGI-2 原始 BF16 推理与量化准备
 
 [English](QUANT_RECIPES.md) · **中文**
 
@@ -9,7 +9,16 @@
 | main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)，约 265.01 GiB |
 | Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)，约 264.31 GiB |
 | main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | [NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂无成品。发布前用 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 本地校准并转换 |
+| 三个分支 | `bf16` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 直接加载原始 BF16 权重，保留 FP32 路由 |
 | 三个分支 | `w8a8` 或 `int8` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 加载原始 BF16 时动态量化 |
+
+## 直接运行原始 BF16
+
+三个分支都可以显式选择 `--quant bf16`，各分支的示例默认精度不变。先执行 `python prepare_base.py --all`，再用 `bash example.sh --quant bf16` 运行完整示例。若只生成原片，使用 `bash run.sh --quant bf16 --prompt "A fox in snow."`。`python prepare_quant.py --quant bf16` 不下载权重，也不执行校准、转换或打包。BF16 模式请省略 `--source`，或选择 `auto`、`local`。
+
+MAGI 的稠密投影和 MoE 专家使用原始 BF16 权重，路由保留 FP32。Qwen 在 4、8 卡时默认用 `pp_bf16` 做流水并行，在 1、2 卡时默认用 `stream` 流式加载。超分后端沿用各自的精度，LTX 的 DiT 仍用 INT8。
+
+基础模型约占 898.81 GiB，加上辅助文件共约 954.15 GiB 磁盘空间。默认将专家权重保存在主机内存中，按头流式传输到设备。请为主机内存和 I/O 带宽留足余量。量化模式的实测数据不适用于完整 BF16 推理。
 
 ## 下载与本地加载
 

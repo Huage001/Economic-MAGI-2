@@ -35,6 +35,7 @@ class IntegratedSR:
         preflight(("map", "refine"), validate(CONTEXT))
         if not locate_temporal_upscaler():
             raise RuntimeError("A temporal x2 upscaler is required")
+        self.bf16 = getattr(pipeline.model, "_loaded_layer_info", {}).get("quant_mode") == "bf16"
         self.int4 = None
         if pipeline.model._expert_pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
             from int4_residency import Int4Residency
@@ -45,7 +46,7 @@ class IntegratedSR:
             if pipeline.model._expert_pool is None:
                 pipeline.model._expert_pool = RedRomanFP16NZPool.for_model(pipeline.model, self.device)
             self.int4 = Int4Residency(pipeline.model, self.device)
-        elif pipeline.model._expert_pool is not None:
+        elif pipeline.model._expert_pool is not None and not self.bf16:
             raise RuntimeError("Preload SR before creating the MAGI expert pool")
         self.parked = self.int4.parked if self.int4 is not None else []
         self._int4_restore_pending = False
@@ -152,6 +153,9 @@ class IntegratedSR:
         return minimum
 
     def lend_experts(self, target):
+        if self.bf16:
+            # Each BF16 head is staged for one forward only. No resident bank to park.
+            return self.release_cache()
         if self.int4 is not None:
             self._int4_restore_pending = self.mode == "running"
             free = self.int4.lend(target, self.release_cache)

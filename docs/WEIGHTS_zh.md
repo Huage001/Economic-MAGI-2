@@ -13,14 +13,14 @@ source env.sh
 # 已有或计划下载四位成品，只补充 Qwen、EAR VAE、Turbo VAE 和 Wan 2.2 VAE
 python prepare_base.py --aux
 
-# 或者从 BF16 启动动态 INT8、采集校准数据或自行转换四位模型
+# 直接运行 BF16、启用动态 INT8、采集校准数据或自行转换四位模型
 python prepare_base.py --all
 ```
 
 | 范围 | 内容 | 预计容量 |
 | --- | --- | ---: |
 | `--aux` | [原始清单](../manifest.json) 中的 32 份辅助文件。四位成品目录需自带 `audio_latent_stats.safetensors`。 | 55.34 GiB |
-| `--all` | 上述辅助文件及 BF16 的 47 份文件，含 41 个 DiT 分片。 | 954.15 GiB |
+| `--all` | 上述辅助文件及 47 份原始 BF16 文件（约 898.81 GiB，含 41 个 DiT 分片）。 | 954.15 GiB |
 
 - 下载依赖 `huggingface_hub`。如需鉴权，在环境中提供只读 `HF_TOKEN` 或使用对应 `HF_HOME` 下的登录状态。下载命令单独启用联网，推理仍离线。
 - 默认写入 `$MAGI2_ASSETS/ckpt`。可在加载 `env.sh` 前设置 `MAGI2_CKPT_ROOT`。下载器尊重 `MAGI2_BF16_DIR` 和 `WAN22_VAE`，若本地检查工具只识别默认布局，请将标准路径软链接到对应的现有目录或文件。
@@ -34,7 +34,7 @@ python prepare_base.py --all
 | --- | --- |
 | RedRoman G64 INT4，1/2/4/8 卡 | [准备 INT4 目录和检查分片](INT4_zh.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
 | 仅生成 MAGI 原片 | 第 1、2 节。可按第 3 节改用校准版 INT4。启动服务时设置 `MAGI2_RESIDENT_SR=0`。 |
-| 八卡常驻 LTX 超分 | 第 1、2、4、5 节。可用默认 W8A8 或按上面的 INT4 路径替换 DiT。 |
+| 八卡常驻 LTX 超分 | 第 1、2、4、5 节。MAGI 可用默认 W8A8、原始 BF16 或上面的 INT4 权重。 |
 | 八卡常驻 Wan 2.1 / FlashVSR 超分 | 在 LTX 常驻环境上增加第 6 节的 5 个文件。两种后端共用 UniLatent，服务启动会先预载 LTX。 |
 
 ## 1. 设置路径与依赖
@@ -54,7 +54,7 @@ source env.sh
 - `MAGI2_VENV/bin/python` 需能导入本分支所需 Python 包。Qwen 加载器要求 `transformers==5.17.0`。可对照 [requirements-venv.txt](../requirements-venv.txt) 核对依赖，硬件运行时需另行准备。
 - 超分依赖可装进同一虚拟环境，也可将与当前 Python 和平台匹配的已安装包放在 `MAGI2_SR_DEPS`、`LTX_DEPS` 指向的目录。目录下应能直接导入包，例如 `av`、`colour`、`scipy`。保留仓库内 `sr/vendor/uni/`、`sr/vendor/ltx/` 和 `sr/vendor/flash/` 的源码结构。运行脚本会设置导入路径，单独调试 LTX 时再执行 `source sr/ltx_env.sh`。
 
-## 2. MAGI 原始权重与默认 W8A8
+## 2. MAGI 原始 BF16 权重与默认 W8A8
 
 [manifest.json](../manifest.json) 共 79 个文件，约 954.15 GiB。每一行给出 Hugging Face 的 `repo`、固定版本 `revision` 和该版本内的 `path`。本地存放规则为 `$MAGI2_CKPT_ROOT/<folder>/<path>`，保留原始文件名、子目录和清单中的隐藏文件、许可文件、说明文件。
 
@@ -81,6 +81,15 @@ python opt/preflight.py --complete
 ```
 
 如需验证内容，按清单中非空的 `sha256` 核对文件。`git_blob` 为 Git 对象标识。仅有 Git LFS 指针的文件无法通过大小检查。
+
+**原始 BF16 推理**与 W8A8 读取同一套文件。默认将完整的 41 个 DiT 分片、索引和音频统计放在 `$MAGI2_CKPT_ROOT/base`。用 `python prepare_base.py --all` 下载基础权重和辅助模型。已有完整文件时可直接复用，`--aux` 单独使用只会准备辅助模型。`python prepare_quant.py --quant bf16` 不会另行下载或打包权重。
+
+以下命令先离线核对大小，再启动只生成原片的 BF16 服务。约 954.15 GiB 是磁盘占用。推理还需要大量主机内存和 I/O 带宽，以便存放专家权重并按头传输到设备。
+
+```bash
+python prepare_base.py --all --check
+MAGI2_QUANT=bf16 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
+```
 
 服务默认启用 `MAGI2_W8A8=1` 和 `MAGI2_W8A8_DENSE=1`，首次加载时直接量化，默认仅保存在主机内存。仅路由专家合计约 **434.53 GiB**。设置 `MAGI2_W8A8_CACHE` 后可写盘，原始权重须保留。准备在不同卡数间切换时，参见 [W8A8 跨卡数预打包](W8A8_zh.md)。
 

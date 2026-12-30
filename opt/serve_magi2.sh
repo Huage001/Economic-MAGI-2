@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Persistent MAGI-2 service.
-#   - W8A8: 1, 2, 4, or 8 devices
+#   - BF16 and W8A8: 1, 2, 4, or 8 devices
 #   - RedRoman INT4: 1, 2, 4, or 8 devices (calibrated G64 uses Ascend C)
 # Usage:
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
@@ -18,6 +18,7 @@ if [[ "${1:-}" == start ]]; then
 fi
 source opt/int4_env.sh
 source opt/device_env.sh
+if [[ "${MAGI2_QUANT:-}" == bf16 ]]; then source opt/bf16_env.sh; fi
 
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_API_HOST="${MAGI2_API_HOST:-127.0.0.1}"
@@ -137,6 +138,7 @@ case "$cmd" in
             fi
             prepare_int4
         fi
+        if [[ "${MAGI2_QUANT:-}" == bf16 ]]; then python fetch.py --check; fi
         check_devices
         echo "Starting MAGI-2 API on ${NPROC} NPUs ($MAGI2_DEVICES) -> http://${MAGI2_API_HOST}:${MAGI2_API_PORT}"
         if (( NPROC == 1 )); then

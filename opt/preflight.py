@@ -86,20 +86,22 @@ def main():
     print("PASS offline stack", torch.__version__, torch_npu.__version__, TRANSFORMERS_VERSION)
     with torch.device("meta"):
         model = Magi2Transformer(arch)
-    inventory(ec.model_path, model, "", args.complete)
+    bf16 = os.getenv("MAGI2_QUANT") == "bf16"
+    base = os.getenv("MAGI2_BF16_DIR") if bf16 else None
+    inventory(str(Path(base).expanduser()) if base else ec.model_path, model, "", args.complete)
     dense = host = 0
     for name, x in model.state_dict().items():
         if name.endswith((".moe_mlp.W_gate_up", ".moe_mlp.W_down")):
-            host += x.numel() + 4 * x.shape[0] * x.shape[1]
+            host += x.nbytes if bf16 else x.numel() + 4 * x.shape[0] * x.shape[1]
         elif (
-            isinstance(model.get_submodule(name.rpartition(".")[0]), GroupedLinear)
+            not bf16 and isinstance(model.get_submodule(name.rpartition(".")[0]), GroupedLinear)
             and x.dtype == torch.bfloat16
         ):
             dense += x.numel() + 2 * x.size(0)
         else:
             dense += x.nbytes
     print(
-        f"W8A8 parameter estimate per rank: {dense / 2**30:.2f} GiB device, {host / world / 2**30:.2f} GiB host experts, excludes workspaces and auxiliary models"
+        f"{'BF16' if bf16 else 'W8A8'} parameter estimate per rank: {dense / 2**30:.2f} GiB device, {host / world / 2**30:.2f} GiB host experts, excludes workspaces and auxiliary models"
     )
     txt = Qwen3_5Config.from_pretrained(ec.txt_model_path, local_files_only=True)
     assert txt.text_config.hidden_size == arch.text_in_channels and txt.text_config.num_hidden_layers == 64

@@ -1,9 +1,9 @@
 # Sourced by opt/run_fast.sh and opt/serve_magi2.sh, before the W8A8-specific defaults.
 case "${MAGI2_QUANT:-}" in
-    "") return 0 ;;
+    ""|bf16) return 0 ;;
     w8a8) export MAGI2_W8A8=1; return 0 ;;
     int4) ;;
-    *) echo 'MAGI2_QUANT must be w8a8 or int4' >&2; return 64 ;;
+    *) echo 'MAGI2_QUANT must be bf16, w8a8 or int4' >&2; return 64 ;;
 esac
 export MAGI2_QUANT=int4
 if [[ -z "${MAGI2_RR_DIR:-}" ]]; then

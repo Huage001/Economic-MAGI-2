@@ -52,6 +52,8 @@ def prepare(argv):
     quant = payload["quant"]
     if quant not in supported():
         cli.error(f"Unsupported precision for this branch: {quant}")
+    if quant == "bf16" and opt.source in ("download", "quantize"):
+        cli.error("BF16 uses the original weights. Run python prepare_base.py --all and omit --source.")
     if quant == "w8a8" and opt.source == "download":
         cli.error("INT8 is quantized during BF16 loading. Omit --source download.")
     ENV["MAGI2_QUANT"] = quant

@@ -1,6 +1,6 @@
 """MAGI-2 persistent API for 1, 2, 4 or 8 Ascend 910B devices.
 
-The service loads a W8A8 or RedRoman W4A16 DiT. A single rank can serve
+The service loads a BF16, W8A8 or RedRoman W4A16 DiT. A single rank can serve
 without HCCL. Distributed ranks share a request queue on rank zero and
 broadcast each job to peers. All layouts can export a Wan latent for
 offline super-resolution. The integrated LTX service requires eight ranks.
@@ -487,12 +487,14 @@ async def _resident_socket(dispatcher: MasterDispatcher):
 def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec: float) -> web.Application:
     app = web.Application(client_max_size=16 * 1024 * 1024)
 
+    loaded_mode = getattr(pipeline.model, "_loaded_layer_info", {}).get("quant_mode")
     quant = ("int4" if (hasattr(pipeline.model, "_rr_resident_heads")
                         or getattr(pipeline.model, "_is_rust_rr", False)
                         or getattr(pipeline.model, "_is_rr_fp16_nz", False)
                         or getattr(pipeline.model._expert_pool, "is_rr_pool", False)
                         or getattr(pipeline.model._expert_pool, "is_rust_rr_engine", False)) else
              "w4a8" if hasattr(pipeline.model._expert_pool, "hbm_count") else
+             loaded_mode if loaded_mode in ("w8a8", "bf16") else
              "w8a8" if os.getenv("MAGI2_W8A8", "1") == "1" else "bf16")
 
     def sr_backends():
@@ -510,7 +512,11 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         free, total = torch.npu.mem_get_info(pipeline.device)
         layer_info = getattr(pipeline.model, "_loaded_layer_info", {"total_layers": 40, "real_layers": 40, "partial": False})
         pool = getattr(pipeline.model, "_expert_pool", None)
-        if pool is None or (pool is False and not hasattr(pipeline.model, "_rr_resident_heads")):
+        if quant == "bf16":
+            heads = sum(getattr(m, "local_heads", 0) for m in pipeline.model.modules())
+            pool_info = dict(type="BF16HostStream", resident_heads=0, streamed_heads=heads,
+                             total_local_heads=heads, slots=0)
+        elif pool is None or (pool is False and not hasattr(pipeline.model, "_rr_resident_heads")):
             pool_info = None
         elif pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
             count = pipeline.model._rr_resident_heads
