@@ -2,6 +2,10 @@
 
 [🤗 Hugging Face Model](https://huggingface.co/Huage001/Economic-MAGI-2)
 
+https://github.com/user-attachments/assets/de275768-2cb7-4176-b087-d0859ab75543
+
+*Each panel shows 720p video at 25 fps. Timings and speedups use 5 s and 10 s reference values. WAN-SR figures are estimates.*
+
 **English** · [中文](README_ZH.md) · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [Ascend910B](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend910B) · [Ascend950](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend950)
 
 This is the **main** branch. Generate a video with stereo sound in MAGI-2, then refine its latent with LTX-2.5 or Wan 2.1 FlashVSR. The three branches share the same request options. Kernels, quantized formats and memory management depend on the hardware.
