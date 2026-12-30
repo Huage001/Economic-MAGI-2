@@ -150,7 +150,7 @@ bash example.sh --resolution 720p --no-sparse --no-teacache --no-sr --dry-run
 | `--fps`, `--seconds` | 12.5 or 25 fps, 0.5–20 s. Use `--dry-run` for exact frame rounding. |
 | `--sparse`, `--no-sparse` | Automatic by default. Force hybrid sparse or full attention in MAGI only. |
 | `--teacache`, `--no-teacache` | Enabled. Disable for a full-compute control. |
-| `--sr-backend`, `--sr-scale` | LTX ×2 outputs 25 fps. Wan ×2 or ×4 preserves input cadence and audio. |
+| `--sr-backend`, `--sr-scale` | Choose LTX-SR (`ltx`, ×2 at 25 fps) for richer detail. Choose WAN-SR (`wan21`, ×2 or ×4) for a closer match to the low-resolution input. WAN-SR preserves the original frame rate and audio. |
 | `--sr-start` | 100% of 16 steps. At 75%, predict `x0` from step 12 velocity before handing over the latent. |
 | `--ltx-steps`, `--ltx-noise` | Two steps with sigmas `0.725 → 0.421875 → 0`. One step starts at 0.421875 and three at 0.909375. Noise range is 0–1. Use `--ltx-steps 0` alone to skip refinement. |
 | `--no-sr`, `--export-latent` | Base video only, or base video plus `sample_000.wan.safetensors` for a separate SR job. |

@@ -142,7 +142,7 @@ bash example.sh --resolution 720p --no-sparse --no-teacache --no-sr --dry-run
 | `--fps`、`--seconds` | 12.5 或 25 fps，0.5 到 20 秒。用 `--dry-run` 查看取整后的帧数。 |
 | `--sparse`、`--no-sparse` | 默认自动选择。强制 MAGI 使用混合稀疏注意力或全注意力，不改变超分注意力。 |
 | `--teacache`、`--no-teacache` | 默认启用。做完整计算对照时关闭。 |
-| `--sr-backend`、`--sr-scale` | LTX 固定 ×2、输出 25 fps。Wan 支持 ×2 和 ×4，保留原始帧率和音轨。 |
+| `--sr-backend`、`--sr-scale` | 想让画面细节更丰富，选 LTX-SR（`ltx`，×2，输出 25 fps）。更看重与低分辨率原片的一致性，选 WAN-SR（`wan21`，×2 或 ×4），保留原始帧率和音轨。 |
 | `--sr-start` | 默认完成全部 16 步。设为 75% 时在第 12 步用最后的 velocity 估计 `x0`，再交给超分。 |
 | `--ltx-steps`、`--ltx-noise` | 默认两步，`0.725 → 0.421875 → 0`。一步从 0.421875 开始，三步从 0.909375 开始。可指定 0 到 1 的强度。只传 `--ltx-steps 0` 可跳过去噪。 |
 | `--no-sr`、`--export-latent` | 前者只生成原片，后者还导出 `sample_000.wan.safetensors` 供单独超分。 |
