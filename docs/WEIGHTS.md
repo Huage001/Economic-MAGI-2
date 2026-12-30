@@ -68,7 +68,7 @@ MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 [加载器](../opt/inference/infra/checkpoint.py) 通过索引的 `.comfy_quant` 键识别格式。每个量化投影的 `.weight`、`.weight_s_rel`、`.weight_s_channel`、`.weight_codebook` 和 `.comfy_quant` 需在同一分片。元数据要求 `format=asym_w4a8_int8`、`convrot=true`、`convrot_groupsize=256`。其他 INT4 格式不能直接替换，修改 W8A8 开关也不会生成这套权重。
 
-W4A8 ConvRot 支持通过 `--quant w4a8`（或 `MAGI2_QUANT=w4a8`）直接进行 1 / 2 / 4 / 8 卡推理与 API 服务（详见 [W4A8-ConvRot 与 Pure-Rust 引擎说明](W4A8_RUST.md)），并可通过 `bash run.sh --quant w4a8 --check` 完成独立预检。目前常驻超分支持默认 W8A8 与 RedRoman INT4，使用 ConvRot 时服务默认设置 `MAGI2_RESIDENT_SR=0`。
+W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8 与 RedRoman INT4。使用 ConvRot 时，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
 
 ## 4. UniLatent 和两个 Wan VAE
 

@@ -282,14 +282,7 @@ def w8a8_ffn_quantized(
             )
         return out
     ends = counts.cumsum(0).to(q_inputs.device) if grouped and q_inputs.device.type == "npu" else None
-    gu_out = _project_q(q_inputs, sx_inputs, gate_up, counts, ends, out_dtype=out_dtype)
-    if pre_down_transform is not None and gu_out.device.type == "npu" and out_dtype == torch.bfloat16:
-        from .w4a8_convrot import fused_swiglu7_convrot_quant, rotate_convrot256
-        if pre_down_transform is rotate_convrot256:
-            fq = fused_swiglu7_convrot_quant(gu_out)
-            if fq is not None:
-                return _project_q(fq[0], fq[1], down, counts, ends, out_dtype=out_dtype)
-    hidden = swiglu7(gu_out)
+    hidden = swiglu7(_project_q(q_inputs, sx_inputs, gate_up, counts, ends, out_dtype=out_dtype))
     if hidden.dtype != out_dtype:
         hidden = hidden.to(out_dtype)
     if pre_down_transform is not None:

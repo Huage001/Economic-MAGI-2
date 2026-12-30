@@ -12,20 +12,20 @@ from .w8a8_moe import quantize_rows
 def prepare_dense(model):
     from .magi2 import GroupedLinear
 
-    compact_quant = os.environ.get("MAGI2_QUANT") in ("int4", "w4a8")
-    use_nz = os.getenv("MAGI2_W8A8_NZ", "1" if compact_quant else "0") == "1"
+    int4 = os.environ.get("MAGI2_QUANT") == "int4"
+    use_nz = os.getenv("MAGI2_W8A8_NZ", "1" if int4 else "0") == "1"
     count = 0
     for layer in model.modules():
         if (
             not isinstance(layer, GroupedLinear)
             or hasattr(layer, "output_scale")
-            or (compact_quant and layer.weight is None)
+            or (int4 and layer.weight is None)
             or layer.weight.dtype != torch.bfloat16
         ):
             continue
         w = layer.weight
         groups = layer.num_modality
-        compact_nz = compact_quant and use_nz and w.device.type == "npu"
+        compact_nz = int4 and use_nz and w.device.type == "npu"
         if compact_nz:
             import torch_npu
 
@@ -59,7 +59,7 @@ def prepare_dense(model):
                 layer.register_buffer("packed_weight", torch_npu.npu_format_cast(qt[0].clone(), 29))
                 layer._nz_per_mod = False
             else:
-                # Keep packed_weight attribute for compatibility checks; store standalone 2D NZ buffers alongside.
+                # Keep packed_weight attribute for compatibility checks; store 2D NZ slices alongside.
                 layer.register_buffer("packed_weight", qt)
                 layer._nz_weights = [torch_npu.npu_format_cast(qt[i].clone(), 29) for i in range(groups)]
                 layer._nz_per_mod = True
@@ -100,7 +100,7 @@ def dense_forward_quantized(layer, q_all, s_all, sizes, out_dtype=torch.bfloat16
 def dense_forward(layer, x, sizes):
     if not x.shape[0]:
         return x.new_empty((0, layer.out_features))
-    if os.environ.get("MAGI2_QUANT") in ("int4", "w4a8"):
+    if os.environ.get("MAGI2_QUANT") == "int4":
         q_all, s_all = quantize_rows(x)
         return dense_forward_quantized(layer, q_all, s_all, sizes, out_dtype=x.dtype)
     splits = x.split(sizes) if layer.num_modality > 1 else (x,)
