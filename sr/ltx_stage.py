@@ -54,7 +54,7 @@ def _api():
         PromptEncoder=PromptEncoder,
         VideoDecoder=VideoDecoder,
         VideoUpsampler=VideoUpsampler,
-        sigmas=STAGE_2_DISTILLED_SIGMAS,
+        sigmas=STAGE_2_DISTILLED_SIGMAS[-3:],
         SimpleDenoiser=SimpleDenoiser,
         ModelPaths=ModelPaths,
         ModalitySpec=ModalitySpec,

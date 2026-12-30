@@ -22,7 +22,7 @@ from ltx_hot import HotModels
 
 Pair = namedtuple("Pair", "video audio")
 HAS_LTX = all(find_spec(dep) is not None for dep in ("ltx_pipelines", "torchaudio"))
-SIGMAS = [0.909375, 0.725, 0.421875, 0.0]
+SIGMAS = [0.725, 0.421875, 0.0]
 KW = dict(
     fps=12.5,
     seed=42,
@@ -134,9 +134,9 @@ class StageTests(unittest.TestCase):
             self.assertEqual(y.dtype, torch.uint8)
             self.assertEqual(y.shape, (49, 128, 192, 3))
             self.assertEqual(self.stub.upsamplers, ["time-x2", "x2"])
-            self.assertEqual(y[0, 0, 0, 0].item(), 96)
+            self.assertEqual(y[0, 0, 0, 0].item(), 64)
             self.assertEqual(len(self.stub.draws), 1)
-            self.assertEqual(len(self.stub.forwards), 3)
+            self.assertEqual(len(self.stub.forwards), 2)
             for audio in self.stub.forwards:
                 self.assertEqual(audio.shape, (1, 8, 49, 16))
                 self.assertTrue(audio.eq(0.125).all())
@@ -160,10 +160,10 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(self.stub.upsamplers, ["x2"])
                 self.assertTrue(torch.equal(self.stub.samples[-1], before))
                 self.assertTrue(torch.equal(pcm, before))
-                self.assertTrue(all(a.shape[2] == n for a in self.stub.forwards[-3:]))
-                self.assertTrue(all(torch.equal(self.stub.forwards[-1], a) for a in self.stub.forwards[-3:]))
+                self.assertTrue(all(a.shape[2] == n for a in self.stub.forwards[-2:]))
+                self.assertTrue(all(torch.equal(self.stub.forwards[-1], a) for a in self.stub.forwards[-2:]))
         self.assertEqual(len(self.stub.draws), 2)
-        self.assertEqual(len(self.stub.forwards), 6)
+        self.assertEqual(len(self.stub.forwards), 4)
 
     def test_request_schedules(self):
         pcm = torch.full((1, 2, 44100), 0.125)
@@ -238,7 +238,7 @@ class StageTests(unittest.TestCase):
                 patch.object(ltx_sp, "_api", return_value=stub.api),
                 patch.dict(os.environ, {"LTX_PARALLEL": "tp", "LTX_SAVE_CHECK_LATENT": ""}),
             ):
-                for schedule in (None, [0.0], [0.5, 0.25, 0], None):
+                for schedule in (None, [0.0], [0.909375, 0.725, 0.421875, 0], None):
                     stub.sigmas.clear()
                     stub.draws.clear()
                     skip = schedule == [0.0]
@@ -260,7 +260,7 @@ class StageTests(unittest.TestCase):
         self.assertFalse(any(peers))
         self.assertEqual(stub.prompts, ["snow"])
         self.assertEqual(len(stub.samples), 3)
-        self.assertEqual(len(stub.forwards), 8 * ws)
+        self.assertEqual(len(stub.forwards), (2 + 0 + 3 + 2) * ws)
         self.assertTrue(all(a.eq(0.125).all() for a in stub.forwards))
         self.assertTrue(torch.equal(pcm, original))
 
@@ -270,7 +270,7 @@ class StageTests(unittest.TestCase):
             return self.stub.stage(**kwargs)
 
         z = torch.zeros(1, 128, 2, 1, 1)
-        with patch.object(ltx, "_api", return_value=self.stub.api), self.assertRaisesRegex(RuntimeError, "2 joint forwards"):
+        with patch.object(ltx, "_api", return_value=self.stub.api), self.assertRaisesRegex(RuntimeError, r"1 joint forwards, expected 2"):
             ltx.refine(z, torch.zeros(1, 2, 44100), "snow", stage_factory=lambda *args: truncated, **KW)
 
     def test_cached_video_alone_rejected(self):

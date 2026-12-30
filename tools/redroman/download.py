@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
+import sys
 from pathlib import Path
 
 from magi2_int4.audit import audit
-from magi2_int4.convert import INDEX, MANIFEST
+from magi2_int4.convert import MANIFEST
 from magi2_int4.quant import FORMAT
 
-REPO = "Huage001/MAGI-2-INT4-G64"
-REVISION = "ffe6e0c520df0ea4943bb1822e65b016c79a590f"
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def check_recipe(manifest: Path):
@@ -31,35 +30,28 @@ def verify(root: Path):
 
 
 def fetch(root: Path):
-    root = root.expanduser().resolve()
-    root.parent.mkdir(parents=True, exist_ok=True)
-    lock = root.with_name(root.name + ".download.lock")
-    with lock.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if root.exists() and (not root.is_dir() or any(root.iterdir())):
-            if not root.is_dir() or not (root / MANIFEST).is_file():
-                raise FileExistsError(f"Choose an unused MAGI2_RR_DIR, found {root}")
-            verify(root)
-            return
-        from huggingface_hub import hf_hub_download, snapshot_download
+    """Compatibility API. Use the same pinned, resumable download as the launcher."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from prepare_quant import prepare
 
-        stage = root.with_name(root.name + ".partial-" + REVISION[:12])
-        if stage.is_symlink():
-            raise ValueError(f"Refusing a symlink at {stage}")
-        workers = int(os.environ.get("RR_DOWNLOAD_WORKERS", "8"))
-        if workers < 1:
-            raise ValueError("RR_DOWNLOAD_WORKERS must be positive")
-        opts = dict(repo_id=REPO, revision=REVISION, local_dir=str(stage))
-        check_recipe(Path(hf_hub_download(filename=MANIFEST, **opts)))
-        snapshot_download(**opts, max_workers=workers, allow_patterns=[
-            "*.safetensors", INDEX, MANIFEST, "SHA256.json", "LICENSE", "NOTICE", "MODIFICATIONS.md", "README.md",
-        ])
-        verify(stage)
-        if root.exists() and (not root.is_dir() or any(root.iterdir())):
-            raise FileExistsError(root)
-        stage.rename(root)
-        print(f"Ready at {root}", flush=True)
+    overrides = {
+        "MAGI2_RR_DIR": str(root),
+        "MAGI2_DOWNLOAD_WORKERS": os.getenv("MAGI2_DOWNLOAD_WORKERS") or os.getenv("RR_DOWNLOAD_WORKERS") or "16",
+    }
+    previous = {key: os.getenv(key) for key in (*overrides, "HF_HUB_OFFLINE")}
+    try:
+        os.environ.update(overrides)
+        return prepare("int4", source="download")
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 if __name__ == "__main__":
-    fetch(Path(os.environ["MAGI2_RR_DIR"]))
+    os.environ.setdefault("MAGI2_DOWNLOAD_WORKERS", os.getenv("RR_DOWNLOAD_WORKERS") or "16")
+    os.execv(sys.executable, [sys.executable, "-B", "-u", str(ROOT / "prepare_quant.py"),
+                             "--quant", "int4", "--source", "download"])

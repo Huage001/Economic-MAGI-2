@@ -29,7 +29,7 @@ def sr_filename(backend, scale):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompt", required=True, help="Text describing the video and audio.")
-    parser.add_argument("--quant", choices=("w8a8", "int4", "nvfp4"), default=os.getenv("MAGI2_QUANT"),
+    parser.add_argument("--quant", choices=("int8", "w8a8", "int4", "nvfp4"), default=os.getenv("MAGI2_QUANT"),
                         help="Require this model on the running service. Select MAGI2_QUANT at startup.")
     parser.add_argument("--resolution", default="512p",
                         help="256p, 512p (default), 540p, 720p or WIDTHxHEIGHT, multiples of 16.")
@@ -54,9 +54,9 @@ def arguments(argv):
                         help="Fraction of 16 base steps before SR, rounded up. 0.75, 75 and 75%% all mean 12 steps. "
                              "Values below the default 100%% require SR or --export-latent.")
     parser.add_argument("--ltx-noise", type=float,
-                        help="LTX video noise strength from 0 to 1 (default 0.909375). Set 0 for upsampling only.")
+                        help="LTX video noise strength from 0 to 1 (default 0.725). Set 0 for upsampling only.")
     parser.add_argument("--ltx-steps", type=int,
-                        help=f"LTX video denoising steps from 0 to {LTX_MAX_STEPS} (default 3). "
+                        help=f"LTX video denoising steps from 0 to {LTX_MAX_STEPS} (default 2). "
                              "Set 0 for upsampling only.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Preview output offline. RGB8 bytes count raw frames, excluding audio and compression.")
@@ -99,7 +99,7 @@ def arguments(argv):
     payload = dict(prompt=args.prompt.strip(), resolution=resolution, fps=args.fps,
                    seconds=args.seconds, seed=args.seed, teacache=args.teacache, enable_sr=backend is not None or args.export_latent)
     if args.quant is not None:
-        payload["quant"] = args.quant
+        payload["quant"] = "w8a8" if args.quant == "int8" else args.quant
     if args.sparse is not None:
         payload["sparse_attention"] = args.sparse
     if sr_start < 1:
@@ -155,7 +155,7 @@ def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps
             command.extend(["--ltx-noise", str(ltx_noise)])
         if ltx_steps is not None:
             command.extend(["--ltx-steps", str(ltx_steps)])
-    opts = {"env": dict(os.environ, MAGI2_QUANT=quant)} if quant in ("int4", "nvfp4") else {}
+    opts = {"env": dict(os.environ, MAGI2_QUANT=quant)} if quant in ("int4", "mxfp4", "nvfp4") else {}
     run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, **opts)
     if run.returncode:
         raise RuntimeError(f"SR exited with code {run.returncode} for {job}. {run.stdout[-600:]}")

@@ -4,7 +4,7 @@
 
 ## 只生成原片和 latent
 
-在基础服务启动后执行以下命令。只导出时无需启动常驻超分。使用返回的 `generation.job_dir` 找到输入文件。若要复用同一组 GPU，请先等队列清空并停止服务。
+`bash example.sh --export-latent` 会自动生成原片和对应的导出文件。已有基础服务时，执行以下命令。只导出时无需启动常驻超分。使用返回的 `generation.job_dir` 找到输入文件。若要复用同一组 GPU，请先等队列清空并停止服务。
 
 ```bash
 python generate.py --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10 --seed 42 --export-latent
@@ -21,7 +21,7 @@ bash opt/serve_magi2.sh stop
 
 - 两条路径都需要 Wan 2.2 和 Wan 2.1 的 VAE，以及 UniLatent 的共享骨干、已知插件、Wan 2.2 适配器及对应的 support profiles。
 - Wan 独立后处理只需再准备 `WAN21_FLASH_WEIGHTS` 目录的 5 个 FlashVSR 文件。默认 `FLASHVSR_ATTN=bsa`，使用 `block_sparse_attn`。
-- LTX 还需要 UniLatent 的 LTX 适配器与 profiles、LTX 2.5 INT8 ConvRot、视频和音频 VAE、空间 ×2 放大器。12.5 fps 输入还需要时间 ×2 放大器。推理复用仓库里的固定 SoL-H3 文本条件。
+- LTX 还需要 UniLatent 的 LTX 适配器与 profiles、LTX 2.5 INT8 ConvRot、视频和音频 VAE、空间 ×2 放大器。12.5 fps 输入需要时间 ×2 放大器。LTX 2.5 和 2.3 的时间 ×2 权重 SHA-256 相同，可复用任一文件，路径见[超分资源](../docs/SR_ASSETS.md)。推理复用仓库里的固定 SoL-H3 文本条件。
 
 ## 运行
 
@@ -54,6 +54,6 @@ bash sr/run_sr.sh post --job "$job" --workers "$n" --backend wan21 --scale 4
 | 1280×720 | 2560×1440 | 5120×2880 |
 
 - Wan 使用 Gloo 分发时间窗映射结果，再由每张卡独立处理空间分块。各卡使用同一噪声场，分块方案可能随卡数变化。成片和报告是 `sample_000.wan21.x2.mp4` 与 `result.wan21.x2.json`，×4 对应 `x4`。
-- LTX 使用独立的映射和细化进程。多卡默认使用 NCCL TP 分摊 INT8 ConvRot 权重，单卡直接加载完整超分模型。默认保留 20% 的视频自注意力块，视频加噪强度为 0.909375，去噪 3 步。音频参与联合前向，保持干净。可用 `--ltx-noise` 和 `--ltx-steps` 调整。成片和报告是 `sample_000.x2.mp4` 与 `result.json`。
+- LTX 使用独立的映射和细化进程。多卡默认使用 NCCL TP 分摊 INT8 ConvRot 权重，单卡直接加载完整超分模型。默认保留 20% 的视频自注意力块，视频默认去噪 2 步，音频参与联合前向并保持干净。视频 sigma 时间表为 `0.725 → 0.421875 → 0`。可用 `--ltx-noise` 和 `--ltx-steps` 调整。仅设步数时，1 步从 0.421875 开始，3 步从 0.909375 开始，超过 3 步时按原曲线插值。成片和报告是 `sample_000.x2.mp4` 与 `result.json`。
 
 实际显存与临时磁盘占用随分辨率和时长增加。Wan 可调小 `WAN21_TILE_AREA`（默认 3072），LTX 映射可调小 `UNI_MAX_WAN_TOKENS`（默认 7，最小 5，取奇数）。改动分块或映射窗口可能影响画面。比较冷启动总耗时时，使用外层 `time bash sr/run_sr.sh post ...`，包括进程启动、加载、映射、生成和封装。

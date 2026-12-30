@@ -1,6 +1,8 @@
 # NVFP4 启动、转换与下载
 
-在 `Nvidia` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。省略 `--quant` 和 `MAGI2_QUANT` 时仍走原有 W8A8。
+在 `Nvidia` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
+
+**A100 使用说明**　SM80 没有原生 NVFP4 指令。`MAGI2_NVFP4_BACKEND=auto` 会回退到保留 W4A4 舍入的参考实现，解量化后做 BF16 矩阵乘。参考实现主要用于小规模验证。A100 的原生四位矩阵乘请选 [G64 INT4 W4A4](INT4.md)。
 
 ## 首次启动
 
@@ -20,6 +22,8 @@ export MAGI2_DEVICES=0,1,2,3,4,5,6,7
 source env.sh
 bash run.sh --quant nvfp4 --plan
 ```
+
+`bash example.sh --source ...` 或 `python prepare_quant.py --quant nvfp4 --source ...` 可直接选择下列模式。环境变量 `MAGI2_QUANT_SOURCE` 优先于 `MAGI2_NVFP4_SOURCE`。
 
 | 目标 | MAGI2_NVFP4_SOURCE | 本地没有完整成品时的行为 |
 | --- | --- | --- |
@@ -48,7 +52,7 @@ bash run.sh --quant nvfp4 --prompt "A red fox walks through fresh snow among pin
 - 成品另占约 278 GiB，含约 243 GiB 专家、34.8 GiB 其余 DiT 权重。请留出临时写入空间。已有校准文件时可用 1、2、4 或 8 卡分片转换。默认每张卡一次处理 8 个专家，显存紧张可减小 `MAGI2_NVFP4_CHUNK_EXPERTS`。
 - 转换按源文件分给多个进程，按专家头原子写入。中断后原命令重跑，核对源文件信息、配方、校准文件摘要和已完成分片的内容摘要，复用有效分片。最后写入 `nvfp4_manifest.json`。正常启动执行结构与元数据检查，不会每次读取全部权重计算摘要。
 
-只准备权重时，把 `--prompt` 及后续参数换为 `--prepare`。单独采集或调试转换可直接调用下列入口。
+只准备权重时使用 `python prepare_quant.py --quant nvfp4 --source quantize`。单独采集或调试转换可直接调用下列入口。
 
 ```bash
 bash opt/quant/calibrate.sh --source "$MAGI2_BF16_DIR" --output "$MAGI2_NVFP4_CALIB" --steps 0,5,10,15
@@ -61,18 +65,18 @@ CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES" python -m torch.distributed.run --standalo
 
 ### 路径二　下载已量化权重
 
-下载源暂时留空。发布时在 [opt/int4_env.sh](../opt/int4_env.sh) 设置 `MAGI2_NVFP4_URL` 默认值，或在启动环境设置 Hugging Face 模型 ID、仓库首页链接。下方的 `OWNER/MODEL` 需要替换。私有仓库使用本机 Hugging Face 登录状态或环境变量 `HF_TOKEN`，请勿把令牌写入仓库。
+`MAGI2_NVFP4_URL` 默认留空。请在运行前填入 Hugging Face 模型 ID、`hf://owner/repo/path` 或仓库目录链接。私有仓库使用本机 Hugging Face 登录状态或环境变量 `HF_TOKEN`，请勿把令牌写入仓库。
 
 ```bash
 export MAGI2_NVFP4_SOURCE=download
-export MAGI2_NVFP4_URL=OWNER/MODEL
+export MAGI2_NVFP4_URL=""  # 填入自己的 Hugging Face 模型目录
 export MAGI2_NVFP4_REVISION=main
 export MAGI2_DOWNLOAD_WORKERS=16
-bash run.sh --quant nvfp4 --prepare
+python prepare_quant.py --quant nvfp4 --source download
 bash run.sh --quant nvfp4 --check
 ```
 
-`--prepare` 下载时无需 GPU、原始 BF16、校准文件或 VAE。脚本固定首次解析的仓库提交，下载到目标目录同级的隐藏目录，检查通过后整体改名。中断后保留相同的链接、版本和目录重新执行即可。推理环境保持离线。`--check` 会额外验证模型布局以及 Qwen、EAR、Turbo VAE 等辅助文件。
+下载成品时无需 GPU、原始 BF16、校准文件或 VAE。脚本固定首次解析的仓库提交，下载到目标目录同级的隐藏目录，检查通过后整体改名。中断后保留相同的链接、版本和目录重新执行即可。推理环境保持离线。`--check` 会额外验证模型布局以及 Qwen、EAR、Turbo VAE 等辅助文件。
 
 发布者请将以下文件放在模型仓库根目录。请保留模型许可，排除本地转换记录、锁文件和下载缓存。
 
@@ -92,7 +96,7 @@ NOTICE
 export MAGI2_NVFP4_DIR=/data/MAGI-2/ckpt/nvfp4
 export MAGI2_NVFP4_SOURCE=local
 bash run.sh --quant nvfp4 --check
-MAGI2_NVFP4_BACKEND=native MAGI2_ATTN=full bash run.sh --quant nvfp4 \
+MAGI2_NVFP4_BACKEND=auto MAGI2_ATTN=full bash run.sh --quant nvfp4 \
   --prompt "A fox in snow." --resolution 256p --fps 12.5 --seconds 10 --seed 42
 ```
 
@@ -102,18 +106,18 @@ MAGI2_NVFP4_BACKEND=native MAGI2_ATTN=full bash run.sh --quant nvfp4 \
 
 ```bash
 export MAGI2_QUANT=nvfp4 MAGI2_DEVICES=0,1,2,3,4,5,6,7
-export MAGI2_RESIDENT_SR=1 MAGI2_NVFP4_BACKEND=native
+export MAGI2_RESIDENT_SR=1 MAGI2_NVFP4_BACKEND=auto
 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh status
 # 等待 /health 返回 quant=nvfp4，确认 sr_backends
 python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
   --fps 12.5 --seconds 10 --sparse --teacache --sr-start 75% \
-  --sr-backend ltx --ltx-noise 0.909375 --ltx-steps 3
+  --sr-backend ltx --ltx-steps 2
 python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
   --fps 25 --seconds 10 --no-sparse --no-teacache --sr-backend wan21 --sr-scale 4
 ```
 
-客户端传入的 `--quant` 核对服务精度。切换精度需要重启服务。其余参数见[生成说明](USAGE.md)。
+客户端传入的 `--quant` 核对服务精度。切换精度需要重启服务。两步 LTX 默认视频 sigma 为 `0.725 → 0.421875 → 0`。其余参数见[生成说明](USAGE.md)。
 
 ## 量化配方和验证
 
@@ -135,4 +139,4 @@ python -B -m unittest -v quant.test_nvfp4 quant.test_prepare quant.test_calibrat
 python -B -m unittest -v cuda_rr.test_nvfp4_native
 ```
 
-已在 CPU 验证小模型转换、加载、路由、恢复，使用真实 BF16 和校准文件抽验了第 2 层第 0 头。512 个平滑系数与 950 脚本逐值一致，旋转后 Gate/Up 和 Down 权重的解码相对 L2 误差分别约 9.51% 和 9.53%。SM100 和 SM120 的 44 项算子配置通过离线 PTX 和 cubin 编译。硬件测试在没有对应设备时会跳过。尚未完成整模转换、真实下载、CUDA 端到端出片和速度、画质验收。
+**历史验证范围**　已在 CPU 验证小模型转换、加载、路由、恢复，使用真实 BF16 和校准文件抽验了第 2 层第 0 头。512 个平滑系数与 950 脚本逐值一致，旋转后 Gate/Up 和 Down 权重的解码相对 L2 误差分别约 9.51% 和 9.53%。SM100 和 SM120 的 44 项算子配置通过离线 PTX 和 cubin 编译。硬件测试在没有对应设备时会跳过。上述记录未覆盖 NVFP4 整模转换、真实下载、CUDA 端到端出片和速度、画质验收。

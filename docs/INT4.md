@@ -1,18 +1,19 @@
 # RedRoman INT4 推理
 
-选择 `--quant int4` 后，MAGI 的路由专家默认使用 W4A16，权重按有符号 4 bit 存储，每 64 个值共享一个缩放系数，激活默认 FP16。支持的其余大矩阵默认做动态 W8A8。Qwen、音视频编解码器和超分继续使用各自原有的精度。默认启动仍为 W8A8。
+`bash example.sh` 和无参数 `bash run.sh` 默认选择 G64 INT4，自动设置 `MAGI2_RR_ACT_BITS=4`，在 A100 上使用原生 W4A4 路由专家。默认原片为 512p、10 秒、12.5 fps，随后执行 LTX 两步超分。带参数的 `run.sh` 沿用独立原片入口。使用该入口或单独启动常驻服务时，`--quant int4` 或 `MAGI2_QUANT=int4` 选择 G64 权重，未显式设置激活位数时沿用 W4A16。支持的其余大矩阵使用动态 W8A8。
 
-这套权重的格式为 `magi2-int4.s4-g64-v1`，`rank=0`，平滑系数和输入旋转跟随权重清单。校准版包含 `smooth=true`、`smooth_alpha=0.5`、`mse_fit=true`，不含输入旋转。每个专家的 Gate/Up 与 Down 在输入矩阵乘法前分别乘以对应的 `inv`。分片中的 BF16 缩放因子在加载时转为 FP32，Triton 和 PyTorch 参考实现均在按专家路由后应用缩放，再转为计算精度。原有 [W4A8 ConvRot](WEIGHTS.md#3-可选的-magi-w4a8-convrot) 有独立的权重格式和加载器，两者不能混用。
+这套权重的格式为 `magi2-int4.s4-g64-v1`，`rank=0`，平滑系数和输入旋转跟随权重清单。校准版包含 `smooth=true`、`smooth_alpha=0.5`、`mse_fit=true`，不含输入旋转。每个专家的 Gate/Up 与 Down 在输入矩阵乘法前分别乘以对应的 `inv`。分片中的 BF16 缩放因子在加载时转为 FP32，Triton 和 PyTorch 参考实现均在按专家路由后应用缩放，再转为计算精度。G64 与 NVFP4 的权重布局不同，两者不能混用。
 
 ## 有现成权重时
 
-量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。也可直接下载 [Huage001/MAGI-2-INT4-G64](https://huggingface.co/Huage001/MAGI-2-INT4-G64) 的完整权重。先按本分支 [README](../README.md) 安装依赖。在仓库根目录的 Bash 中执行，按实际位置替换路径。
+量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。`MAGI2_INT4_URL` 默认留空，支持 Hugging Face 仓库 ID 或带子目录的路径。已有本地权重时跳过下载。先按本分支 [README](../README.md) 安装依赖。
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
 export MAGI2_RR_DIR=/data/MAGI-2/ckpt/int4-g64
-# 已有权重时跳过下一行。若上次下载被中断，重新执行同一命令。
-bash convert_int4.sh --download
+export MAGI2_RR_ACT_BITS=4
+# 如需下载，先设置 MAGI2_INT4_URL，再执行下一行。中断后可续传。
+# bash convert_int4.sh --download
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7
 source env.sh
 bash run.sh --quant int4 --plan
@@ -37,7 +38,7 @@ $MAGI2_CKPT_ROOT/
 
 后四个目录沿用[权重说明第 2 节](WEIGHTS.md)。INT4 直接加载已转换的 DiT，无需安装原始 41 个 DiT 分片或生成 W8A8 专家缓存。`fetch.py --check` 对应原始清单。超分还需准备[第 4 至 6 节](WEIGHTS.md)对应文件。
 
-`--plan` 在有清单时按实际平滑配置估算显存，缺少清单时默认两处平滑。`--check` 检查分片、张量元数据、所选卡数的布局和默认 Qwen、EAR、Turbo VAE 文件大小。完整加载时还会拒绝非正或非有限的 `inv`。下载脚本固定了[校准版修订](https://huggingface.co/Huage001/MAGI-2-INT4-G64/tree/ffe6e0c520df0ea4943bb1822e65b016c79a590f)。`tools/redroman/weights.sha256` 只适用于旧版未校准分片。
+`--plan` 在有清单时按实际平滑配置估算显存，缺少清单时默认两处平滑。`--check` 检查分片、张量元数据、所选卡数的布局和默认 Qwen、EAR、Turbo VAE 文件大小。完整加载时还会拒绝非正或非有限的 `inv`。使用 `MAGI2_INT4_REVISION` 指定修订，未指定时解析主分支。下载任务全程使用同一提交。`tools/redroman/weights.sha256` 只适用于旧版未校准分片。
 
 ## 独立生成
 
@@ -53,7 +54,7 @@ bash run.sh --quant int4 \
 
 ## A100 原生 INT4 W4A4
 
-使用 [G64 权重](https://huggingface.co/Huage001/MAGI-2-INT4-G64)，指定 `MAGI2_RR_DIR` 指向包含 `magi2_int4.json` 的根目录。保留 `--quant int4`，在启动进程前选择激活位数。
+使用[校准版 G64 权重](../tools/redroman/CALIBRATION.md)，指定 `MAGI2_RR_DIR` 指向包含 `magi2_int4.json` 的根目录。保留 `--quant int4`，在启动进程前选择激活位数。
 
 ```bash
 MAGI2_RR_ENGINE=cuda_stream MAGI2_RR_ACT_BITS=4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 \
@@ -72,7 +73,7 @@ MAGI2_RR_ENGINE=cuda_stream MAGI2_RR_ACT_BITS=4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 \
 独立任务结束后再启动服务。只有基础权重时，先用下列方式验证。等待 `/health` 成功并确认 `quant` 为 `int4`。
 
 ```bash
-export MAGI2_QUANT=int4
+export MAGI2_QUANT=int4 MAGI2_RR_ACT_BITS=4
 export MAGI2_API_PORT=8088
 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh logs
@@ -89,7 +90,7 @@ MAGI2_QUANT=int4 MAGI2_RESIDENT_SR=1 bash opt/serve_magi2.sh restart
 # 等待 /health 就绪，确认 sr_backends
 python generate.py --quant int4 --prompt "A fox in snow." --resolution 256p \
   --fps 12.5 --seconds 10 --sparse --teacache --sr-start 75% \
-  --sr-backend ltx --ltx-noise 0.909375 --ltx-steps 3
+  --sr-backend ltx --ltx-steps 2
 python generate.py --quant int4 --prompt "A fox in snow." --resolution 256p \
   --fps 25 --seconds 10 --no-sparse --no-teacache --sr-backend wan21 --sr-scale 4
 ```
@@ -103,7 +104,7 @@ RedRoman INT4 和 [NVFP4](NVFP4.md) 共用 `MAGI2_RR_ENGINE=cuda_stream`。MAGI 
 ```bash
 MAGI2_DEVICES=0,1 bash run.sh --quant int4 --plan
 MAGI2_DEVICES=0,1,2,3 bash run.sh --quant int4 --plan
-MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_RR_ENGINE=w4a16 bash run.sh --quant int4 --plan
+MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_RR_ENGINE=w4a16 MAGI2_RR_ACT_BITS=16 bash run.sh --quant int4 --plan
 # 可选，在 Linux 上用 rustc 编译一次
 bash rust/build_reader.sh
 MAGI2_RR_READER=rust bash run.sh --quant int4 --check
@@ -118,7 +119,7 @@ MAGI2_RR_READER=rust bash run.sh --quant int4 --check
 | `MAGI2_RR_PIN` | 默认 1，尝试使用锁页内存，分配失败则告警并回退。设 0 可禁用 |
 | `MAGI2_RR_LOAD_THREADS` | 每进程默认 8、4、2、2 个读线程，对应 1、2、4、8 卡 |
 | `MAGI2_RR_READER` | 默认 `auto`，编译后使用 Rust 直接读取打包字节。可指定 `rust` 或 `safetensors` |
-| `MAGI2_RR_ACT_BITS` | G64 路由专家激活位数，默认 `16`。设置 `4` 需要 SM80、`cuda_stream`、nvcc 和 Triton 分组调度 |
+| `MAGI2_RR_ACT_BITS` | G64 路由专家激活位数。完整示例默认 `4`，独立原片入口和手动启动的 API 默认 `16`。设置 `4` 需要 SM80、`cuda_stream`、nvcc 和 Triton 分组调度 |
 | `MAGI2_RR_HIDDEN_MIB` | MoE 中间激活分块预算，W4A4 另有打包激活和缩放缓冲，默认 256 MiB，设 0 关闭分块 |
 
 Rust 负责 Linux 文件读取。CUDA 负责传输和推理。服务 `/health` 中的 `expert_pool` 包含首卡常驻头数、主机头数、预取槽数和累计复制字节数。
@@ -132,6 +133,8 @@ Rust 负责 Linux 文件读取。CUDA 负责传输和推理。服务 `/health` �
 W4A16 直接使用打包的 S4 分片。计算能力 8.0 及以上可用 Triton 完成分组矩阵乘。默认 `MAGI2_CUDA_TRITON=auto`，编译不可用时告警并切换到按活跃专家反量化的 PyTorch 路径。设为 `1` 强制快路径，设为 `0` 可作参考对照。此设置针对量化，稀疏注意力仍用[官方算子](SPARSE.md)。
 
 ```bash
+# 以下仅对照 W4A16，运行前先切换激活精度
+export MAGI2_RR_ACT_BITS=16
 # 在目标 GPU 上核对测试输出，确认 test_triton_vs_torch 实际执行
 MAGI2_CUDA_TRITON=1 python -B -m unittest -v cuda_rr.test_int4
 MAGI2_ATTN=full MAGI2_CUDA_TRITON=1 MAGI2_SAMPLE_DIR=output/rr-fast \
@@ -140,11 +143,11 @@ MAGI2_ATTN=full MAGI2_CUDA_TRITON=0 MAGI2_SAMPLE_DIR=output/rr-reference \
   bash run.sh --quant int4 --prompt "A fox in snow." --resolution 256p --fps 12.5 --seconds 10 --seed 42
 ```
 
-**验证边界**　已做 CPU 张量、权重布局、路由、稠密量化和主机卸载回归。当前未在 NVIDIA 真机完成 Triton 编译、NCCL 多卡推理或画质、峰值显存和速度测试。请先跑单卡算子对照，再测八卡原片与超分。验收数据见 [main 的昇腾记录](https://github.com/Huage001/Economic-MAGI-2/blob/main/docs/INT4.md)，CUDA 需独立实测。
+**历史对照说明**　早期 W4A16 测试覆盖 CPU 张量、权重布局、路由、稠密量化和主机卸载。上文的 A100 W4A4 验证使用另一种激活精度。比较结果时请同时记录 `layers.moe_format`、权重修订、卡数与超分参数。
 
 ## 从原始模型转换（可选）
 
-仅在持有授权的原始 BF16 分片且没有目标权重时使用。输入是 `$MAGI2_CKPT_ROOT/base`，目标使用独立的新目录。预留至少约 265 GiB 并另留临时空间。中断后使用同一输入和参数重跑即可复用已写分片。
+可用 `bash example.sh --quant int4 --source quantize` 在缺少目标权重时从 BF16 自动采集、转换并继续推理。只需准备权重时可用 `python prepare_quant.py --quant int4 --source quantize`，或按下文手动操作。输入是 `$MAGI2_CKPT_ROOT/base`，目标使用独立的新目录。预留至少约 265 GiB 并另留临时空间。中断后使用同一输入和参数重跑即可复用已写分片。
 
 ```bash
 export MAGI2_RR_DIR=/data/converted/magi2-int4-g64
