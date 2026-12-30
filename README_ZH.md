@@ -61,10 +61,9 @@ export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
 python prepare_quant.py --quant int4 --source local
 ```
 
-需要下载时，把下面留空的地址填成 `ORG/MODEL` 或 `hf://ORG/MODEL/subfolder`，选择对应命令。下载时会固定版本，先写临时目录并校验。中断后可重复执行。
+需要下载时，直接运行下面的命令。脚本内置 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 的地址，自动固定版本、断点续传并检查成品。换用其他仓库时可覆盖 `MAGI2_INT4_URL`。
 
 ```bash
-export MAGI2_INT4_URL=""
 python prepare_quant.py --quant int4 --source download
 ```
 
@@ -78,7 +77,7 @@ bash example.sh --quant int4 --source quantize
 bash example.sh --quant int8
 ```
 
-- 默认 `--source auto` 优先使用已有成品。成品缺失时续跑已有转换，或按已配置的地址下载。没有地址时从 BF16 量化。换配方请使用新目录。`--source local` 只读本地量化成品，另设 `MAGI2_SR_SOURCE=local` 可让超分也只做本地校验。
+- 默认 `--source auto` 优先使用已有成品。如有未完成的量化则继续转换，否则直接下载 INT4-G64。换配方请使用新目录。`--source local` 只读本地量化成品，另设 `MAGI2_SR_SOURCE=local` 可让超分也只做本地校验。
 - `int8` 和 `w8a8` 使用 [vLLM 官方动态 INT8 策略](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py)。加载时对权重按输出通道对称量化，推理时对激活按 token 动态量化。路由和输出头保留浮点，无需校准语料或安装 vLLM。可通过 `MAGI2_W8A8_CACHE` 缓存打包结果。
 - 四位转换参考 [RedRoman 量化脚本](https://github.com/RedRoman/MAGI-2-INT4)。首次自动采集激活峰值，也可通过 `RR_CALIBRATION` 指定统计文件。G64 对每个专家的通道进行平滑，按 64 元素分组拟合有符号 INT4 的最小均方误差尺度。910B 上校准 G64 使用 W4A16。八卡默认让压缩专家常驻，少卡使用分块 FP16-NZ 加载。带平滑的分片要求正确应用逆缩放，不能强制走旧的 Rust 无逆缩放路径。详见 [910B](docs/910B.md) 和 [INT4](docs/INT4.md)。
 
@@ -86,7 +85,7 @@ bash example.sh --quant int8
 
 ## 3. 准备超分权重
 
-先用下载账号在 [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) 接受许可并取得权限。默认入口也会在启动前按需补齐超分文件。
+先用下载账号在 [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) 接受许可并取得权限。用同一账号执行 `hf auth login` 或设置只读 `HF_TOKEN`。脚本直接从 Lightricks 下载 DiT、视频和音频 VAE、空间和时间放大器。
 
 ```bash
 python sr/assets.py --backend ltx --list
@@ -100,21 +99,21 @@ python sr/assets.py --backend ltx --check --verify
 | `wan21` | 16 | UniLatent 9 份、Wan VAE 2 份、FlashVSR DiT、TCDecoder、固定提示词、投影器和解码头 |
 | `all` | 25 | 两条路径共用 11 份。常驻服务需要同时支持两种超分时选此项 |
 
-[UniLatent 清单](sr/manifest.json)、[LTX 清单](sr/ltx_manifest.json) 和[其他来源](sr/assets.json) 已配置可公开获取的权重。Wan 的两个自训文件地址留空。将下例保存为 `sources.json`，换成自己的路径。本地文件通过校验后建立软链接，Hub 文件下载后校验。
+[超分清单](sr/upsamplers.json) 已固定四份 [UniLatent 转换权重](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) 和配套的 [Wan 投影器与解码头](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_Wan21)。[支持配置](sr/manifest.json) 来自 RedRoman。[LTX 官方权重](sr/ltx_manifest.json)和[其他组件](sr/assets.json)直接从上游获取。LTX 需要先接受官方许可并登录，独立运行 Wan 无需 LTX 授权。
+
+```bash
+python sr/assets.py --backend wan21
+bash example.sh --sr-backend wan21 --sr-scale 2
+```
+
+默认无需手填链接。若要覆盖个别来源，将下例保存为 `sources.json`，通过 `--config sources.json` 或 `MAGI2_SR_CONFIG` 指定。已有旧格式文件仍可成对复用。详见[超分权重说明](docs/SR_ASSETS.md)。
 
 ```json
 {
-  "projector_21000.pt": "/data/wan/projector_21000.pt",
-  "decoder_head_1950.safetensors": "hf://ORG/MODEL/wan/decoder_head_1950.safetensors"
+  "projector.safetensors": "/data/wan/projector.safetensors",
+  "decoder_head.safetensors": "hf://Huage001/Economic-MAGI-2/Upsampler_Wan21/decoder_head.safetensors"
 }
 ```
-
-```bash
-python sr/assets.py --backend wan21 --config sources.json
-bash example.sh --sr-backend wan21 --sr-scale 2 --config sources.json
-```
-
-也可用 `MAGI2_SR_CONFIG` 指定 JSON。支持绝对路径、相对配置文件的路径、Hub 仓库、`hf://` 及 Hugging Face resolve 或 blob 链接。每个文件的名称、链接、目标位置和校验方法见[超分权重说明](docs/SR_ASSETS.md)。
 
 ## 4. 启动一次完整推理
 

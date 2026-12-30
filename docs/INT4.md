@@ -7,8 +7,8 @@
 先按[环境与权重](WEIGHTS.md)准备 Qwen 和音视频辅助模型，然后在仓库根目录执行。三种方式任选其一。
 
 - 已有校准权重时，直接指定本地目录 `MAGI2_RR_DIR`。
-- 下载校准版 G64 时，填好 `MAGI2_INT4_URL`，可另设 `MAGI2_INT4_REVISION`。预留约 265 GiB 和临时空间，执行 `bash convert_int4.sh --download`。下载中断后重复相同命令。
-- 自行校准时，准备完整官方 BF16 分片，先执行 `bash opt/quant/calibrate.sh --seconds 10`，再运行 `bash convert_int4.sh --calibrated`。脚本源自 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。语料、自定义设备、统计格式、MSE 拟合和断点恢复详见[校准说明](../tools/redroman/CALIBRATION.md)。
+- 默认从 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 下载校准版 G64，可另设 `MAGI2_INT4_REVISION`。预留约 265 GiB 和临时空间，执行 `bash convert_int4.sh --download`。下载中断后重复相同命令。
+- 自行校准时，执行 `python prepare_base.py --all` 准备完整官方 BF16 分片。先执行 `bash opt/quant/calibrate.sh --seconds 10`，再运行 `bash convert_int4.sh --calibrated`。脚本源自 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。语料、自定义设备、统计格式、MSE 拟合和断点恢复详见[校准说明](../tools/redroman/CALIBRATION.md)。
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
@@ -16,8 +16,8 @@ export MAGI2_RR_DIR=/data/MAGI-2/ckpt/int4-g64
 export MAGI2_QUANT=int4
 export MAGI2_DEVICES=0,1
 source env.sh
-# 需要下载时先设置 MAGI2_INT4_URL，再执行下一行
-# bash convert_int4.sh --download
+python prepare_base.py --aux
+python prepare_quant.py --quant int4 --source download --url hf://Huage001/Economic-MAGI-2/INT4-G64
 bash run.sh --quant int4 --check
 ```
 

@@ -7,17 +7,19 @@
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
 export MAGI2_RR_DIR=/data/MAGI-2/ckpt/int4-g64
-# 填入 Hugging Face 仓库 ID 或 hf://owner/repo/subdir
-export MAGI2_INT4_URL=""
+source env.sh
+python prepare_base.py --aux
+# 内置默认地址，可省略
+export MAGI2_INT4_URL=hf://Huage001/Economic-MAGI-2/INT4-G64
 MAGI2_DOWNLOAD_WORKERS=16 bash convert_int4.sh --download
 bash run.sh --quant int4 --check
 ```
 
-`MAGI2_INT4_URL` 默认留空。`bash convert_int4.sh --download` 和 `python tools/redroman/download.py` 都调用 `python prepare_quant.py --quant int4 --source download`，需要 `huggingface_hub`。可用 `MAGI2_INT4_REVISION` 指定版本。首次解析仓库时锁定提交，断点恢复沿用该提交。先读取清单，要求 `rank=0`、`smooth=true`、`smooth_alpha=0.5`、`mse_fit=true` 和 72 个专家投影。校验分片布局、数据类型与完整性后才将临时目录改名为目标目录。若下载中断，重跑相同命令。已有成品清单时直接复用，运行 `bash run.sh --quant int4 --check` 核对本地权重。首次下载请使用空目录或尚不存在的目标目录，预留约 265 GiB 和临时空间。预检只读取权重结构。若上游提供 `SHA256.json`，可设置 `RR_VERIFY_HASHES=1` 完整校验，该模式会读取全部权重。
+默认来源为 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)。`MAGI2_INT4_URL` 未设或为空时均使用此目录。`bash convert_int4.sh --download` 和 `python tools/redroman/download.py` 都调用 `python prepare_quant.py --quant int4 --source download`，需要 `huggingface_hub`。可用 `MAGI2_INT4_REVISION` 指定版本。首次解析仓库时锁定提交，断点恢复沿用该提交。先读取清单，要求 `rank=0`、`smooth=true`、`smooth_alpha=0.5`、`mse_fit=true` 和 72 个专家投影。校验分片布局、数据类型与完整性后才将临时目录改名为目标目录。若下载中断，重跑相同命令。已有成品清单时直接复用，运行 `bash run.sh --quant int4 --check` 核对本地权重。首次下载请使用空目录或尚不存在的目标目录，预留约 265 GiB 和临时空间。预检只读取权重结构。下载时默认核对 `SHA256.json` 的覆盖范围、两份索引和音频统计。设置 `MAGI2_VERIFY_HASHES=1` 可在下载完成后全量校验，会额外读取约 265 GiB 的数据。原来的 `RR_VERIFY_HASHES=1` 仍可用于 G64。
 
 ## 使用自己的语料重新校准
 
-按 [RedRoman 的量化策略](https://github.com/RedRoman/MAGI-2-INT4)，`bash example.sh --quant int4 --source quantize` 在缺少成品时会自动采集、转换并继续推理。仅准备权重可用 `python prepare_quant.py --quant int4 --source quantize`。要更换语料或重新校准，请指定新目标目录和新的 `RR_CALIBRATION` 路径，并按下文分步运行。
+先用 `python prepare_base.py --all` 准备完整原始 BF16。按 [RedRoman 的量化策略](https://github.com/RedRoman/MAGI-2-INT4)，`bash example.sh --quant int4 --source quantize` 在缺少成品时会自动采集、转换并继续推理。仅准备权重可用 `python prepare_quant.py --quant int4 --source quantize`。要更换语料或重新校准，请指定新目标目录和新的 `RR_CALIBRATION` 路径，并按下文分步运行。
 
 量化器源自 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4/tree/88c2559b1a4320e51fa6c5e2f0655c798dbc14ca)。先从原版 BF16 权重加载 [W8A8 模型](../../docs/W8A8.md)，运行若干文本生成请求，采集路由专家输入的绝对值最大值。随后从原始 BF16 分片转换专家权重。已有符合下面格式的统计文件时，可直接进行转换。
 

@@ -37,7 +37,7 @@ class Sources(unittest.TestCase):
         self.assertEqual(len(ltx), 20)
         self.assertEqual(len(both), 25)
         self.assertEqual(both, {**ltx, **wan})
-        self.assertNotIn("projector_21000.pt", ltx)
+        self.assertNotIn("projector.safetensors", ltx)
         if (sr.BASE / "wan21_cli.py").exists():
             self.assertEqual(len(wan), 16)
             self.assertFalse(any("ltx" in key for key in wan))
@@ -45,8 +45,18 @@ class Sources(unittest.TestCase):
         self.assertEqual(wan["posi_prompt.pth"].dest, self.root / "sr/ckpt/FlashVSR/weights/posi_prompt.pth")
         sr.validate(ltx[sr.CONTEXT], ltx[sr.CONTEXT].dest, full=True)
         sources = sr.override_file(sr.BASE / "assets.json")
-        self.assertEqual({k for k, a in both.items() if not sources.get(k, a.source)},
-                         {"projector_21000.pt", "decoder_head_1950.safetensors"})
+        self.assertTrue(all(sources.get(k, a.source) for k, a in both.items()))
+        owned = {k: a for k, a in both.items() if "Huage001/Economic-MAGI-2/" in a.source}
+        self.assertEqual(set(owned), {
+            "fm_backbone_ema.safetensors", "fm_known_plugins_ema.safetensors",
+            "adapter_fm_wan22_ema.safetensors", "adapter_fm_ltx23_ema.safetensors",
+            "projector.safetensors", "decoder_head.safetensors",
+        })
+        self.assertEqual(len(owned.keys() & wan.keys()), 5)
+        for key, asset in owned.items():
+            folder = "Upsampler_Wan21" if key in sr.FLASH_PAIR else "Upsampler_LTX25"
+            self.assertTrue(asset.source.endswith(f"/{folder}/{key}"))
+            self.assertGreater(asset.size, 0)
         for key, asset in both.items():
             src = sources.get(key, asset.source)
             if src and key != sr.CONTEXT:
@@ -66,10 +76,47 @@ class Sources(unittest.TestCase):
         self.assertEqual(paths["Wan2.2_VAE.pth"], "/models/vae/Wan2.2_VAE.pth")
         self.assertEqual(paths["Wan2.1_VAE.pth"], "/wan/21.pth")
         self.assertEqual(paths["TCDecoder.ckpt"], "/flash/TCDecoder.ckpt")
-        self.assertEqual(paths["fm_backbone_ema.pt"], "/m/uni/substrate/fm_backbone_ema.pt")
+        self.assertEqual(paths["fm_backbone_ema.safetensors"], "/m/uni/fm_backbone_ema.safetensors")
         self.assertIn("/m/dit", paths.values())
         os.environ["LTX_TEMPORAL_UPSCALER"] = "/m/up"
         self.assertEqual(next(x.dest for x in sr.inventory("ltx") if x.key == sr.TEMPORAL), Path("/m/up"))
+
+    def test_old_and_new_files_never_mix_a_projector_pair(self):
+        os.environ.update(UNI_ROOT=str(self.root), WAN21_FLASH_WEIGHTS=str(self.root))
+        old = self.root / "substrate/fm_backbone_ema.pth"
+        old.parent.mkdir()
+        old.touch()
+        for key in sr.LEGACY_PAIR:
+            (self.root / key).touch()
+        (self.root / "projector.safetensors").touch()
+        items = {x.key: x for x in sr.inventory("all")}
+        self.assertEqual(items["fm_backbone_ema.pt"].dest, old)
+        self.assertTrue(sr.LEGACY_PAIR[0] in items and sr.LEGACY_PAIR[1] in items)
+        self.assertNotIn("projector.safetensors", items)
+        (self.root / "decoder_head.safetensors").touch()
+        (self.root / "fm_backbone_ema.safetensors").touch()
+        items = {x.key: x for x in sr.inventory("all")}
+        self.assertTrue(sr.FLASH_PAIR[0] in items and sr.FLASH_PAIR[1] in items)
+        self.assertNotIn("fm_backbone_ema.pt", items)
+        self.assertIn("fm_backbone_ema.safetensors", items)
+        self.assertEqual(len(items), 25)
+
+    def test_existing_custom_config_may_request_legacy_files(self):
+        config = self.root / "old.json"
+        keys = (*sr.LEGACY_PAIR, "adapter_fm_wan22_ema.pt")
+        config.write_text(json.dumps({key: "./" + key for key in keys}))
+        sources = sr.override_file(config)
+        items = {x.key: x for x in sr.inventory("wan21", overrides=sources)}
+        self.assertTrue(set(keys).issubset(items))
+        self.assertEqual(items[keys[2]].dest.parent.name, "adapters")
+        self.assertEqual(len(items), 16)
+        config.write_text(json.dumps({"projector_21000.pth": "./projector_21000.pth"}))
+        self.assertEqual(sr.override_file(config)["projector_21000.pt"], str(self.root / "projector_21000.pth"))
+        config.write_text(json.dumps({key: "./" + key for key in sr.FLASH_PAIR}))
+        sources = sr.override_file(config)
+        items = {x.key: x for x in sr.inventory("wan21", overrides=sources)}
+        self.assertTrue(set(sr.FLASH_PAIR).issubset(items))
+        self.assertFalse(set(sr.LEGACY_PAIR).intersection(items))
 
     def test_hub_and_local_paths(self):
         for src in ("https://huggingface.co/org/model/blob/test/a/b", "hf://org/model@test/a/b",

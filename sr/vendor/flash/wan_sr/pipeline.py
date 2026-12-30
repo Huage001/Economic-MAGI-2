@@ -4,6 +4,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
+from ..paths import flash_pair
 from .adapter import LatentTCDecoder, frozen_inputs, load_head, load_projector
 from .inputs import prepare
 from .utils import init_weights_on_device
@@ -51,8 +52,7 @@ class WanFlashVSR:
         self.device = resolve_device(device)
         self.dtype = torch.float32 if self.device.type == "cpu" else torch.bfloat16
         root = Path(weights)
-        project = root / "projector_21000.pt"
-        head = root / "decoder_head_1950.safetensors"
+        project, head = flash_pair(root)
         context = root / "posi_prompt.pth"
         tc = root / "TCDecoder.ckpt"
         missing = [str(p) for p in (project, head, context, tc, root / DIT_FILE) if not p.is_file()]

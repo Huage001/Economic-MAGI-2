@@ -25,7 +25,10 @@ MANIFEST = BASE / "vendor/flash/weights.sha256"
 
 def available():
     try:
-        files = [WEIGHTS / Path(line.split()[1]).name for line in MANIFEST.read_text().splitlines()]
+        from vendor.flash.paths import LEGACY_PAIR, flash_pair
+        pair = dict(zip(LEGACY_PAIR, flash_pair(WEIGHTS)))
+        names = [Path(line.split()[1]).name for line in MANIFEST.read_text().splitlines()]
+        files = [pair.get(name, WEIGHTS / name) for name in names]
         return len(files) == 5 and all(f.is_file() and f.stat().st_size > 0 for f in files)
     except (OSError, IndexError):
         return False
