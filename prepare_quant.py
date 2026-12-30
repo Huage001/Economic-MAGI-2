@@ -16,12 +16,10 @@ ROOT = Path(__file__).resolve().parent
 OPT = ROOT / "opt"
 INDEX = "model.safetensors.index.json"
 AUDIO = "audio_latent_stats.safetensors"
-# A single Hub model contains two incompatible layouts. NVFP4 is built locally
-# from the original BF16 checkpoint unless a separate download URL is provided.
+# Each precision has its own manifest and incompatible shard format.
 HUB_MODEL = "Huage001/Economic-MAGI-2"
-HUB_FOLDERS = {"int4": "INT4-G64", "mxfp4": "MXFP4"}
+HUB_FOLDERS = {"int4": "INT4-G64", "mxfp4": "MXFP4", "nvfp4": "NVFP4"}
 DOWNLOADS = {key: f"hf://{HUB_MODEL}/{folder}" for key, folder in HUB_FOLDERS.items()}
-DOWNLOADS["nvfp4"] = ""
 SCHEMES = {
     "int4": "magi2-int4.s4-g64-v1",
     "mxfp4": "magi2-mxfp4-h32-g32-v1",
@@ -222,7 +220,8 @@ def _download(quant, dest, url, revision):
             listed = {row.rfilename for row in info.siblings}
             for name in (FORMATS[quant][2], INDEX, "SHA256.json", AUDIO):
                 if f"{folder}/{name}" not in listed:
-                    raise ValueError(f"Missing {folder}/{name} in {repo}@{commit}, try a complete revision")
+                    raise ValueError(f"Missing {folder}/{name} in {repo}@{commit}. "
+                                     "Choose a complete revision or use --source quantize with BF16 weights.")
         if not commit:
             raise ValueError(f"Missing revision for {repo}")
         tmp = origin.with_suffix(".tmp")
@@ -351,9 +350,7 @@ def prepare(quant, *, source=None, url=None, revision=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (dest / manifest).is_file():
             return dest
-        if mode == "download" or (mode == "auto" and url and not (dest / partial).exists()):
-            if not url:
-                raise ValueError(f"Set {prefix}_URL to a Hugging Face model directory")
+        if mode == "download" or (mode == "auto" and not (dest / partial).exists()):
             download(quant, dest, url, revision)
         else:
             if (dest.with_name(f".{dest.name}.quant-download") / ".origin.json").exists():

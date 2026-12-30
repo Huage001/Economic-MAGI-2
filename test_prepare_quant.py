@@ -65,12 +65,38 @@ class Prepare(unittest.TestCase):
             make.assert_not_called()
         self.assertFalse(self.ckpt.exists())
 
-    def test_strict_local_and_missing_url(self):
+    def test_strict_local(self):
         for quant in prep.FORMATS:
             with self.assertRaises(FileNotFoundError):
                 prep.prepare(quant, source="local")
-        with self.assertRaisesRegex(ValueError, "MAGI2_NVFP4_URL"):
-            prep.prepare("nvfp4", source="download")
+
+    def test_unpublished_nvfp4_has_no_pinned_revision_or_partial_install(self):
+        info = SimpleNamespace(sha="a"*40, siblings=[SimpleNamespace(rfilename="NVFP4/README.md")])
+        api = SimpleNamespace(model_info=lambda *a, **kw: info)
+        hub = SimpleNamespace(HfApi=lambda: api, hf_hub_download=None, snapshot_download=None)
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(prep, "convert") as convert:
+            with self.assertRaisesRegex(ValueError, "Missing NVFP4/nvfp4_manifest.json.*--source quantize"):
+                prep.prepare("nvfp4", source="download")
+            convert.assert_not_called()
+        self.assertFalse(list(self.ckpt.rglob(".origin.json")))
+        self.assertFalse((self.ckpt / "nvfp4").exists())
+
+    def test_nvfp4_source_selection_with_bf16(self):
+        base = self.ckpt / "base"
+        base.mkdir(parents=True)
+        (base / prep.INDEX).touch()
+        with patch.object(prep, "download", side_effect=OSError("test transfer")) as get, \
+                patch.object(prep, "convert") as make:
+            for opts in ({}, {"source": "download"}, {"url": "org/custom"}, {"revision": "stable"}):
+                with self.assertRaisesRegex(OSError, "test transfer"):
+                    prep.prepare("nvfp4", **opts)
+            stage = self.ckpt / ".nvfp4.quant-download"
+            stage.mkdir()
+            (stage / ".origin.json").touch()
+            with self.assertRaisesRegex(OSError, "test transfer"):
+                prep.prepare("nvfp4")
+            self.assertEqual(get.call_count, 5)
+            make.assert_not_called()
 
     def test_default_hub_paths_and_empty_environment(self):
         def install(quant, dest, url, revision):
@@ -78,17 +104,13 @@ class Prepare(unittest.TestCase):
             dest.mkdir()
             (dest / prep.FORMATS[quant][2]).write_text("{}")
 
-        for quant, folder in (("int4", "INT4-G64"), ("mxfp4", "MXFP4")):
+        for quant, folder in (("int4", "INT4-G64"), ("mxfp4", "MXFP4"), ("nvfp4", "NVFP4")):
             with patch.dict(os.environ, {f"MAGI2_{quant.upper()}_URL": ""}), \
                     patch.object(prep, "download", side_effect=install) as get, patch.object(prep, "convert") as make:
                 result = prep.prepare(quant)
                 self.assertEqual(result, prep.prepare(quant, source="local"))
                 get.assert_called_once()
                 make.assert_not_called()
-        self.assertFalse(prep.DOWNLOADS["nvfp4"])
-        with patch.object(prep, "download") as get, self.assertRaisesRegex(FileNotFoundError, "prepare_base"):
-            prep.prepare("nvfp4")
-        get.assert_not_called()
 
     def test_reject_bad_metadata_before_transfer(self):
         for quant in prep.FORMATS:
@@ -164,7 +186,7 @@ class Prepare(unittest.TestCase):
         for mode in ("nvfp4", "mxfp4"):
             with patch.object(prep.subprocess, "run") as run, patch.object(prep, "download") as get:
                 with self.assertRaises(FileNotFoundError):
-                    prep.prepare(mode, source="auto" if mode == "nvfp4" else "quantize")
+                    prep.prepare(mode, source="quantize")
                 get.assert_not_called()
                 self.assertEqual(run.call_args.kwargs["env"][f"MAGI2_{mode.upper()}_SOURCE"], "quantize")
 
@@ -218,7 +240,7 @@ class Prepare(unittest.TestCase):
         self.assertFalse(list(self.ckpt.rglob(".origin.json")))
 
     def test_combined_hub_never_requests_the_other_precision(self):
-        for quant, folder in (("int4", "INT4-G64"), ("mxfp4", "MXFP4")):
+        for quant, folder in (("int4", "INT4-G64"), ("mxfp4", "MXFP4"), ("nvfp4", "NVFP4")):
             desc, index = metadata(quant)
             def fetch(filename, **opts):
                 self.assertEqual(opts["repo_id"], "Huage001/Economic-MAGI-2")
