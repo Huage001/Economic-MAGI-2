@@ -1,24 +1,24 @@
 # Economic-MAGI-2 · Ascend 910B
 
-**English** · [中文](README_ZH.md) · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [A3 · Ascend 910B](https://github.com/Huage001/Economic-MAGI-2/tree/A3) · [A5 · Ascend 950DT](https://github.com/Huage001/Economic-MAGI-2/tree/A5)
+**English** · [中文](README_ZH.md) · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [Ascend910B](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend910B) · [Ascend950](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend950)
 
-This is the **A3** branch. Generate a video with stereo sound in MAGI-2, then refine its latent with LTX-2.5 or Wan 2.1 FlashVSR. The three branches share the same request options. Kernels, quantized formats and memory management depend on the hardware.
+This is the **Ascend910B** branch. Generate a video with stereo sound in MAGI-2, then refine its latent with LTX-2.5 or Wan 2.1 FlashVSR. The three branches share the same request options. Kernels, quantized formats and memory management depend on the hardware.
 
 | Branch | Device | Default experts | Other modes | Example ranks |
 | --- | --- | --- | --- | ---: |
 | main | NVIDIA A100 | G64 INT4 W4A4 | dynamic INT8, NVFP4 reference | 8 |
-| A3 | Ascend 910B | G64 INT4 W4A16 | dynamic INT8 | 8 |
-| A5 | Ascend 950DT | MXFP4 W4A4 | dynamic INT8 | 4 |
+| Ascend910B | Ascend 910B | G64 INT4 W4A16 | dynamic INT8 | 8 |
+| Ascend950 | Ascend 950DT | MXFP4 W4A4 | dynamic INT8 | 4 |
 
 **Default example** · `bash example.sh` generates 896×512 at 12.5 fps for a 10 s request, then runs LTX ×2 at 25 fps. The 125 input frames produce 249 frames at 1792×1024. Interpolation preserves the endpoints, so the video stream spans 9.96 s and the audio spans 10 s. The default seed is 42.
 
 ## 1. Install
 
-Clone the `A3` branch for a new installation. If you already have this branch, start in its root directory.
+Clone the `Ascend910B` branch for a new installation. If you already have this branch, start in its root directory.
 
 ```bash
-git clone --branch A3 --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-A3
-cd Economic-MAGI-2-A3
+git clone --branch Ascend910B --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-Ascend910B
+cd Economic-MAGI-2-Ascend910B
 ```
 
 Use a Linux AArch64 image with Python 3.12, CANN 9.0.1, torch 2.7.1, a matching torch_npu, torchvision 0.22, torchaudio 2.7.1, CMake and a C++ compiler. Calibrated G64 builds the AscendC inverse scaling operator at first launch. Use Bash from the repository root. Install FFmpeg, ffprobe, curl, flock and setsid. Reserve the selected devices before running. If using an external environment, set `MAGI2_VENV` to its absolute path. Adjust the asset root and any CANN path **before** sourcing `env.sh`. Keep prebuilt binaries matched to the runtime ABI.

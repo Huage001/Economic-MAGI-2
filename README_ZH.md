@@ -1,24 +1,24 @@
 # Economic-MAGI-2 · Ascend 910B
 
-[English](README.md) · **中文** · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/blob/main/README_ZH.md) · [A3 · 昇腾 910B](https://github.com/Huage001/Economic-MAGI-2/blob/A3/README_ZH.md) · [A5 · 昇腾 950DT](https://github.com/Huage001/Economic-MAGI-2/blob/A5/README_ZH.md)
+[English](README.md) · **中文** · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/blob/main/README_ZH.md) · [Ascend910B](https://github.com/Huage001/Economic-MAGI-2/blob/Ascend910B/README_ZH.md) · [Ascend950](https://github.com/Huage001/Economic-MAGI-2/blob/Ascend950/README_ZH.md)
 
-当前分支为 **A3**。先用 MAGI-2 生成带立体声的原片，再把 latent 交给 LTX-2.5 或 Wan 2.1 FlashVSR 超分。三个分支共用请求参数，算子、量化格式和显存管理按硬件适配。
+当前分支为 **Ascend910B**。先用 MAGI-2 生成带立体声的原片，再把 latent 交给 LTX-2.5 或 Wan 2.1 FlashVSR 超分。三个分支共用请求参数，算子、量化格式和显存管理按硬件适配。
 
 | 分支 | 设备 | 示例默认 MoE | 其他精度 | 默认卡数 |
 | --- | --- | --- | --- | ---: |
 | main | NVIDIA A100 | G64 INT4 W4A4 | 动态 INT8、NVFP4 参考实现 | 8 |
-| A3 | 昇腾 910B | G64 INT4 W4A16 | 动态 INT8 | 8 |
-| A5 | 昇腾 950DT | MXFP4 W4A4 | 动态 INT8 | 4 |
+| Ascend910B | 昇腾 910B | G64 INT4 W4A16 | 动态 INT8 | 8 |
+| Ascend950 | 昇腾 950DT | MXFP4 W4A4 | 动态 INT8 | 4 |
 
 **默认示例**　执行 `bash example.sh`，按 10 秒、12.5 fps、种子 42 生成 896×512 原片，再用 LTX 做空间和时间 ×2。125 帧插值后保留首尾帧，得到 1792×1024、25 fps、249 帧。视频流时长 9.96 秒，音轨 10 秒。
 
 ## 1. 配置环境
 
-首次安装请克隆 `A3` 分支。如果本地已有该分支，直接进入仓库根目录即可。
+首次安装请克隆 `Ascend910B` 分支。如果本地已有该分支，直接进入仓库根目录即可。
 
 ```bash
-git clone --branch A3 --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-A3
-cd Economic-MAGI-2-A3
+git clone --branch Ascend910B --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-Ascend910B
+cd Economic-MAGI-2-Ascend910B
 ```
 
 使用 Linux AArch64、Python 3.12、CANN 9.0.1、torch 2.7.1 镜像。预装匹配的 torch_npu、torchvision 0.22、torchaudio 2.7.1 以及 CMake 和 C++ 编译器。校准版 G64 首次运行会编译 AscendC 逆缩放算子。请在仓库根目录使用 Bash。准备 FFmpeg、ffprobe、curl、flock 和 setsid，确认分配的设备空闲。使用现有环境可设置 `MAGI2_VENV` 为绝对路径。请在 `source env.sh` 前按机器实际情况修改权重根目录和 CANN 路径。预编译库需要匹配运行时 ABI。
