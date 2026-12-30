@@ -1,6 +1,6 @@
 # NVIDIA CUDA 分阶段超分
 
-独立运行 `post` 可用 1、2、4 或 8 张空闲卡。先完成 MAGI 生成并释放它占用的卡，或将导出的文件复制到另一台机器。冷启动每次按需加载模型，完成就退出，不运行额外的预热视频。常驻服务仍可按[原有流程](../docs/USAGE.md)使用。
+独立运行 `post` 可用 1、2、4 或 8 张空闲卡。先完成 MAGI 生成并释放它占用的卡，或将导出的文件复制到另一台机器。冷启动每次按需加载模型，完成就退出，不运行额外的预热视频。常驻服务仍可按[原有流程](../docs/USAGE_zh.md)使用。
 
 ## 只生成原片和 latent
 
@@ -17,11 +17,11 @@ bash opt/serve_magi2.sh stop
 
 一个任务只需 `sample_000.wan.safetensors`。它包含 Wan 2.2 latent、原始立体声、帧率、分辨率和种子等元数据。无需复制基础模型权重、原片或服务配置文件。两种超分可以按顺序读取同一份导出。
 
-按[权重说明](../docs/WEIGHTS.md)设置 `MAGI2_ASSETS`、`MAGI2_VENV` 与依赖目录。可通过 `WAN22_VAE`、`WAN21_VAE`、`UNI_ROOT` 等覆盖默认位置。
+按[权重说明](../docs/WEIGHTS_zh.md)设置 `MAGI2_ASSETS`、`MAGI2_VENV` 与依赖目录。可通过 `WAN22_VAE`、`WAN21_VAE`、`UNI_ROOT` 等覆盖默认位置。
 
 - 两条路径都需要 Wan 2.2 和 Wan 2.1 的 VAE，以及 UniLatent 的共享骨干、已知插件、Wan 2.2 适配器及对应的 support profiles。
 - Wan 独立后处理只需再准备 `WAN21_FLASH_WEIGHTS` 目录的 5 个 FlashVSR 文件。默认 `FLASHVSR_ATTN=bsa`，使用 `block_sparse_attn`。
-- LTX 还需要 UniLatent 的 LTX 适配器与 profiles、LTX 2.5 INT8 ConvRot、视频和音频 VAE、空间 ×2 放大器。12.5 fps 输入需要时间 ×2 放大器。LTX 2.5 和 2.3 的时间 ×2 权重 SHA-256 相同，可复用任一文件，路径见[超分资源](../docs/SR_ASSETS.md)。推理复用仓库里的固定 SoL-H3 文本条件。
+- LTX 还需要 UniLatent 的 LTX 适配器与 profiles、LTX 2.5 INT8 ConvRot、视频和音频 VAE、空间 ×2 放大器。12.5 fps 输入需要时间 ×2 放大器。LTX 2.5 和 2.3 的时间 ×2 权重 SHA-256 相同，可复用任一文件，路径见[超分资源](../docs/SR_ASSETS_zh.md)。推理复用仓库里的固定 SoL-H3 文本条件。
 
 ## 运行
 

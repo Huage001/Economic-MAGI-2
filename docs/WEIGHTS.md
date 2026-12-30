@@ -1,43 +1,45 @@
-# 权重、固定文本缓存与离线依赖
+# Weights, fixed prompt cache, and offline dependencies
 
-## 从 Hugging Face 准备 MAGI 权重
+**English** · [中文](WEIGHTS_zh.md)
 
-先在仓库根目录设置 `MAGI2_ASSETS`。按需求从下面两条命令中选择一条。已在本地准备完成的文件会直接复用。
+## Download MAGI weights from Hugging Face
+
+Set `MAGI2_ASSETS` from the repository root, then choose one of the two commands below. The downloader reuses files you already have.
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
 source env.sh
 
-# 已有或计划下载四位成品，只补充 Qwen、EAR VAE、Turbo VAE 和 Wan 2.2 VAE
+# If you have or plan to download a four-bit checkpoint, get only Qwen, EAR VAE, Turbo VAE, and Wan 2.2 VAE.
 python prepare_base.py --aux
 
-# 或者从 BF16 启动动态 INT8、采集校准数据或自行转换四位模型
+# Start from BF16 for dynamic INT8, calibration data collection, or local four-bit conversion.
 python prepare_base.py --all
 ```
 
-| 范围 | 内容 | 预计容量 |
+| Option | Files | Estimated size |
 | --- | --- | ---: |
-| `--aux` | [原始清单](../manifest.json) 中的 32 份辅助文件。四位成品目录需自带 `audio_latent_stats.safetensors`。 | 55.34 GiB |
-| `--all` | 上述辅助文件及 BF16 的 47 份文件，含 41 个 DiT 分片。 | 954.15 GiB |
+| `--aux` | The 32 auxiliary files in the [original manifest](../manifest.json). The four-bit checkpoint directory must include `audio_latent_stats.safetensors`. | 55.34 GiB |
+| `--all` | The auxiliary files above plus 47 BF16 files, including 41 DiT shards. | 954.15 GiB |
 
-- 下载依赖 `huggingface_hub`。如需鉴权，在环境中提供只读 `HF_TOKEN` 或使用对应 `HF_HOME` 下的登录状态。下载命令单独启用联网，推理仍离线。
-- 默认写入 `$MAGI2_ASSETS/ckpt`。可在加载 `env.sh` 前设置 `MAGI2_CKPT_ROOT`。下载器尊重 `MAGI2_BF16_DIR` 和 `WAN22_VAE`，若本地检查工具只识别默认布局，请将标准路径软链接到对应的现有目录或文件。
-- `python prepare_base.py --aux --list` 可离线查看版本与目标路径。改用 `--check` 离线核对文件大小，追加 `--verify` 还会读取每个已有文件，核对 LFS SHA-256 或 Git blob 标识。
-- 新下载文件发布前自动校验内容，已有文件异常时报告错误并保留原件。中断后在原目录重复执行即可复用 Hub 暂存数据。默认最多同时下载 8 个文件，支持 `--workers` 和 `MAGI2_DOWNLOAD_WORKERS`。
-- 四位权重由 [prepare_quant.py](../prepare_quant.py) 独立管理，默认从 [Huage001/Economic-MAGI-2](https://huggingface.co/Huage001/Economic-MAGI-2) 下载对应的 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)。超分另用 `python sr/assets.py --backend ltx`、`wan21` 或 `all`，详见 [Wan 和 LTX 超分权重](SR_ASSETS.md)。
+- Downloads require `huggingface_hub`. If authentication is required, set `HF_TOKEN` to a read-only token or use the login saved under the appropriate `HF_HOME`. Only the download command enables network access. Inference stays offline.
+- The default destination is `$MAGI2_ASSETS/ckpt`. To change it, set `MAGI2_CKPT_ROOT` before sourcing `env.sh`. The downloader also honors `MAGI2_BF16_DIR` and `WAN22_VAE`. If a local check expects the default layout, create a symlink at the standard path pointing to the existing directory or file.
+- Run `python prepare_base.py --aux --list` offline to see revisions and destination paths. Switch to `--check` to check file sizes offline. Add `--verify` to read each existing file and verify its LFS SHA-256 digest or Git blob ID.
+- The downloader verifies new files before moving them into place. If an existing file fails validation, it reports the error and leaves the file intact. After an interruption, rerun the command in the same directory to reuse the Hub’s staged data. The default limit is 8 concurrent downloads. Adjust it with `--workers` or `MAGI2_DOWNLOAD_WORKERS`.
+- [prepare_quant.py](../prepare_quant.py) manages four-bit weights separately. By default, it downloads the [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) checkpoint from [Huage001/Economic-MAGI-2](https://huggingface.co/Huage001/Economic-MAGI-2). For super-resolution (SR), run `python sr/assets.py --backend ltx` or choose `wan21` or `all` as the backend. See [Wan and LTX super-resolution weights](SR_ASSETS.md).
 
-本项目按本地文件加载模型。先按各模型的许可取得指定版本，再将文件复制或链接到推理环境。**`fetch.py --check` 只核对原始权重清单中的路径和字节数，不会下载、补齐文件或验证内容哈希。** `env.sh` 会开启 Hugging Face 离线模式。
+MAGI loads models from local files. Obtain the specified revision of each model under its license, then copy or symlink the files into the inference environment. **`fetch.py --check` checks only the paths and byte counts in the original weights manifest. It does not download or restore missing files or verify content hashes.** `env.sh` enables Hugging Face offline mode.
 
-| 要运行的功能 | 要准备的内容 |
+| Use case | What to prepare |
 | --- | --- |
-| RedRoman INT4 G64 | [准备 INT4 目录和检查分片](INT4.md)，第 2 节只需辅助模型。可配合第 4 至 6 节超分。 |
-| 仅生成 MAGI 原片 | 第 1、2 节。可按第 3 节改用 INT4 或 NVFP4。启动服务时设置 `MAGI2_RESIDENT_SR=0`。 |
-| 常驻 LTX 超分 | 第 1、2、4、5 节。可用默认 W8A8 或按上面的 INT4 路径替换 DiT。 |
-| 常驻 Wan 2.1 / FlashVSR 超分 | 在 LTX 常驻环境上增加第 6 节的 5 个文件。两种后端共用 UniLatent，服务启动会先预载 LTX。使用[独立 Wan 后处理](../sr/COLD.md)可跳过 LTX 依赖。 |
+| RedRoman INT4 G64 | [Prepare the INT4 directory and check the shards](INT4.md). Only the auxiliary models from section 2 are required. For optional SR, see sections 4–6. |
+| MAGI base video only | Follow sections 1 and 2. To switch to INT4 or NVFP4, see section 3. Set `MAGI2_RESIDENT_SR=0` when starting the service. |
+| Resident LTX SR | Follow sections 1, 2, 4, and 5. Use the default W8A8 DiT or replace it with the INT4 version described above. |
+| Resident Wan 2.1 / FlashVSR | Add the 5 files from section 6 to the resident LTX setup. Both backends share UniLatent, and the service loads LTX first at startup. Use [standalone Wan post-processing](../sr/COLD.md) to skip the LTX dependencies. |
 
-## 1. 设置路径与依赖
+## 1. Set paths and install dependencies
 
-在仓库根目录打开 Bash。以下示例将权重放在仓库内，使用已装好依赖的 `.venv`。若权重在独立磁盘，将第一行改为实际绝对路径，指向同时容纳 `ckpt/` 和 `sr/ckpt/` 的父目录。所有路径覆盖都应在 `source env.sh` 之前设置。
+Open Bash in the repository root. This example stores the weights in the repository and assumes the dependencies are already installed in `.venv`. If you keep the weights on a separate disk, change the first line to the absolute path of the parent directory containing both `ckpt/` and `sr/ckpt/`. Set all path overrides before running `source env.sh`.
 
 ```bash
 export MAGI2_ASSETS="$PWD"
@@ -47,24 +49,24 @@ export LTX_DEPS="$MAGI2_SR_DEPS"
 source env.sh
 ```
 
-- `MAGI2_HOME` 由脚本定位到代码根目录。`MAGI2_CKPT_ROOT` 默认是 `$MAGI2_ASSETS/ckpt`，可单独指定到包含 `base/` 的目录。代码目录下的 `tmp/`、`logs/`、`output/` 要可写。
-- 按当前分支的 [中文安装说明](../README_ZH.md#1-配置环境)（[English](../README.md#1-install)） 准备与硬件匹配的 PyTorch、torchvision、torchaudio。昇腾环境还需要匹配的 `torch_npu` 和 CANN，可通过 `MAGI2_CANN` 指定工具包根目录。NVIDIA 环境使用 CUDA 版 PyTorch。确认 `ffmpeg`、`ffprobe` 在 `PATH` 中。
-- `MAGI2_VENV/bin/python` 需能导入本分支所需 Python 包。Qwen 加载器要求 `transformers==5.17.0`。可对照 [requirements-venv.txt](../requirements-venv.txt) 核对依赖，硬件运行时需另行准备。
-- 超分依赖可装进同一虚拟环境，也可将与当前 Python 和平台匹配的已安装包放在 `MAGI2_SR_DEPS`、`LTX_DEPS` 指向的目录。目录下应能直接导入包，例如 `av`、`colour`、`scipy`。保留仓库内 `sr/vendor/uni/`、`sr/vendor/ltx/` 和 `sr/vendor/flash/` 的源码结构。运行脚本会设置导入路径，单独调试 LTX 时再执行 `source sr/ltx_env.sh`。
+- The script sets `MAGI2_HOME` to the repository root. `MAGI2_CKPT_ROOT` defaults to `$MAGI2_ASSETS/ckpt`. You can point it to any directory containing `base/`. The `tmp/`, `logs/`, and `output/` directories under the repository root must be writable.
+- Follow the [installation instructions](../README.md#1-install) ([Chinese](../README_ZH.md#1-配置环境)) for this branch to install versions of PyTorch, torchvision, and torchaudio that match your hardware. Ascend also requires compatible versions of `torch_npu` and CANN. Use `MAGI2_CANN` to specify the toolkit root. On NVIDIA, use the CUDA build of PyTorch. Make sure `ffmpeg` and `ffprobe` are on your `PATH`.
+- `MAGI2_VENV/bin/python` must be able to import the Python packages this branch requires. The Qwen loader requires `transformers==5.17.0`. Check your dependencies against [requirements-venv.txt](../requirements-venv.txt) and install the hardware runtime separately.
+- Install the SR dependencies in the same virtual environment or put packages built for your Python version and platform in the directories specified by `MAGI2_SR_DEPS` and `LTX_DEPS`. Packages such as `av`, `colour`, and `scipy` must be directly importable from those directories. Preserve the source layout under `sr/vendor/uni/`, `sr/vendor/ltx/`, and `sr/vendor/flash/`. The launch scripts set the import paths. Run `source sr/ltx_env.sh` only when debugging LTX separately.
 
-## 2. MAGI 原始权重与默认 W8A8
+## 2. Original MAGI weights and default W8A8 quantization
 
-[manifest.json](../manifest.json) 共 79 个文件，约 954.15 GiB。每一行给出 Hugging Face 的 `repo`、固定版本 `revision` 和该版本内的 `path`。本地存放规则为 `$MAGI2_CKPT_ROOT/<folder>/<path>`，保留原始文件名、子目录和清单中的隐藏文件、许可文件、说明文件。
+[manifest.json](../manifest.json) lists 79 files totaling about 954.15 GiB. Each entry specifies a Hugging Face `repo`, a pinned `revision`, and the `path` within that revision. Store each file under `$MAGI2_CKPT_ROOT/<folder>/<path>`. Preserve the original filenames and subdirectories, including all hidden files, licenses, and documentation listed in the manifest.
 
-| `folder` | 模型仓库 | 文件数 | 主要文件 |
+| `folder` | Model repository | Files | Key files |
 | --- | --- | ---: | --- |
-| `base` | `sand-ai/MAGI-2` | 47 | `model.safetensors.index.json`、`model-00001-of-00041.safetensors` 至第 41 片、`audio_latent_stats.safetensors` |
-| `text_encoder` | `Qwen/Qwen3.5-27B` | 24 | `model.safetensors.index.json`、`model.safetensors-00001-of-00011.safetensors` 至第 11 片，以及配置、分词器、聊天模板和图像、视频预处理文件 |
+| `base` | `sand-ai/MAGI-2` | 47 | `model.safetensors.index.json`, all 41 shards starting with `model-00001-of-00041.safetensors`, and `audio_latent_stats.safetensors` |
+| `text_encoder` | `Qwen/Qwen3.5-27B` | 24 | `model.safetensors.index.json`, all 11 shards starting with `model.safetensors-00001-of-00011.safetensors`, plus the configuration, tokenizer, chat template, and image and video preprocessing files |
 | `ear_vae` | `earlab/EAR_VAE` | 1 | `pretrained_weight/ear_vae_44k.pyt` |
 | `vae` | `Wan-AI/Wan2.2-TI2V-5B` | 1 | `Wan2.2_VAE.pth` |
-| `turbo_vae` | `sand-ai/MAGI-2-TurboVAED` | 6 | `config.json`、`model.safetensors` 等 |
+| `turbo_vae` | `sand-ai/MAGI-2-TurboVAED` | 6 | `config.json`, `model.safetensors`, and related files |
 
-可离线列出每个文件的来源及目标位置。复制完成后，先运行快速核对，再运行包含分片头、Qwen 处理器和音视频封装的预检。
+The Python snippet below lists each file’s source and destination offline. After copying the files, run the quick check, then the preflight check, which covers shard headers, the Qwen processor, and audio/video muxing.
 
 ```bash
 python - <<'PY'
@@ -78,37 +80,37 @@ python fetch.py --check
 python opt/preflight.py --complete
 ```
 
-如需验证内容，按清单中非空的 `sha256` 核对文件。`git_blob` 为 Git 对象标识。仅有 Git LFS 指针的文件无法通过大小检查。
+To verify file contents, compare each file with its `sha256` value wherever the manifest provides one. `git_blob` is the Git object ID. Files containing only a Git LFS pointer fail the size check.
 
-服务默认启用 `MAGI2_W8A8=1` 和 `MAGI2_W8A8_DENSE=1`，启动时按 [vLLM 配方](W8A8.md) 从原始 BF16 量化到主机内存，默认不写磁盘缓存。一套完整分片缓存约额外占用 **435 GiB**。可用 `MAGI2_W8A8_CACHE` 指定可写的高速磁盘目录。原始权重须保留，切换分片方式或更换源文件可能生成新的缓存。
+The service enables `MAGI2_W8A8=1` and `MAGI2_W8A8_DENSE=1` by default. At startup, it quantizes the original BF16 weights into host memory using the [vLLM recipe](W8A8.md). Disk caching is off by default. A full set of cached shards takes about **435 GiB** of extra space. To enable caching, point `MAGI2_W8A8_CACHE` to a writable directory on a fast disk. Keep the original weights. Changing the sharding scheme or replacing the source files may create a new cache.
 
-只准备了原片权重时，用下列方式启动。八卡脚本默认启用常驻超分，客户端的 `--no-sr` 只影响单次请求。
+If you have only the weights for base video generation, start the service as shown below. The eight-device script enables resident SR by default. The client’s `--no-sr` flag applies only to the current request.
 
 ```bash
 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 ```
 
-## 3. INT4 或 NVFP4 专家
+## 3. INT4 or NVFP4 experts
 
-[RedRoman G64](INT4.md) 和 [NVFP4](NVFP4.md) 分别使用 `MAGI2_RR_DIR` 和 `MAGI2_NVFP4_DIR`。已有成品时只需另备 Qwen 和音视频 VAE。A100 可用 `MAGI2_RR_ACT_BITS=4` 启用 G64 原生 INT4 W4A4，设为 16 可对照 W4A16。NVFP4 的原生加速依赖兼容硬件。
+[RedRoman G64](INT4.md) and [NVFP4](NVFP4.md) use `MAGI2_RR_DIR` and `MAGI2_NVFP4_DIR`, respectively. If you already have a prequantized checkpoint, you only need to add Qwen and the audio and video VAEs. On A100, set `MAGI2_RR_ACT_BITS=4` to enable native INT4 W4A4 for G64, or set it to 16 to compare against W4A16. Native NVFP4 acceleration requires compatible hardware.
 
-使用 `python prepare_quant.py --quant int4 --source download` 下载 G64。
+Download G64 with `python prepare_quant.py --quant int4 --source download`.
 
-[NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂未发布权重。现阶段先用 `python prepare_base.py --all` 准备完整 BF16 和辅助模型，再用 `python prepare_quant.py --quant nvfp4 --source quantize` 本地转换。成品发布后，只需准备 `--aux` 并执行 `python prepare_quant.py --quant nvfp4 --source download`。
+The [NVFP4 directory](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) exists, but the weights have yet to be published. For now, run `python prepare_base.py --all` to get the full BF16 model and the auxiliary models, then run `python prepare_quant.py --quant nvfp4 --source quantize` to convert the weights locally. Once the weights are published, you will only need to prepare the auxiliary files with `--aux` and run `python prepare_quant.py --quant nvfp4 --source download`.
 
-`--source auto` 优先复用已有成品，其次续跑未完成的转换或下载。首次准备 NVFP4 时，默认从内置子目录下载。可用 `MAGI2_NVFP4_URL` 和 `MAGI2_NVFP4_REVISION` 指定其他来源及版本。
+`--source auto` first looks for a complete checkpoint to reuse, then tries to resume an unfinished conversion or download. On a fresh NVFP4 setup, it defaults to downloading from the predefined repository subdirectory. Set `MAGI2_NVFP4_URL` and `MAGI2_NVFP4_REVISION` to use a different source and revision.
 
-### 旧版 W4A8 ConvRot 的兼容说明
+### Compatibility with legacy W4A8 ConvRot weights
 
-加载器支持 `mesmertech/MAGI-2-W4A8-ConvRot` 对应的压缩格式。另建一套 `MAGI2_CKPT_ROOT`，将压缩版 `model.safetensors.index.json` 和索引引用的全部分片放到其中的 `base/`。保留原始 `base/audio_latent_stats.safetensors`，其余四个模型目录可链接到第 2 节中准备好的目录。避免把两套索引和分片混放。
+The loader supports the compressed format used by `mesmertech/MAGI-2-W4A8-ConvRot`. Set up a separate `MAGI2_CKPT_ROOT` and place the compressed model’s `model.safetensors.index.json` and all shards it references in `base/`. Keep the original `base/audio_latent_stats.safetensors`. You can symlink the other four model directories to those prepared in section 2. Keep the two sets of indexes and shards separate.
 
-[加载器](../opt/inference/infra/checkpoint.py) 通过索引的 `.comfy_quant` 键识别格式。每个量化投影的 `.weight`、`.weight_s_rel`、`.weight_s_channel`、`.weight_codebook` 和 `.comfy_quant` 需在同一分片。元数据要求 `format=asym_w4a8_int8`、`convrot=true`、`convrot_groupsize=256`。其他 INT4 格式不能直接替换，修改 W8A8 开关也不会生成这套权重。
+The [loader](../opt/inference/infra/checkpoint.py) detects the format from the `.comfy_quant` keys in the index. For each quantized projection, `.weight`, `.weight_s_rel`, `.weight_s_channel`, `.weight_codebook`, and `.comfy_quant` must all reside in the same shard. The required metadata values are `format=asym_w4a8_int8`, `convrot=true`, and `convrot_groupsize=256`. Other INT4 formats are incompatible with this layout. Changing the W8A8 settings will not generate these weights.
 
-W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8、RedRoman INT4 和 NVFP4。使用 ConvRot 时，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
+W4A8 ConvRot uses a separate expert pool. Resident SR currently supports the default W8A8, RedRoman INT4, and NVFP4. To debug base generation with ConvRot, run `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start`. The commands `fetch.py --check`, `opt/preflight.py --complete`, and `sr/run_sr.sh check`, along with the normal inference path in `opt/run_fast.sh`, all check the original manifest. They cannot validate a directory containing only W4A8 shards.
 
-## 4. UniLatent 和两个 Wan VAE
+## 4. UniLatent and the two Wan VAEs
 
-使用 `python sr/assets.py --backend ltx` 从 [Upsampler_LTX25](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) 下载以下四个 safetensors，从 [RedRoman/UniLatent](../sr/manifest.json) 下载八份 support profiles。已有旧目录中的 .pt 文件可以复用。
+Run `python sr/assets.py --backend ltx` to download the four safetensors files below from [Upsampler_LTX25](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_LTX25) and eight support profiles from [RedRoman/UniLatent](../sr/manifest.json). You can reuse existing .pt files from an older installation.
 
 ```text
 UniLatent/
@@ -121,55 +123,55 @@ UniLatent/
   support_profiles/support_ltx23_T{33,65}.npz
 ```
 
-即使下游使用 LTX-2.5，也保留 `ltx23` 文件名。两条常驻超分路径都需准备两个 VAE。
+Keep the `ltx23` filenames even when the downstream model is LTX-2.5. Prepare both VAEs for either resident SR backend.
 
-| 映射器变量 | 默认位置 | 来源 |
+| Mapper variable | Default location | Source |
 | --- | --- | --- |
-| `WAN22_VAE` | `$MAGI2_CKPT_ROOT/vae/Wan2.2_VAE.pth` | 复用第 2 节的文件 |
-| `WAN21_VAE` | `$MAGI2_ASSETS/sr/ckpt/vae/Wan2.1_VAE.pth` | 另行取得 Wan 2.1 的 VAE，如 `Wan-AI/Wan2.1-T2V-1.3B` 中的同名文件。两份清单均不含此文件 |
+| `WAN22_VAE` | `$MAGI2_CKPT_ROOT/vae/Wan2.2_VAE.pth` | Reuse the file from section 2. |
+| `WAN21_VAE` | `$MAGI2_ASSETS/sr/ckpt/vae/Wan2.1_VAE.pth` | Obtain the Wan 2.1 VAE separately, for example by downloading the file of the same name from `Wan-AI/Wan2.1-T2V-1.3B`. Neither manifest includes this file. |
 
-这两个变量指定映射器使用的文件。MAGI 基础阶段的 VAE 仍按 [magi2.json](../opt/configs/magi2.json) 读取。
+These two variables select the files the mapper uses. The MAGI base stage still loads its VAE according to [magi2.json](../opt/configs/magi2.json).
 
-## 5. LTX-2.5 与固定文本缓存
+## 5. LTX-2.5 and the fixed prompt cache
 
-按 [sr/ltx_manifest.json](../sr/ltx_manifest.json) 获取 `Lightricks/LTX-2.5` 的对应文件。下表路径相对于 `LTX_ROOT`，默认是 `$MAGI2_ASSETS/sr/ckpt/LTX-2.5`。各变量也可直接指定单个文件。
+Get the files from `Lightricks/LTX-2.5` listed in [sr/ltx_manifest.json](../sr/ltx_manifest.json). Paths in the table are relative to `LTX_ROOT`, which defaults to `$MAGI2_ASSETS/sr/ckpt/LTX-2.5`. You can also set each variable to the path of an individual file.
 
-| 变量 | 清单内路径 |
+| Variable | Path in the manifest |
 | --- | --- |
 | `LTX_TRANSFORMER` | `diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors` |
 | `LTX_VIDEO_VAE` | `vae/ltx-2.5-video-vae-conv-bf16.safetensors` |
 | `LTX_AUDIO_VAE` | `vae/ltx-2.5-audio-vae-bf16.safetensors` |
 | `LTX_UPSCALER` | `latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` |
-| `LTX_TEXT_ENCODER` | `text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors`，仅生成固定文本缓存时需要 |
+| `LTX_TEXT_ENCODER` | `text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors`, required only to generate the fixed prompt cache |
 
-TP 加载器会检查 Transformer 路径是否包含 `int8-convrot`。即使指定了 `LTX_TRANSFORMER`，也建议保留上表中的原始文件名。
+The tensor-parallel (TP) loader checks that the transformer path contains `int8-convrot`. Keep the original filename shown above even if you set `LTX_TRANSFORMER`.
 
-**另行准备时间 ×2 放大器。** 该文件未列入 LTX 清单。可设置 `LTX_TEMPORAL_UPSCALER` 指向文件，或放到 `$LTX_ROOT/latent_upscale_models/`。[models.py](../sr/models.py) 依次查找以下两个文件，任选其一即可。
+**Get the 2× temporal upscaler separately.** The LTX manifest omits this file. Point `LTX_TEMPORAL_UPSCALER` to the file or place it in `$LTX_ROOT/latent_upscale_models/`. [models.py](../sr/models.py) looks for the following files in order. You only need one.
 
 1. `ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors`
 2. `ltx-2.3-temporal-upscaler-x2-1.0.safetensors`
 
-12.5 fps 输入需要时间放大，25 fps 输入只做空间放大。常驻超分启动时始终检查时间放大器，保持 `LTX_TEMPORAL_X2=1`。
+Input at 12.5 fps requires temporal upscaling. Input at 25 fps requires only spatial upscaling. Resident SR always checks for the temporal upscaler at startup, so keep `LTX_TEMPORAL_X2=1`.
 
-### 复用或生成固定文本缓存
+### Reuse or generate the fixed prompt cache
 
-默认路径在代码目录下，为 `$MAGI2_HOME/sr/context_cache/bf81da719e4f3a043d3a3a3a.safetensors`。可用 `LTX_FIXED_CONTEXT` 指定完整文件路径。有效文件可直接复用，推理时无需加载 Gemma。它只用于 LTX 超分，MAGI 仍使用 Qwen 处理用户提示词。
+The default cache file is `$MAGI2_HOME/sr/context_cache/bf81da719e4f3a043d3a3a3a.safetensors` under the repository root. Set `LTX_FIXED_CONTEXT` to override the full file path. A valid cache lets you run inference without loading Gemma. Only LTX SR uses this cache. MAGI still uses Qwen to process user prompts.
 
-[fixed_sr.py](../sr/fixed_sr.py) 校验 BF16 的 `video_encoding`（`[1,1024,4096]`）和 `audio_encoding`（`[1,1024,2048]`），并检查 `prompt_sha256`、`transformer_sha256`、`text_encoder_sha256` 及 `connector=ltx25-w8a8-convrot-v1`。缺失时，备齐上表中的 Gemma 和 Transformer，选一张空闲卡执行一次对应分支的命令。
+[fixed_sr.py](../sr/fixed_sr.py) validates the BF16 tensors `video_encoding` (`[1,1024,4096]`) and `audio_encoding` (`[1,1024,2048]`). It also checks `prompt_sha256`, `transformer_sha256`, `text_encoder_sha256`, and `connector=ltx25-w8a8-convrot-v1`. If the cache is missing, get the Gemma and transformer files listed above and run the command for your branch once on an idle device.
 
 ```bash
-# 昇腾
+# Ascend
 bash sr/run_sr.sh prepare-fixed --npu 0
 
 # NVIDIA
 bash sr/run_sr.sh prepare-fixed --gpu 0
 ```
 
-已有文件会被校验并复用。如果元数据不匹配，可将 `LTX_FIXED_CONTEXT` 改到新的可写文件路径后重新生成，随后启动服务时沿用该变量。
+The script validates and reuses an existing cache. If the metadata does not match, point `LTX_FIXED_CONTEXT` to a new writable file path and regenerate the cache. Keep that setting when starting the service.
 
-### 超分预检
+### Super-resolution preflight checks
 
-在原始 MAGI 清单布局下执行以下命令。首条命令检查 MAGI、UniLatent、VAE、LTX 和固定文本缓存。时间放大器需要单独核对，FlashVSR 见下一节。
+Run these commands with the directory layout from the original MAGI manifest. The first command checks MAGI, UniLatent, the VAEs, LTX, and the fixed prompt cache. The second checks the temporal upscaler separately. See the next section for FlashVSR.
 
 ```bash
 bash sr/run_sr.sh check
@@ -188,9 +190,9 @@ PY
 )
 ```
 
-## 6. 可选的 Wan 2.1 / FlashVSR
+## 6. Optional Wan 2.1 / FlashVSR
 
-运行 `python sr/assets.py --backend wan21` 自动从 [Upsampler_Wan21](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_Wan21) 下载配套投影器和解码头，并获取其余上游组件。默认目录 `$MAGI2_ASSETS/sr/ckpt/FlashVSR/weights/`，也可设置 `WAN21_FLASH_WEIGHTS`。
+Run `python sr/assets.py --backend wan21` to download the matching projector and decoder head from [Upsampler_Wan21](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/Upsampler_Wan21) and fetch the remaining components from their upstream sources. The default directory is `$MAGI2_ASSETS/sr/ckpt/FlashVSR/weights/`. Set `WAN21_FLASH_WEIGHTS` to override it.
 
 ```text
 weights/
@@ -201,10 +203,10 @@ weights/
   projector.safetensors
 ```
 
-验证所有 Wan 路径的文件。
+Verify all files used by the Wan backend.
 
 ```bash
 python sr/assets.py --backend wan21 --check --verify
 ```
 
-缺少这套文件时仍可使用 LTX。服务启动后，通过 `GET /health` 的 `sr_backends` 确认后端是否可用。生成和超分命令见 [使用说明](USAGE.md)。
+LTX still works without these files. Once the service starts, check `sr_backends` in the response to `GET /health` to confirm which backends are available. See the [usage guide](USAGE.md) for generation and SR commands.

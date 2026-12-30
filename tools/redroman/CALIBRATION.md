@@ -1,6 +1,6 @@
 # RedRoman G64 校准与转换
 
-两种方式任选其一。已持有新版完整目录时，设置 `MAGI2_RR_DIR` 指向含 `magi2_int4.json` 的目录，直接执行 `bash run.sh --quant int4 --check`。运行前按[权重清单](../../docs/WEIGHTS.md)准备文本编码器和音视频 VAE。以下命令均在仓库根目录执行。
+两种方式任选其一。已持有新版完整目录时，设置 `MAGI2_RR_DIR` 指向含 `magi2_int4.json` 的目录，直接执行 `bash run.sh --quant int4 --check`。运行前按[权重清单](../../docs/WEIGHTS_zh.md)准备文本编码器和音视频 VAE。以下命令均在仓库根目录执行。
 
 ## 下载校准好的权重
 
@@ -21,7 +21,7 @@ bash run.sh --quant int4 --check
 
 先用 `python prepare_base.py --all` 准备完整原始 BF16。按 [RedRoman 的量化策略](https://github.com/RedRoman/MAGI-2-INT4)，`bash example.sh --quant int4 --source quantize` 在缺少成品时会自动采集、转换并继续推理。仅准备权重可用 `python prepare_quant.py --quant int4 --source quantize`。要更换语料或重新校准，请指定新目标目录和新的 `RR_CALIBRATION` 路径，并按下文分步运行。
 
-量化器源自 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4/tree/88c2559b1a4320e51fa6c5e2f0655c798dbc14ca)。先从原版 BF16 权重加载 [W8A8 模型](../../docs/W8A8.md)，运行若干文本生成请求，采集路由专家输入的绝对值最大值。随后从原始 BF16 分片转换专家权重。已有符合下面格式的统计文件时，可直接进行转换。
+量化器源自 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4/tree/88c2559b1a4320e51fa6c5e2f0655c798dbc14ca)。先从原版 BF16 权重加载 [W8A8 模型](../../docs/W8A8_zh.md)，运行若干文本生成请求，采集路由专家输入的绝对值最大值。随后从原始 BF16 分片转换专家权重。已有符合下面格式的统计文件时，可直接进行转换。
 
 ### 1. 采集激活统计
 
