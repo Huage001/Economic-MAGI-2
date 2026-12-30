@@ -19,7 +19,7 @@ from torch import nn
 from magi2_int4.convert import INDEX, MANIFEST, confined
 from magi2_int4.quant import FORMAT, Bank
 
-from .kernels import grouped_ffn
+from .kernels import activation_bits, grouped_ffn
 
 
 def manifest(root):
@@ -220,6 +220,9 @@ def _experts_rr(self, x, probs, ids, pool=None):
 
 
 def settings():
+    if activation_bits() == 4 and (os.getenv("MAGI2_QUANT") == "nvfp4" or
+            os.getenv("MAGI2_RR_ENGINE", "cuda_stream").strip().lower() != "cuda_stream"):
+        raise ValueError("G64 W4A4 requires the int4 cuda_stream engine")
     if os.getenv("MAGI2_RR_ENGINE", "cuda_stream").strip().lower() not in ("cuda_stream", "w4a16"):
         raise ValueError("MAGI2_RR_ENGINE must be cuda_stream or w4a16")
     for key, expected in (("MAGI2_RR_MODE", "resident"), ("MAGI2_RR_BITS", "16")):
@@ -325,6 +328,9 @@ def load_model(config, ckpt_dir, device):
         desc = nv_manifest(root)
     else:
         desc = manifest(root)
+    if not nvfp4 and activation_bits() == 4:
+        from ._s4 import prepare
+        prepare(device)
     model, owners, by_file = layout(config, root, desc)
     model._is_nvfp4 = nvfp4
     model.pre_adapter.rope.to_empty(device=device)
@@ -332,7 +338,7 @@ def load_model(config, ckpt_dir, device):
     load_dense(model, by_file, device, dense8)
     torch.cuda.empty_cache()
     dense = sum(t.nbytes for t in (*model.parameters(), *model.buffers()))
-    label = "NVFP4-H32 W4A4" if nvfp4 else "RedRoman W4A16"
+    label = "NVFP4-H32 W4A4" if nvfp4 else f"RedRoman W4A{activation_bits()}"
     print_rank_0(f"[{label}] dense8={dense8}, dense={dense / 2**30:.3f} GiB, output={dt}, {engine}")
     if engine == "cuda_stream":
         model._rr_pending = (root, desc, owners, dt)
@@ -344,6 +350,7 @@ def load_model(config, ckpt_dir, device):
         raise RuntimeError("unmaterialized tensors after loading RedRoman weights")
     model._loaded_layer_info = dict(
         total_layers=config.num_layers, real_layers=config.num_layers, reused_layers=[],
-        partial=False, quant_mode="nvfp4" if nvfp4 else "int4_redroman", engine=engine, expert_dtype=str(dt), dense8=dense8,
+        partial=False, moe_format="nvfp4" if nvfp4 else f"s4-g64-w4a{activation_bits()}",
+        quant_mode="nvfp4" if nvfp4 else "int4_redroman", engine=engine, expert_dtype=str(dt), dense8=dense8,
     )
     return model.eval().requires_grad_(False)

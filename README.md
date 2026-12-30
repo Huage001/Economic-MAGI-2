@@ -7,7 +7,7 @@
 | 入口 | 内容 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 原始 MAGI、W4A8、UniLatent、LTX、FlashVSR，固定文本缓存 |
-| [可选 RedRoman INT4](docs/INT4.md) | 1、2、4、8 卡 W4A16，CUDA 预取、可选 Rust 读取 |
+| [可选 RedRoman INT4](docs/INT4.md) | 1、2、4、8 卡 W4A16，SM80 可选原生 INT4 W4A4。支持 CUDA 预取和 Rust 读取 |
 | [可选 NVFP4](docs/NVFP4.md) | Blackwell W4A4，首次自动校准量化、下载成品或复用本地权重 |
 | [生成与超分](docs/USAGE.md) | 全量参数、帧数、分辨率、提前交接和 HTTP 分步调用 |
 | [官方稀疏后端](docs/SPARSE.md) | 版本、GQA 与 Sink 处理、分块、集成限制和排查 |
@@ -42,7 +42,7 @@ HF_HUB_OFFLINE=0 hf download Huage001/MAGI-2-INT4-RedRoman-W4A8 --local-dir "$MA
 bash run.sh --quant int4 --check
 ```
 
-Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家使用 W4A16（默认 FP16 激活），部分稠密投影使用动态 W8A8。服务通过 `MAGI2_QUANT=int4` 启动。集成超分需八卡。详见[生成、超分和校验示例](docs/INT4.md)。
+Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家默认使用 W4A16（FP16 激活）。A100 可加 `MAGI2_RR_ACT_BITS=4` 选择原生 INT4 W4A4，部分稠密投影使用动态 W8A8。服务通过 `MAGI2_QUANT=int4` 启动。集成超分需八卡。详见[生成、超分和校验示例](docs/INT4.md)。
 
 ## 1. 安装
 
@@ -119,7 +119,7 @@ python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 2 -
 | 模块 | 默认策略 | 可调参数 |
 | --- | --- | --- |
 | MAGI | 序列并行和 MoE 专家分片，Qwen 分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
-| MoE | 默认动态 W8A8，可选 RedRoman W4A16 或 NVFP4 W4A4。后两者共享 CUDA 流式加载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。NVFP4 另用 `MAGI2_NVFP4_BACKEND`。稀疏注意力独立设置 |
+| MoE | 默认动态 W8A8，可选 RedRoman W4A16、SM80 G64 原生 W4A4 或 NVFP4 W4A4。4 位模式共享 CUDA 流式加载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。原生 G64 W4A4 需要分组调度器，禁用时会报错。NVFP4 另用 `MAGI2_NVFP4_BACKEND`。稀疏注意力独立设置 |
 | 归一化 | PyTorch RMSNorm、RoPE、FP32 Sinkhorn | `MAGI2_ROPE=complex64` 对照旋转实现，`MAGI2_MHC=graph` 尝试 CUDA Graph |
 | LTX-2.5 | W8A8 TP8，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
 | Wan 2.1 | UniLatent 映射到 16 通道，FlashVSR 分块，原音封装 | 空间 ×2 或 ×4，保持源帧率。常驻服务会同时预载 LTX |

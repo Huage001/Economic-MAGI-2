@@ -121,7 +121,8 @@ def check(root, plan=False, hashes=False, *, prepared=None):
         used += sum(2 * k * k for h in range(m.head_start, m.head_start + m.local_heads)
                     if str(h) in transforms)
     selected = dense - (savings if dense8 else 0)
-    label = "NVFP4 W4A4 H32 G16" if nv else "W4A16"
+    from cuda_rr.kernels import activation_bits
+    label = "NVFP4 W4A4 H32 G16" if nv else f"W4A{activation_bits()}"
     print(f"SP{ws} EP{ws} {len(owners)} MoE layers {label} {dtype} engine={engine} text={text}")
     if nv:
         print(f"GU={desc['smooth_gu']} Down={desc['smooth_dn']} backend={os.getenv('MAGI2_NVFP4_BACKEND', 'auto')} "
