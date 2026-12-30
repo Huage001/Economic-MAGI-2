@@ -8,7 +8,7 @@
   <a href="https://huggingface.co/Huage001/Economic-MAGI-2">🤗 Hugging Face Model</a>
 </p>
 
-https://github.com/user-attachments/assets/42f3df78-5135-45b9-bb58-318a3fe99cd0
+https://github.com/user-attachments/assets/52832802-ff80-4dfb-80fc-14f0a1f742ce
 
 *Each panel shows 720p video at 25 fps.*
 
