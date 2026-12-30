@@ -1,8 +1,8 @@
 # RedRoman INT4 推理
 
-选择 `--quant int4` 后，MAGI 的路由专家使用 W4A16，权重按有符号 4 bit 存储，每 64 个值共享一个缩放系数，激活默认 FP16。支持的其余大矩阵默认做动态 W8A8。Qwen、音视频编解码器和超分继续使用各自原有的精度。默认启动仍为 W8A8。
+选择 `--quant int4` 后，MAGI 的路由专家默认使用 W4A16，权重按有符号 4 bit 存储，每 64 个值共享一个缩放系数，激活默认 FP16。支持的其余大矩阵默认做动态 W8A8。Qwen、音视频编解码器和超分继续使用各自原有的精度。默认启动仍为 W8A8。
 
-这套权重的格式为 `magi2-int4.s4-g64-v1`，`rank=0`，新版还包含 `smooth=true`、`smooth_alpha=0.5`、`mse_fit=true`，不含输入旋转。每个专家的 Gate/Up 与 Down 在输入矩阵乘法前分别乘以对应的 `inv`。分片中的 BF16 缩放因子在加载时转为 FP32，Triton 和 PyTorch 参考实现均在按专家路由后应用缩放，再转为计算精度。原有 [W4A8 ConvRot](WEIGHTS.md#3-可选的-magi-w4a8-convrot) 有独立的权重格式和加载器，两者不能混用。
+这套权重的格式为 `magi2-int4.s4-g64-v1`，`rank=0`，平滑系数和输入旋转跟随权重清单。校准版包含 `smooth=true`、`smooth_alpha=0.5`、`mse_fit=true`，不含输入旋转。每个专家的 Gate/Up 与 Down 在输入矩阵乘法前分别乘以对应的 `inv`。分片中的 BF16 缩放因子在加载时转为 FP32，Triton 和 PyTorch 参考实现均在按专家路由后应用缩放，再转为计算精度。原有 [W4A8 ConvRot](WEIGHTS.md#3-可选的-magi-w4a8-convrot) 有独立的权重格式和加载器，两者不能混用。
 
 ## 有现成权重时
 
@@ -50,6 +50,22 @@ bash run.sh --quant int4 \
 将 `--quant int4` 放在首位，也可以导出 `MAGI2_QUANT=int4`。预设 `256p`、`540p`（同 `512p`）、`720p` 分别对应 448×256、896×512、1280×720。结果默认写入 `output/hybrid/`。用 `MAGI2_SAMPLE_DIR` 设置独立输出目录。单次任务退出会释放设备。
 
 默认 16 步，TeaCache 阈值 0.25，最多连续复用 1 步。自动注意力在视频 token 数小于 14337 时走全注意力，达到阈值时前 4 步 Spark-H3、后 12 步 Block-Sparse。若要全注意力配 TeaCache，在上面的命令前加 `MAGI2_ATTN=full`。在服务模式也可以按请求切换。
+
+## A100 原生 INT4 W4A4
+
+使用 [G64 权重](https://huggingface.co/Huage001/MAGI-2-INT4-G64)，指定 `MAGI2_RR_DIR` 指向包含 `magi2_int4.json` 的根目录。保留 `--quant int4`，在启动进程前选择激活位数。
+
+```bash
+MAGI2_RR_ENGINE=cuda_stream MAGI2_RR_ACT_BITS=4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 \
+  bash run.sh --quant int4 --prompt "A red fox walks through fresh snow among pine trees." \
+  --resolution 512p --fps 12.5 --seconds 10 --seed 42
+```
+
+当前内核面向 SM80，已在 8 张 A100 上验证。首次使用会通过 nvcc 构建本地共享库，各进程复用 `TORCH_EXTENSIONS_DIR` 下的编译缓存。Triton 负责专家分块调度，需启用 CUDA GMM。构建失败或硬件不匹配会直接报错。原生投影使用 `IMMA.16864.S4.S4`，每 64 个输入通道计算一次 INT32 点积，乘激活和权重缩放系数后按 FP32 累加。两次投影均保留各自的平滑系数，动态量化激活为有符号 INT4。共享稠密层、注意力、路由和超分沿用各自设置。
+
+服务启动前执行 `export MAGI2_QUANT=int4 MAGI2_RR_ACT_BITS=4`。从 `/health` 的 `layers.moe_format` 核对 `s4-g64-w4a4`，首次调用会打印原生指令和 rank。设回 `MAGI2_RR_ACT_BITS=16` 并重启即可恢复 W4A16。可从仓库根目录执行 `(cd opt && python -m unittest cuda_rr.test_s4)` 核对参考实现。
+
+同一提示词和随机种子下，切换激活精度可能改变运动方向、主体姿态和纹理。复现已选样片时请保留原精度。
 
 ## 常驻服务和超分
 
@@ -102,7 +118,8 @@ MAGI2_RR_READER=rust bash run.sh --quant int4 --check
 | `MAGI2_RR_PIN` | 默认 1，尝试使用锁页内存，分配失败则告警并回退。设 0 可禁用 |
 | `MAGI2_RR_LOAD_THREADS` | 每进程默认 8、4、2、2 个读线程，对应 1、2、4、8 卡 |
 | `MAGI2_RR_READER` | 默认 `auto`，编译后使用 Rust 直接读取打包字节。可指定 `rust` 或 `safetensors` |
-| `MAGI2_RR_HIDDEN_MIB` | W4A16 Triton 中间激活分块预算，默认 256 MiB，设 0 关闭分块 |
+| `MAGI2_RR_ACT_BITS` | G64 路由专家激活位数，默认 `16`。设置 `4` 需要 SM80、`cuda_stream`、nvcc 和 Triton 分组调度 |
+| `MAGI2_RR_HIDDEN_MIB` | MoE 中间激活分块预算，W4A4 另有打包激活和缩放缓冲，默认 256 MiB，设 0 关闭分块 |
 
 Rust 负责 Linux 文件读取。CUDA 负责传输和推理。服务 `/health` 中的 `expert_pool` 包含首卡常驻头数、主机头数、预取槽数和累计复制字节数。
 
@@ -112,7 +129,7 @@ Rust 负责 Linux 文件读取。CUDA 负责传输和推理。服务 `/health` �
 
 超分阶段按需要将完整的打包专家头移到主机内存，空闲后按显存余量恢复。未恢复的头在前向按需传入，避免反复读盘和重打包。查看 `/health` 的 `expert_pool` 与 `resident_sr.int4`，并给主机镜像预留内存。大分辨率或长视频仍可能超出显存。
 
-CUDA 直接使用打包的 S4 分片。计算能力 8.0 及以上可用 Triton 完成分组矩阵乘。默认 `MAGI2_CUDA_TRITON=auto`，编译不可用时告警并切换到按活跃专家反量化的 PyTorch 路径。设为 `1` 强制快路径，设为 `0` 可作参考对照。此设置针对量化，稀疏注意力仍用[官方算子](SPARSE.md)。
+W4A16 直接使用打包的 S4 分片。计算能力 8.0 及以上可用 Triton 完成分组矩阵乘。默认 `MAGI2_CUDA_TRITON=auto`，编译不可用时告警并切换到按活跃专家反量化的 PyTorch 路径。设为 `1` 强制快路径，设为 `0` 可作参考对照。此设置针对量化，稀疏注意力仍用[官方算子](SPARSE.md)。
 
 ```bash
 # 在目标 GPU 上核对测试输出，确认 test_triton_vs_torch 实际执行

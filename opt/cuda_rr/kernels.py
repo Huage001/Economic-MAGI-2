@@ -88,6 +88,13 @@ def _torch_ffn(x, counts, gate, down):
     return out
 
 
+def activation_bits():
+    bits = os.getenv("MAGI2_RR_ACT_BITS", "16").strip()
+    if bits not in ("4", "16"):
+        raise ValueError("MAGI2_RR_ACT_BITS must be 4 or 16")
+    return int(bits)
+
+
 _unavailable = set()
 
 
@@ -105,6 +112,16 @@ def grouped_ffn(x, counts, gate, down):
     _validate_bank(gate, e, 2 * d, k, x.device, dtype)
     _validate_bank(down, e, k, d, x.device, dtype)
     x = x.contiguous()
+    if activation_bits() == 4:
+        if x.device.type != "cuda" or os.getenv("MAGI2_CUDA_GMM", "1") != "1":
+            raise RuntimeError("G64 W4A4 requires CUDA grouped GEMM")
+        if os.getenv("MAGI2_CUDA_TRITON", "auto") == "0":
+            raise RuntimeError("G64 W4A4 requires the Triton tile scheduler")
+        from ._s4 import fused_s4
+        plan = _tile_plan(len(x), e, d, gate.scale.element_size(),
+                          int(os.getenv("MAGI2_RR_HIDDEN_MIB", "256")))
+        with torch.cuda.device(x.device):
+            return fused_s4(x, counts, gate, down, plan)
     mode = os.getenv("MAGI2_CUDA_TRITON", "auto").lower()
     if mode not in ("auto", "0", "1"):
         raise ValueError("MAGI2_CUDA_TRITON must be auto, 0 or 1")

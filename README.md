@@ -2,13 +2,13 @@
 
 基于 Sand AI MAGI-2 修改的非官方推理工程。分支名为 `Nvidia`，对应单机 CUDA、NCCL。昇腾部署见 [main](https://github.com/Huage001/Economic-MAGI-2/tree/main)。客户端、HTTP 请求、Wan latent 交接格式和超分选项在两条分支中一致。
 
-**验证范围**　已完成 CPU 张量、真实权重抽样、Gloo 多进程和 Triton 离线编译检查。尚未在 NVIDIA 真机完成 NCCL 推理、整模量化、显存、成片质量和耗时测试。
+**验证范围**　已完成 CPU 张量、真实权重抽样、Gloo 多进程和 Triton 离线编译检查。G64 W4A16 和原生 INT4 W4A4 在 8 张 A100 80 GB 上完成了 NCCL 原片对照。该验证仅覆盖相应精度和硬件组合。
 
 | 入口 | 内容 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 原始 MAGI、W4A8、UniLatent、LTX、FlashVSR，固定文本缓存 |
 | [默认 W8A8](docs/W8A8.md) | 从 BF16 按 vLLM 配方在线量化，动态逐 token 激活 |
-| [可选 RedRoman INT4](docs/INT4.md) | 校准版 G64 W4A16，下载成品或[自行校准](tools/redroman/CALIBRATION.md) |
+| [可选 RedRoman INT4](docs/INT4.md) | 校准版 G64 W4A16，A100 可选原生 INT4 W4A4，下载成品或[自行校准](tools/redroman/CALIBRATION.md) |
 | [可选 NVFP4](docs/NVFP4.md) | Blackwell W4A4，首次自动校准量化、下载成品或复用本地权重 |
 | [生成与超分](docs/USAGE.md) | 全量参数、帧数、分辨率、提前交接和 HTTP 分步调用 |
 | [官方稀疏后端](docs/SPARSE.md) | 版本、GQA 与 Sink 处理、分块、集成限制和排查 |
@@ -52,6 +52,8 @@ bash opt/quant/calibrate.sh --fps 12.5 --seconds 10
 bash convert_int4.sh --calibrated
 bash run.sh --quant int4 --check
 ```
+
+A100 使用同一套权重切换激活精度。设置 `MAGI2_RR_ACT_BITS=4` 选择[原生 INT4 W4A4](docs/INT4.md#a100-原生-int4-w4a4)，默认 `16` 保持 W4A16。
 
 [常驻推理](docs/INT4.md)可通过 `MAGI2_QUANT=int4` 启动。卡数较少时，优先使用[分阶段超分](sr/COLD.md)，可单独运行 Wan 2.1 或 LTX，释放 MAGI 占用的显存。
 
@@ -130,7 +132,7 @@ python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 10 
 | 模块 | 默认策略 | 可调参数 |
 | --- | --- | --- |
 | MAGI | 序列并行和 MoE 专家分片，Qwen 在单卡和双卡流式加载，四卡和八卡分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
-| MoE | 默认动态 W8A8，可选 RedRoman W4A16 或 NVFP4 W4A4。后两者共享 CUDA 流式加载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。NVFP4 另用 `MAGI2_NVFP4_BACKEND`。稀疏注意力独立设置 |
+| MoE | 默认动态 W8A8，可选 RedRoman W4A16、SM80 G64 原生 W4A4 或 NVFP4 W4A4。4 位模式共享 CUDA 流式加载 | W4A16 通过 `MAGI2_CUDA_TRITON=1` 强制快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。原生 G64 W4A4 依赖 Triton 分组调度，禁用时会报错。NVFP4 另用 `MAGI2_NVFP4_BACKEND`。稀疏注意力独立设置 |
 | 归一化 | PyTorch RMSNorm、RoPE、FP32 Sinkhorn | `MAGI2_ROPE=complex64` 对照旋转实现，`MAGI2_MHC=graph` 尝试 CUDA Graph |
 | LTX-2.5 | W8A8，单卡完整加载，多卡 TP，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
 | Wan 2.1 | UniLatent 映射到 16 通道，FlashVSR 分块，原音封装 | 空间 ×2 或 ×4，保持源帧率。常驻服务会同时预载 LTX |

@@ -971,6 +971,12 @@ def get_turbo_vaed(model_dir, device="cpu", weight_dtype=torch.float32) -> Turbo
         model = TurboVAED.from_config(json.load(f))
     model.load_state_dict(load_file(os.path.join(model_dir, "model.safetensors")))
     model = model.to(device, dtype=weight_dtype)
+    # CUDA's contiguous BF16 Conv3d can allocate a full im2col buffer.
+    # Keep the original window and only change the convolution weight strides.
+    if (weight_dtype in (torch.bfloat16, torch.float16)
+            and os.getenv("MAGI2_TURBO_CHANNELS_LAST", "1") == "1"
+            and torch.cuda.is_available() and torch.backends.cudnn.is_available()):
+        torch.nn.utils.convert_conv3d_weight_memory_format(model.decoder, torch.channels_last_3d)
     model.eval()
     model.requires_grad_(False)
     return model

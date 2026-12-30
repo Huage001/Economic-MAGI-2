@@ -345,6 +345,12 @@ def refine_distributed(
     def build_decoder():
         wrapper = api.VideoDecoder(paths.video_vae(), dtype, device, memory_efficient=False)
         decoder = wrapper._prepared_builder().build(device=device, dtype=dtype).eval()
+        # The contiguous BF16 fallback can materialize a full im2col buffer
+        # for each 3D convolution, even with the default spatial tiling.
+        if (device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
+                and torch.backends.cudnn.is_available()
+                and os.getenv("LTX_DECODER_CHANNELS_LAST", "1") == "1"):
+            torch.nn.utils.convert_conv3d_weight_memory_format(decoder, torch.channels_last_3d)
         _patch_distributed_conv_decoder(decoder, group=None)
         return decoder
 
