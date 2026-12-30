@@ -153,7 +153,8 @@ class Checkpoint(unittest.TestCase):
         self.assertTrue(torch.equal(load_file(self.dest / dense["norm"])["norm"], self.dense))
         self.assertTrue(torch.equal(load_file(self.dest / convert.AUDIO)["mean"], self.audio))
         target = self.dest / doc["banks"][self.gu]["parts"][1][2]
-        saved = load_file(target)
+        # Snapshot the tensors before corrupting the file backing their memory map.
+        saved = {k: t.clone() for k, t in load_file(target).items()}
         # Keep the original header, corrupt one payload byte and simulate an interrupted final commit.
         with target.open("r+b") as f:
             f.seek(-1, 2)
