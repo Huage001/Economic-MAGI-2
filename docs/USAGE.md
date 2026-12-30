@@ -2,7 +2,7 @@
 
 ## 一次运行完整链路
 
-在仓库根目录按[权重说明](WEIGHTS.md)设置路径。`bash example.sh` 和不带任何参数的 `bash run.sh` 执行同一个示例。未指定设备时默认使用 8 张卡，Nvidia 使用 RedRoman G64 INT4 W4A4，示例自动设置 `MAGI2_RR_ACT_BITS=4`。单独启动常驻服务或带参数运行 `run.sh` 时，需在启动前显式设置 `MAGI2_RR_ACT_BITS=4` 才会启用 INT4 激活。
+在仓库根目录按[权重说明](WEIGHTS.md)设置路径。`bash example.sh` 和不带任何参数的 `bash run.sh` 执行同一个示例。未指定设备时默认使用 8 张卡，`main` 分支使用 RedRoman G64 INT4 W4A4，示例自动设置 `MAGI2_RR_ACT_BITS=4`。单独启动常驻服务或带参数运行 `run.sh` 时，需在启动前显式设置 `MAGI2_RR_ACT_BITS=4` 才会启用 INT4 激活。
 
 默认生成 896×512、12.5 fps、10 秒的原片，再经 LTX 空间和时间各 ×2，输出 1792×1024、25 fps、249 帧的视频。LTX 默认细化两步，视频 sigma 为 `0.725 → 0.421875 → 0`。音频保持干净并参与联合前向，封装时使用原始音轨。
 

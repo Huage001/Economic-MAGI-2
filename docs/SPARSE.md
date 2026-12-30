@@ -35,4 +35,10 @@ MAGI 稀疏路径通过 Ulysses 交换完整 GQA 头组，先合并 QKV 发一�
 
 ## 真机验收建议
 
-在安装完依赖后使用 [README 的小张量命令](../README.md#2-先用小张量验卡)。先测全保留率与全注意力的误差，再测实际保留率下的输出有限性和边界。稀疏率小于 100% 时应对照相同选块策略，输出不保证与全注意力逐元素相等。端到端对比时固定种子、帧数和分辨率，关闭 TeaCache 和超分，排除首次编译与载入，记录每次任务的 JSON 与日志。
+按[安装说明](../README_ZH.md#1-配置环境)配置环境后，在仓库根目录用两张空闲 GPU 运行[小张量测试](../opt/smoke_parallel.py)。测试直接调用 Spark-H3 和 Block-Sparse-Attention，无需模型权重。
+
+```bash
+MAGI2_KV_COMM_INT8=0 torchrun --standalone --nproc_per_node=2 opt/smoke_parallel.py --sparse
+```
+
+先测全保留率与全注意力的误差，再测实际保留率下的输出有限性和边界。稀疏率小于 100% 时应对照相同选块策略，输出不保证与全注意力逐元素相等。端到端对比时固定种子、帧数和分辨率，关闭 TeaCache 和超分，排除首次编译与载入，记录每次任务的 JSON 与日志。

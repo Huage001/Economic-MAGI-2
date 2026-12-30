@@ -48,7 +48,7 @@ source env.sh
 ```
 
 - `MAGI2_HOME` 由脚本定位到代码根目录。`MAGI2_CKPT_ROOT` 默认是 `$MAGI2_ASSETS/ckpt`，可单独指定到包含 `base/` 的目录。代码目录下的 `tmp/`、`logs/`、`output/` 要可写。
-- 按当前分支的 [README](../README.md) 准备与硬件匹配的 PyTorch、torchvision、torchaudio。昇腾环境还需要匹配的 `torch_npu` 和 CANN，可通过 `MAGI2_CANN` 指定工具包根目录。NVIDIA 环境使用 CUDA 版 PyTorch。确认 `ffmpeg`、`ffprobe` 在 `PATH` 中。
+- 按当前分支的 [中文安装说明](../README_ZH.md#1-配置环境)（[English](../README.md#1-install)） 准备与硬件匹配的 PyTorch、torchvision、torchaudio。昇腾环境还需要匹配的 `torch_npu` 和 CANN，可通过 `MAGI2_CANN` 指定工具包根目录。NVIDIA 环境使用 CUDA 版 PyTorch。确认 `ffmpeg`、`ffprobe` 在 `PATH` 中。
 - `MAGI2_VENV/bin/python` 需能导入本分支所需 Python 包。Qwen 加载器要求 `transformers==5.17.0`。可对照 [requirements-venv.txt](../requirements-venv.txt) 核对依赖，硬件运行时需另行准备。
 - 超分依赖可装进同一虚拟环境，也可将与当前 Python 和平台匹配的已安装包放在 `MAGI2_SR_DEPS`、`LTX_DEPS` 指向的目录。目录下应能直接导入包，例如 `av`、`colour`、`scipy`。保留仓库内 `sr/vendor/uni/`、`sr/vendor/ltx/` 和 `sr/vendor/flash/` 的源码结构。运行脚本会设置导入路径，单独调试 LTX 时再执行 `source sr/ltx_env.sh`。
 

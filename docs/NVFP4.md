@@ -1,12 +1,12 @@
 # NVFP4 启动、转换与下载
 
-在 `Nvidia` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
+在 `main` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
 
 **A100 使用说明**　SM80 没有原生 NVFP4 指令。`MAGI2_NVFP4_BACKEND=auto` 会回退到保留 W4A4 舍入的参考实现，解量化后做 BF16 矩阵乘。参考实现主要用于小规模验证。A100 的原生四位矩阵乘请选 [G64 INT4 W4A4](INT4.md)。
 
 ## 首次启动
 
-先按 [README](../README.md) 安装依赖。原生 NVFP4 路径面向 SM100、SM120。离线编译使用 Triton 3.6.0，建议给 Blackwell 单独建环境，在安装依赖和编译稀疏算子**之前**选用 [PyTorch 的 CUDA 12.8 组合](https://pytorch.org/get-started/previous-versions/)。
+先按 [中文安装说明](../README_ZH.md#1-配置环境)（[English](../README.md#1-install)） 安装依赖。原生 NVFP4 路径面向 SM100、SM120。离线编译使用 Triton 3.6.0，建议给 Blackwell 单独建环境，在安装依赖和编译稀疏算子**之前**选用 [PyTorch 的 CUDA 12.8 组合](https://pytorch.org/get-started/previous-versions/)。
 
 ```bash
 python -m pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \

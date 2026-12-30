@@ -6,7 +6,7 @@
 
 ## 有现成权重时
 
-量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。`MAGI2_INT4_URL` 默认留空，支持 Hugging Face 仓库 ID 或带子目录的路径。已有本地权重时跳过下载。先按本分支 [README](../README.md) 安装依赖。
+量化脚本参见 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。`MAGI2_INT4_URL` 默认留空，支持 Hugging Face 仓库 ID 或带子目录的路径。已有本地权重时跳过下载。先按本分支 [中文安装说明](../README_ZH.md#1-配置环境)（[English](../README.md#1-install)） 安装依赖。
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
