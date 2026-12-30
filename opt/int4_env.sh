@@ -11,7 +11,7 @@ if [[ "$MAGI2_QUANT" == nvfp4 ]]; then
     export MAGI2_NVFP4_DIR="${MAGI2_NVFP4_DIR:-$MAGI2_CKPT_ROOT/nvfp4}"
     export MAGI2_NVFP4_SOURCE="${MAGI2_NVFP4_SOURCE:-auto}"
     export MAGI2_NVFP4_CALIB="${MAGI2_NVFP4_CALIB:-$MAGI2_CKPT_ROOT/magi2_redroman_calib_amax.safetensors}"
-    export MAGI2_NVFP4_URL="${MAGI2_NVFP4_URL:-}"
+    export MAGI2_NVFP4_URL="${MAGI2_NVFP4_URL:-hf://Huage001/Economic-MAGI-2/NVFP4}"
     export MAGI2_RR_DIR="$MAGI2_NVFP4_DIR"
     export MAGI2_RR_CHUNK_MAX="${MAGI2_RR_CHUNK_MAX:-4096}"
     export MAGI2_RR_CHUNK_MAX_720P="${MAGI2_RR_CHUNK_MAX_720P:-4096}"

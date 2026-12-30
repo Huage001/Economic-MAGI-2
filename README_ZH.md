@@ -63,11 +63,13 @@ export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
 python prepare_quant.py --quant int4 --source local
 ```
 
-需要下载时，直接运行下面的命令。脚本内置 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 的地址，自动固定版本、断点续传并检查成品。换用其他仓库时可覆盖 `MAGI2_INT4_URL`。NVIDIA 公开成品为 G64 INT4，NVFP4 可从 BF16 本地量化。
+需要下载时，直接运行下面的命令。脚本内置 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 的地址，自动固定版本、断点续传并检查成品。换用其他仓库时可覆盖 `MAGI2_INT4_URL`。
 
 ```bash
 python prepare_quant.py --quant int4 --source download
 ```
+
+[NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂未发布权重。现阶段请按下节准备完整 BF16，再用 `--quant nvfp4 --source quantize` 本地转换。成品发布后，只需准备辅助文件并执行 `python prepare_quant.py --quant nvfp4 --source download`。
 
 ### 从原始权重量化，或用动态 INT8
 
@@ -80,7 +82,7 @@ bash example.sh --quant nvfp4 --source quantize
 bash example.sh --quant int8
 ```
 
-- 默认 `--source auto` 优先使用已有成品。如有未完成的量化则继续转换，否则直接下载 INT4-G64。未另设下载地址时，NVFP4 从 BF16 本地量化。换配方请使用新目录。`--source local` 只读本地量化成品，另设 `MAGI2_SR_SOURCE=local` 可让超分也只做本地校验。
+- 默认 `--source auto` 优先使用已有成品，其次续跑未完成的转换或下载。首次准备时默认下载所选的 INT4-G64 或 NVFP4 子目录。可用 `MAGI2_NVFP4_URL` 和 `MAGI2_NVFP4_REVISION` 指定来源及版本。换配方请使用新目录。`--source local` 只读本地量化成品，另设 `MAGI2_SR_SOURCE=local` 可让超分也只做本地校验。
 - `int8` 和 `w8a8` 使用 [vLLM 官方动态 INT8 策略](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py)。加载时对权重按输出通道对称量化，推理时对激活按 token 动态量化。路由和输出头保留浮点，无需校准语料或安装 vLLM。可通过 `MAGI2_W8A8_CACHE` 缓存打包结果。
 - 四位转换参考 [RedRoman 量化脚本](https://github.com/RedRoman/MAGI-2-INT4)。首次自动采集激活峰值，也可通过 `RR_CALIBRATION`（G64）或 `MAGI2_NVFP4_CALIB` 指定统计文件。G64 对每个专家的通道进行平滑，按 64 元素分组拟合有符号 INT4 的最小均方误差尺度。A100 的 G64 W4A4 使用原生有符号 INT4 矩阵乘法。`MAGI2_RR_ACT_BITS=16` 可做 W4A16 对照。NVFP4 采用 E2M1 和每 16 元素一组的 E4M3 尺度。A100 没有原生 NVFP4 指令，`MAGI2_NVFP4_BACKEND=auto` 在 W4A4 舍入后解量化做 BF16 矩阵乘，适合数值对照。详见 [INT4](docs/INT4.md) 和 [NVFP4](docs/NVFP4.md)。
 

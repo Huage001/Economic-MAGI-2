@@ -92,7 +92,11 @@ MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 [RedRoman G64](INT4.md) 和 [NVFP4](NVFP4.md) 分别使用 `MAGI2_RR_DIR` 和 `MAGI2_NVFP4_DIR`。已有成品时只需另备 Qwen 和音视频 VAE。A100 可用 `MAGI2_RR_ACT_BITS=4` 启用 G64 原生 INT4 W4A4，设为 16 可对照 W4A16。NVFP4 的原生加速依赖兼容硬件。
 
-使用 `python prepare_quant.py --quant int4 --source download` 下载 G64。使用 `python prepare_base.py --all` 后可执行 `python prepare_quant.py --quant nvfp4 --source quantize` 转换 NVFP4。
+使用 `python prepare_quant.py --quant int4 --source download` 下载 G64。
+
+[NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂未发布权重。现阶段先用 `python prepare_base.py --all` 准备完整 BF16 和辅助模型，再用 `python prepare_quant.py --quant nvfp4 --source quantize` 本地转换。成品发布后，只需准备 `--aux` 并执行 `python prepare_quant.py --quant nvfp4 --source download`。
+
+`--source auto` 优先复用已有成品，其次续跑未完成的转换或下载。首次准备 NVFP4 时，默认从内置子目录下载。可用 `MAGI2_NVFP4_URL` 和 `MAGI2_NVFP4_REVISION` 指定其他来源及版本。
 
 ### 旧版 W4A8 ConvRot 的兼容说明
 

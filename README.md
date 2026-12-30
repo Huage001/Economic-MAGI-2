@@ -61,11 +61,13 @@ export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
 python prepare_quant.py --quant int4 --source local
 ```
 
-Point `MAGI2_RR_DIR` at the folder containing the manifest. Download [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) directly with the command below. The repository and subfolder are built in. The downloader pins a revision and checks the checkpoint before installing it. To use a different Hub location, override `MAGI2_INT4_URL`. The public NVIDIA checkpoint is G64 INT4. Use BF16 for local NVFP4 conversion.
+Point `MAGI2_RR_DIR` at the folder containing the manifest. Download [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) directly with the command below. The repository and subfolder are built in. The downloader pins a revision and checks the checkpoint before installing it. To use a different Hub location, override `MAGI2_INT4_URL`.
 
 ```bash
 python prepare_quant.py --quant int4 --source download
 ```
+
+The [NVFP4 folder](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is in place, but the weights have yet to be published. For now, prepare the full BF16 model and use `--quant nvfp4 --source quantize` as shown below. Once the weights are published, run `python prepare_quant.py --quant nvfp4 --source download` after preparing the auxiliary files.
 
 **Local conversion or dynamic INT8** needs the full 79-file set (about 954.15 GiB). Budget additional space for converted files. Run one of the following launch commands after preparing SR in section 3.
 
@@ -76,7 +78,7 @@ bash example.sh --quant nvfp4 --source quantize
 bash example.sh --quant int8
 ```
 
-- `--source auto` is the default. A complete local checkpoint wins. Otherwise the launcher resumes a conversion in progress or downloads INT4-G64. NVFP4 is built locally from BF16 unless you supply your own URL. Use a fresh destination for a different recipe. `--source local` disables conversion and downloads for the quantized model. `MAGI2_SR_SOURCE=local` also makes SR preparation check-only.
+- `--source auto` is the default. The launcher reuses a complete checkpoint or resumes an interrupted conversion or download. For a fresh setup, the launcher downloads the selected INT4-G64 or NVFP4 folder. Use `--source quantize` to start a new local conversion. Override the source with `MAGI2_NVFP4_URL` or select a revision with `MAGI2_NVFP4_REVISION`. Use a fresh destination for a different recipe. `--source local` disables conversion and downloads for the quantized model. `MAGI2_SR_SOURCE=local` also makes SR preparation check-only.
 - `int8` and `w8a8` use the [vLLM dynamic INT8 recipe](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py). Weights are quantized symmetrically per output channel at load time. Activations are dynamically quantized per token. Routers and output heads stay floating point. No calibration set or vLLM runtime is required. `MAGI2_W8A8_CACHE` optionally stores packed weights.
 - Four-bit conversion follows [RedRoman](https://github.com/RedRoman/MAGI-2-INT4). The launcher collects activation maxima on first use or reads `RR_CALIBRATION` (G64) or `MAGI2_NVFP4_CALIB`. G64 smooths each expert channel and fits signed INT4 scales by minimizing the error within each group of 64. G64 W4A4 uses native signed INT4 matrix multiplication on A100. Use `MAGI2_RR_ACT_BITS=16` for the W4A16 control. NVFP4 uses E2M1 values and E4M3 scales per 16 elements. A100 lacks native NVFP4 instructions. `MAGI2_NVFP4_BACKEND=auto` preserves W4A4 rounding and uses a dequantized BF16 matmul for numerical checks. See [INT4](docs/INT4.md) and [NVFP4](docs/NVFP4.md).
 

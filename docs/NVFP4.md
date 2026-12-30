@@ -1,6 +1,6 @@
-# NVFP4 本地量化与启动
+# NVFP4 本地量化、下载与启动
 
-NVFP4 暂无发布成品。首次使用时从 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 采集校准数据并在本地转换，后续直接复用本地成品。请在 `main` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
+[NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂未发布成品。首次使用时从 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 采集校准数据并在本地转换，后续直接复用本地成品。请在 `main` 分支的仓库根目录执行。选择 `--quant nvfp4` 后，MAGI 的 36 层 MoE 路由专家使用 W4A4。其余符合条件的 DiT 大矩阵默认动态 W8A8，Qwen、VAE、LTX 和 Wan 维持各自的精度。`bash example.sh` 与无参数 `bash run.sh` 默认选择 G64 INT4 W4A4。运行 `bash example.sh --quant nvfp4` 可切换到 NVFP4，默认生成 512p、10 秒、12.5 fps 原片，再执行 LTX 两步超分。带参数的 `bash run.sh --quant nvfp4 --prompt ...` 只生成原片。
 
 **A100 使用说明**　SM80 没有原生 NVFP4 指令。`MAGI2_NVFP4_BACKEND=auto` 会回退到保留 W4A4 舍入的参考实现，解量化后做 BF16 矩阵乘。参考实现主要用于小规模验证。A100 的原生四位矩阵乘请选 [G64 INT4 W4A4](INT4.md)。
 
@@ -23,7 +23,9 @@ source env.sh
 bash run.sh --quant nvfp4 --plan
 ```
 
-`MAGI2_NVFP4_DIR` 默认为 `$MAGI2_CKPT_ROOT/nvfp4`。目录已有成品时，启动器直接复用。重新转换或更换配方时请指向新目录。`--source quantize` 指定本地转换，`--source local` 只读取已有成品，`auto` 在默认配置下会续跑未完成的转换。`MAGI2_QUANT_SOURCE` 优先于 `MAGI2_NVFP4_SOURCE`。
+`MAGI2_NVFP4_DIR` 默认为 `$MAGI2_CKPT_ROOT/nvfp4`。目录已有成品时，启动器直接复用。重新转换或更换配方时请指向新目录。`--source quantize` 指定本地转换，`--source local` 只读取已有成品，`--source download` 指定下载。`MAGI2_QUANT_SOURCE` 优先于 `MAGI2_NVFP4_SOURCE`。
+
+默认的 `--source auto` 先复用本地成品，再续跑未完成的转换或下载。首次准备时默认从内置的 NVFP4 子目录下载，与 MXFP4 采用相同流程。成品发布前，首次安装请按下节显式选择本地转换。
 
 ### 从 BF16 启动
 
@@ -54,6 +56,19 @@ CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES" python -m torch.distributed.run --standalo
 ```
 
 直接使用 `torch.distributed.run` 时，进程数需等于设备数。可用 `--prompts` 传入自定义校准 JSON 数组，每项包含 `prompt` 和整数 `seed`，可选 `name`。
+
+### 成品发布后下载
+
+下面的命令适用于 [NVFP4 权重](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 发布后。下载器内置 `hf://Huage001/Economic-MAGI-2/NVFP4`，只需另备辅助文件。下载中断时用相同配置重跑。
+
+```bash
+python prepare_base.py --aux
+python prepare_quant.py --quant nvfp4 --source download
+```
+
+可用 `MAGI2_NVFP4_URL` 或 `--url` 指定其他 Hugging Face 模型目录，用 `MAGI2_NVFP4_REVISION` 或 `--revision` 指定分支、标签或提交。更换来源时使用新的 `MAGI2_NVFP4_DIR`，避免复用原有成品。
+
+在公共仓库发布时，把下列权重与两份索引直接放在 `NVFP4/`，并加入 `SHA256.json`。该清单与 MXFP4 同格式，用文件名映射到 SHA-256 摘要，覆盖两份索引和全部 safetensors（含音频统计）。下载器会检查清单和模型布局。
 
 ### 复用本地成品
 

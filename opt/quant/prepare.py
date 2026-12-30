@@ -17,6 +17,9 @@ from cuda_rr.nvfp4 import MANIFEST, audit, settings
 from magi2_int4.convert import AUDIO, INDEX
 
 HOME = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(HOME))
+from prepare_quant import HUB_MODEL, DOWNLOADS, prepare as prepare_quant, repository as hub_path
+
 FILES = [MANIFEST, AUDIO, INDEX, "dense-*.safetensors", "experts-*.safetensors", "LICENSE", "NOTICE"]
 
 
@@ -99,11 +102,23 @@ def _convert(dest):
 
 
 def prepare(*, for_inference=False):
-    mode = os.getenv("MAGI2_NVFP4_SOURCE","auto")
+    mode = os.getenv("MAGI2_QUANT_SOURCE") or os.getenv("MAGI2_NVFP4_SOURCE") or "auto"
     if mode not in ("auto","local","download","quantize"):
         raise ValueError("MAGI2_NVFP4_SOURCE must be auto, local, download or quantize")
     dest = Path(os.environ["MAGI2_NVFP4_DIR"]).expanduser().resolve()
-    url = os.getenv("MAGI2_NVFP4_URL","").strip()
+    url = os.getenv("MAGI2_NVFP4_URL", "").strip() or DOWNLOADS["nvfp4"]
+    legacy = dest.with_name(f".{dest.name}.download")
+    fetch = mode == "download" or (mode == "auto" and not (dest/".nvfp4-conversion.json").exists())
+    if fetch and not (dest/MANIFEST).is_file():
+        repo, folder, _ = hub_path(url, os.getenv("MAGI2_NVFP4_REVISION") or None)
+        if repo == HUB_MODEL or folder or url.startswith("hf://"):
+            if legacy.exists():
+                raise ValueError("Incomplete NVFP4 download. Restore the original MAGI2_NVFP4_URL to resume")
+            # Resolve and verify the same pinned Hub subdirectory as the main launcher.
+            # Keep the download and conversion locks separate, as in the MXFP4 launcher.
+            prepare_quant("nvfp4", source="download", url=url)
+            if not for_inference:
+                return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     with dest.with_name(f".{dest.name}.prepare.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
@@ -119,10 +134,11 @@ def prepare(*, for_inference=False):
                 print(f"[NVFP4] Reusing {dest}: {report}", flush=True)
         elif mode == "local":
             raise FileNotFoundError(dest/MANIFEST)
-        elif mode == "download" or (mode == "auto" and url and not (dest/".nvfp4-conversion.json").exists()):
+        elif fetch:
+            # Retain the existing layout for standalone checkpoints at a custom repo root.
             report = _download(repository(url), dest)
         else:
-            if dest.with_name(f".{dest.name}.download").exists():
+            if legacy.exists() or (dest.with_name(f".{dest.name}.quant-download") / ".origin.json").exists():
                 raise ValueError("Incomplete NVFP4 download. Restore MAGI2_NVFP4_URL to resume or choose another destination")
             report = _convert(dest)
         if for_inference:

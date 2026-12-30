@@ -20,7 +20,7 @@ class Preparation(unittest.TestCase):
         (self.root/"base").mkdir()
         (self.root/"base"/prep.INDEX).write_text("{}")
         env = patch.dict(os.environ, dict(MAGI2_CKPT_ROOT=str(self.root), MAGI2_NVFP4_DIR=str(self.dest),
-                                          MAGI2_DEVICES="0,2,4,6"), clear=True)
+                                          MAGI2_DEVICES="0,2,4,6", MAGI2_NVFP4_SOURCE="quantize"), clear=True)
         env.start()
         self.addCleanup(env.stop)
         def audit(path):
@@ -74,6 +74,7 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(launch.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], ids)
 
     def test_download_resume_is_pinned_and_checks_before_publish(self):
+        os.environ["MAGI2_NVFP4_SOURCE"] = "auto"
         os.environ["MAGI2_NVFP4_URL"]="https://huggingface.co/example/magi/tree/main"
         hub = SimpleNamespace(HfApi=Mock(),snapshot_download=Mock())
         hub.HfApi.return_value.model_info.return_value.sha="a"*40
@@ -116,13 +117,23 @@ class Preparation(unittest.TestCase):
                 prep.prepare()
             launch.assert_not_called()
 
+    def test_builtin_download_and_folder_override(self):
+        for url in ("", "hf://owner/model/NVFP4", "https://huggingface.co/owner/model/tree/main/NVFP4"):
+            with self.subTest(url=url), patch.dict(os.environ, MAGI2_NVFP4_SOURCE="download", MAGI2_NVFP4_URL=url), \
+                    patch.object(prep, "prepare_quant", return_value=self.dest) as download, \
+                    patch.object(prep, "_convert") as convert:
+                prep.prepare()
+                download.assert_called_once_with("nvfp4", source="download",
+                                                 url=url or "hf://Huage001/Economic-MAGI-2/NVFP4")
+                convert.assert_not_called()
+
     def test_bad_input_does_not_launch_a_different_job(self):
         with patch.object(prep.subprocess,"run") as launch:
-            for mode, exc in (("local",FileNotFoundError),("download",ValueError),("unknown",ValueError)):
+            for mode, exc in (("local",FileNotFoundError),("unknown",ValueError)):
                 os.environ["MAGI2_NVFP4_SOURCE"]=mode
                 with self.assertRaises(exc):
                     prep.prepare()
-            os.environ.update(MAGI2_NVFP4_SOURCE="auto", MAGI2_DEVICES="0,0")
+            os.environ.update(MAGI2_NVFP4_SOURCE="quantize", MAGI2_DEVICES="0,0")
             with self.assertRaisesRegex(ValueError,"distinct"):
                 prep.prepare()
             launch.assert_not_called()
