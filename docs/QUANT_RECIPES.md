@@ -1,4 +1,4 @@
-# Preparing quantized MAGI-2 weights
+# Original BF16 inference and MAGI-2 quantization
 
 **English** · [中文](QUANT_RECIPES_zh.md)
 
@@ -9,7 +9,16 @@ All three branches use `prepare_quant.py`. Run `source env.sh` from the reposito
 | main, Ascend910B | `int4` | `MAGI2_RR_DIR`, `$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64), about 265.01 GiB |
 | Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`, `$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4), about 264.31 GiB |
 | main | `nvfp4` | `MAGI2_NVFP4_DIR`, `$MAGI2_CKPT_ROOT/nvfp4` | The [NVFP4 directory](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is ready. Until the weights are published, calibrate and convert [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) locally. |
+| All three | `bf16` | `MAGI2_BF16_DIR`, `$MAGI2_CKPT_ROOT/base` | Load the original BF16 weights directly and retain FP32 routing. |
 | All three | `w8a8` or `int8` | `MAGI2_BF16_DIR`, `$MAGI2_CKPT_ROOT/base` | Quantize the original BF16 weights at load time. |
+
+## Run the original BF16 model
+
+All three branches accept `--quant bf16`. Each example keeps its existing default precision. Run `python prepare_base.py --all`, then use `bash example.sh --quant bf16` for the full pipeline or `bash run.sh --quant bf16 --prompt "A fox in snow."` for the base video alone. The command `python prepare_quant.py --quant bf16` skips downloads, calibration, conversion, and packing. For BF16, omit `--source` or use `auto` or `local`.
+
+MAGI uses the original BF16 weights for dense projections and MoE experts and keeps routing in FP32. Qwen defaults to pipeline parallelism (`pp_bf16`) on 4 or 8 devices and streaming (`stream`) on 1 or 2. Each SR backend keeps its own precision. The LTX DiT still uses INT8.
+
+The base model takes about 898.81 GiB on disk, or 954.15 GiB with the auxiliary files. By default, expert weights stay in host memory and stream to the devices one head at a time. Allow substantial host RAM and I/O bandwidth. Benchmarks for quantized modes do not establish performance for full BF16 inference.
 
 ## Downloading or reusing a local checkpoint
 

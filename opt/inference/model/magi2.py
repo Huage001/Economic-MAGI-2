@@ -36,7 +36,7 @@ from inference.model.hybrid_attention import AttentionPlan, sparse_attention
 from inference.model.teacache import TeaCache
 from inference.model.w8a8_dense import dense_forward, dense_forward_q, quantize_rows
 from inference.model.mxfp4_moe import mxfp4_run_chunk
-from inference.model.moe_route import dispatch, dispatch_quant, combine
+from inference.model.moe_route import dispatch, dispatch_quant, combine, group_slices
 from inference.model.w8a8_moe import stage_head, w8a8_ffn, w8a8_ffn_quantized
 from inference.model.expert_pool import ExpertPool
 from inference.model import ascend_fusions as af
@@ -290,6 +290,43 @@ class MLP(nn.Module):
         return self.down_proj(af.swiglu7_bf16(self.gate_up_proj(x, ctx.sizes)), ctx.sizes)
 
 
+def _grouped_bf16_ffn(inputs, counts, gate_up, down):
+    import torch_npu
+
+    limit = max(1, int(os.getenv("MAGI2_GMM_MAX_GROUPS", "256")))
+    if counts.numel() > limit:
+        outputs = torch.empty_like(inputs)
+        for experts, rows in group_slices(counts, inputs.size(0), limit=limit):
+            outputs[rows] = _grouped_bf16_ffn(inputs[rows], counts[experts], gate_up[experts], down[experts])
+        return outputs
+
+    # Cumulative ends retain a slot for each empty expert.
+    ends = counts.cumsum(0).to(inputs.device)
+
+    def project(rows, weights):
+        return torch_npu.npu_grouped_matmul(
+            [rows], [weights.transpose(1, 2)], group_list=ends, split_item=3, group_type=0
+        )[0]
+
+    hidden = af.swiglu7_bf16(project(inputs, gate_up))
+    return project(hidden, down)
+
+
+def _bf16_ffn(inputs, counts, gate_up, down, *, grouped):
+    """Run the unquantized expert projections on expert-sorted rows."""
+    if grouped and inputs.device.type == "npu" and inputs.numel():
+        return _grouped_bf16_ffn(inputs, counts, gate_up, down)
+    outputs = torch.empty_like(inputs)
+    start = 0
+    for expert, size in enumerate(counts.tolist()):
+        if size:
+            rows = slice(start, start + size)
+            hidden = af.swiglu7_bf16(F.linear(inputs[rows], gate_up[expert]))
+            outputs[rows] = F.linear(hidden, down[expert])
+            start += size
+    return outputs
+
+
 class MultiHeadMoE(nn.Module):
     """Routed experts: the input [rows, hidden] is split into ``num_heads`` heads of ``d_head`` features; each head
     picks ``top_k`` of its own ``num_experts`` experts by a sigmoid router (an expert bias steers the choice, not the
@@ -328,7 +365,10 @@ class MultiHeadMoE(nn.Module):
         if gate_t is None or gate_t.device != x.device:
             gate_t = self.router.weight[rows].view(lH, E, self.d_head).float().transpose(1, 2).contiguous()
             self._router_gate_t = gate_t
-        if x.device.type == "npu" and x.dtype == torch.bfloat16 and os.getenv("MAGI2_FAST_ROUTE", "1") == "1":
+        # Original-weight inference keeps the router projection and scores in FP32.
+        if (x.device.type == "npu" and x.dtype == torch.bfloat16
+                and os.getenv("MAGI2_QUANT", "").strip().lower() != "bf16"
+                and os.getenv("MAGI2_FAST_ROUTE", "1") == "1"):
             gate_bf = getattr(self, "_router_gate_bf16_t", None)
             if gate_bf is None or gate_bf.device != x.device:
                 gate_bf = gate_t.to(torch.bfloat16).contiguous()
@@ -364,20 +404,30 @@ class MultiHeadMoE(nn.Module):
             )
         return out
 
-    def _run_w8a8_head(self, x, probs, ids, h, pool):
+    def _run_base_head(self, x, probs, ids, h, pool):
         span = slice(h * self.num_experts, (h + 1) * self.num_experts)
-        gate_up, down = pool.take(self, h) if pool else stage_head(self, span, x.device)
+        quantized = self.W_gate_up.dtype == torch.int8
+        if quantized:
+            gate_up, down = pool.take(self, h) if pool else stage_head(self, span, x.device)
+        else:
+            # Stage one BF16 head once for all token chunks. No INT8 scales or prefetch.
+            gate_up = self.W_gate_up[span].to(x.device)
+            down = self.W_down[span].to(x.device)
         out = torch.empty_like(x)
         fused = (
-            x.device.type == "npu"
+            quantized
+            and x.device.type == "npu"
             and os.getenv("MAGI2_MOE_FUSED_QUANT", "1") == "1"
             and os.getenv("MAGI2_MOE_ROUTE", "auto") in ("auto", "init")
         )
         grouped = os.getenv("MAGI2_ASCEND_GMM", "1") == "1"
         n_tok = x.shape[0]
         chunk = self.chunk or n_tok
-        if not self.chunk and n_tok > 60000:
-            chunk = math.ceil(n_tok / math.ceil(n_tok / 40960))
+        if not self.chunk:
+            if not quantized:
+                chunk = min(n_tok, 24576)
+            elif n_tok > 60000:
+                chunk = math.ceil(n_tok / math.ceil(n_tok / 40960))
         for start in range(0, n_tok, max(1, chunk)):
             part = slice(start, start + chunk)
             if fused:
@@ -387,9 +437,12 @@ class MultiHeadMoE(nn.Module):
                 )
             else:
                 inputs, counts, inverse = dispatch(x[part], ids[part], self.num_experts)
-                routed = w8a8_ffn(inputs, counts, gate_up, down, af.swiglu7_bf16, grouped=grouped)
+                if quantized:
+                    routed = w8a8_ffn(inputs, counts, gate_up, down, af.swiglu7_bf16, grouped=grouped)
+                else:
+                    routed = _bf16_ffn(inputs, counts, gate_up, down, grouped=grouped)
             out[part] = combine(routed, probs[part], inverse)
-        if pool:
+        if quantized and pool:
             pool.release(self, h)
         return out
 
@@ -409,7 +462,7 @@ class MultiHeadMoE(nn.Module):
                 ids = ids.cpu().long()
             result = [None] * self.local_heads
             for h in order:
-                result[h] = self._run_w8a8_head(heads[:, h].contiguous(), probs[h], ids[h], h, pool)
+                result[h] = self._run_base_head(heads[:, h].contiguous(), probs[h], ids[h], h, pool)
             return torch.stack(result, dim=1)
         return torch.stack([
             self._run_head(heads[:, h].contiguous(), probs[h], ids[h], h)

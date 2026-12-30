@@ -4,7 +4,8 @@ export MAGI2_QUANT="${MAGI2_QUANT:-mxfp4}"
 case "$MAGI2_QUANT" in
     mxfp4) export MAGI2_RUST_MXFP4="${MAGI2_RUST_MXFP4:-1}" ;;
     w8a8|int8) export MAGI2_QUANT=w8a8 MAGI2_RUST_MXFP4=0 ;;
-    *) echo "Choose MAGI2_QUANT=mxfp4 or int8 (w8a8)." >&2; return 64 ;;
+    bf16) export MAGI2_RUST_MXFP4=0 MAGI2_FAST_ROUTE=0 ;;
+    *) echo "Choose MAGI2_QUANT=bf16, mxfp4 or int8 (w8a8)." >&2; return 64 ;;
 esac
 export MAGI2_PARTIAL_LAYERS=off
 export MAGI2_EXPERT_RESIDENT_LAYOUT="${MAGI2_EXPERT_RESIDENT_LAYOUT:-interleave}"
@@ -54,6 +55,7 @@ export MAGI2_PARALLEL_VAE="${MAGI2_PARALLEL_VAE:-1}"
 export MAGI2_VAE_720P_STEP="${MAGI2_VAE_720P_STEP:-2}"
 export MAGI2_FFMPEG_PRESET="${MAGI2_FFMPEG_PRESET:-fast}"
 export MAGI2_WARMUP="${MAGI2_WARMUP:-0}"
+if [[ "$MAGI2_QUANT" == bf16 ]]; then source opt/bf16_env.sh; fi
 if [[ "$MAGI2_RUST_MXFP4" == 1 ]]; then
     # Rust issues ACL work directly on torch's stream.
     export TASK_QUEUE_ENABLE=0

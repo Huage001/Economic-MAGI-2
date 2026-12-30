@@ -13,14 +13,14 @@ source env.sh
 # If you have or plan to download a four-bit checkpoint, get only Qwen, EAR VAE, Turbo VAE, and Wan 2.2 VAE.
 python prepare_base.py --aux
 
-# Start from BF16 for dynamic INT8, calibration data collection, or local four-bit conversion.
+# Run BF16 directly, use dynamic INT8, collect calibration data, or convert to four bits locally.
 python prepare_base.py --all
 ```
 
 | Option | Files | Estimated size |
 | --- | --- | ---: |
 | `--aux` | The 32 auxiliary files in the [original manifest](../manifest.json). The four-bit checkpoint directory must include `audio_latent_stats.safetensors`. | 55.34 GiB |
-| `--all` | The auxiliary files above plus 47 BF16 files, including 41 DiT shards. | 954.15 GiB |
+| `--all` | The auxiliary files above plus 47 original BF16 files (about 898.81 GiB, including 41 DiT shards). | 954.15 GiB |
 
 - Downloads require `huggingface_hub`. If authentication is required, set `HF_TOKEN` to a read-only token or use the login saved under the appropriate `HF_HOME`. Only the download command enables network access. Inference stays offline.
 - The default destination is `$MAGI2_ASSETS/ckpt`. To change it, set `MAGI2_CKPT_ROOT` before sourcing `env.sh`. The downloader also honors `MAGI2_BF16_DIR` and `WAN22_VAE`. If a local check expects the default layout, create a symlink at the standard path pointing to the existing directory or file.
@@ -50,11 +50,20 @@ The [original manifest](../manifest.json) lists repositories, revisions, filenam
 
 | Directory | Model and purpose |
 | --- | --- |
-| `base/` | The original [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) BF16 index, 41 shards, configuration, and `audio_latent_stats.safetensors`. Required for INT8 quantization at startup and the first conversion to MXFP4. |
+| `base/` | The original [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) BF16 index, 41 shards, configuration, and `audio_latent_stats.safetensors`. Required for BF16 inference, INT8 quantization at startup, and the first conversion to MXFP4. |
 | `text_encoder/` | [Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B) weights, tokenizer, templates, and preprocessors. |
 | `ear_vae/` | `pretrained_weight/ear_vae_44k.pyt` from [EAR VAE](https://huggingface.co/earlab/EAR_VAE). |
 | `turbo_vae/` | Configuration and model files for [MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED). |
 | `vae/` | `Wan2.2_VAE.pth` from [Wan 2.2](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B). Required for resident SR or when using the Wan decoder. |
+
+**Original BF16 inference** reads the same files as W8A8. By default, all 41 DiT shards, the index, and the audio statistics belong in `$MAGI2_CKPT_ROOT/base`. Run `python prepare_base.py --all` to download the base and auxiliary models. You can reuse a complete local copy. The `--aux` option alone fetches only the auxiliary models. The command `python prepare_quant.py --quant bf16` skips downloading and packing weights.
+
+The commands below check file sizes offline and start a BF16 service for base video only. The 954.15 GiB estimate covers disk space. Inference also requires substantial host RAM and I/O bandwidth to store and stream nonresident experts one head at a time.
+
+```bash
+python prepare_base.py --all --check
+MAGI2_QUANT=bf16 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
+```
 
 For **INT8**, set `MAGI2_QUANT=int8` or use `w8a8`. At startup, the service partitions the BF16 experts across the active NPUs and quantizes them. Each rank handles only its local heads. No external INT8 checkpoint or calibration data is required. The original model and auxiliary files take about 954 GiB. The host needs about 435 GiB of memory for the INT8 experts plus additional workspace. By default, the service prepares the weights in memory. To reuse them on subsequent launches, set `MAGI2_W8A8_CACHE=/path/to/cache`. Each complete cache takes about 435 GiB of extra disk space. Changes to input file attributes or device partitioning create new cache entries.
 

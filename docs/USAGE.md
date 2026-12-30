@@ -22,11 +22,27 @@ bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 
 By default, the example keeps LTX resident on 1, 2, 4, or 8 devices. Wan runs in separate stages by default. Set `MAGI2_RESIDENT_SR=0` to force separate stages. The launcher looks for quantized weights in the local directory first. If the default 4-bit model is missing, it downloads the files this branch needs from `hf://Huage001/Economic-MAGI-2/MXFP4`. If you already have all the weights, run `MAGI2_SR_SOURCE=local bash example.sh --source local` to work offline.
 
-For dynamic INT8 or local 4-bit quantization, first run `python prepare_base.py --all` to prepare the original BF16 model and auxiliary models. Use `--quant w8a8` for dynamic INT8 or `--source quantize` for 4-bit conversion. See the [quantization recipes](QUANT_RECIPES.md) and [super-resolution assets](SR_ASSETS.md).
+For BF16 inference, dynamic INT8, or local 4-bit quantization, first run `python prepare_base.py --all` to prepare the original BF16 model and auxiliary models. Use `--quant w8a8` for dynamic INT8 or `--source quantize` for 4-bit conversion. See the [quantization recipes](QUANT_RECIPES.md) and [super-resolution assets](SR_ASSETS.md).
 
 With arguments, `bash run.sh` uses the base video generation entry point, as in `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`. If the resident service is already running, submit requests with `generate.py`. The client generates only the base video by default. Add `--sr` to enable LTX, or use `--export-latent` to also save the Wan latent for [standalone post-processing](../sr/COLD.md).
 
+### Use the original BF16 weights
+
+Once you have the full checkpoint, choose one command below and run it on idle devices. `--quant bf16` selects the precision for MAGI. The LTX super-resolution DiT still uses INT8.
+
+```bash
+# Run the full example with LTX super-resolution by default
+bash example.sh --quant bf16
+
+# Generate only the MAGI base video
+bash run.sh --quant bf16 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10
+```
+
+In BF16 mode, MAGI keeps expert weights in host memory by default and streams them to the devices one head at a time. This requires substantial host RAM and transfer bandwidth. If MAGI and the SR model cannot fit in device memory together, use `MAGI2_RESIDENT_SR=0 bash example.sh --quant bf16` to run them in separate stages.
+
 ## Use the resident service
+
+Start a BF16 service with `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh start`. To switch a running service, use `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh restart`. Once `/health` reports `bf16` in the `quant` field, run `python generate.py --quant bf16 --prompt "A fox in snow."`. The client checks the loaded precision and skips the generation request if it differs.
 
 Run `source env.sh`. The client reads `world_size` from `/health` and sends post-processing to the same group of processes. Each checkout manages one service. By default, the service writes logs to `logs/magi2_api.log` and saves jobs in `output/api_videos/<job_id>/`. The client and service must both have access to the same job directory and local socket.
 
@@ -35,13 +51,13 @@ Run `source env.sh`. The client reads `world_size` from `/health` and sends post
 ```bash
 export MAGI2_DEVICES=0,1,2,3       # Also accepts "0", "0,1", or "0,1,2,3,4,5,6,7"
 export MAGI2_API_PORT=8088
-export MAGI2_QUANT=mxfp4           # Or int8
+export MAGI2_QUANT=mxfp4           # Alternatives include int8 and bf16
 export MAGI2_RESIDENT_SR=1          # Set to 0 if you only need the base video
 bash opt/serve_magi2.sh start
 curl -fsS "http://127.0.0.1:$MAGI2_API_PORT/health"
 ```
 
-The `start` command prepares the quantized weights and starts the service in the background. Use `logs` to monitor progress and `status` to check service status. Both `stop` and `restart` check for queued or running jobs. Restart the service after changing the device count or quantization mode. The `generate.py --quant` option only checks the currently loaded model. To run the base model once, make sure the selected devices are idle and run the following command.
+The `start` command prepares the weights for the selected precision and starts the service in the background. Use `logs` to monitor progress and `status` to check service status. Both `stop` and `restart` check for queued or running jobs. Restart the service after changing the device count or precision. To run the base model once, make sure the selected devices are idle and run the following command.
 
 ```bash
 MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
@@ -49,6 +65,8 @@ MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
 ```
 
 `run.sh --plan` only reads the arguments. Use `--check` to verify existing models and runtime dependencies. Normal runs support `--prompt-file`, `--image`, `--reference-groups`, and `--samples`. See `bash run.sh --help` for details. The service and one-off inference runs share the same [Ascend950 settings](../opt/a5_env.sh).
+
+The table shows the default MXFP4 configuration. In BF16 mode, Qwen defaults to `stream` on 1 or 2 devices and `pp_bf16` on 4 or 8. The Rust chunk size limits apply only to MXFP4.
 
 | Devices | Qwen pipeline parallelism | Heads per MoE layer per device | Rust chunk size limit | Resident LTX |
 | ---: | ---: | ---: | ---: | ---: |

@@ -12,7 +12,10 @@ GIB = 1 << 30
 class W8A8Residency:
     """ExpertPool is initialized after the LTX warmup and owns all host weights."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, engine="w8a8"):
+        self.engine = engine
+        if engine == "bf16" and model._expert_pool is not False:
+            raise RuntimeError("BF16 experts must stream directly from host memory")
         self.model = model
         self.parked = []
         self.modules = {
@@ -44,7 +47,7 @@ class W8A8Residency:
         pool = self.model._expert_pool
         self._measure_head(pool)
         resident = len(pool.resident) if pool else 0
-        return dict(engine="w8a8", resident_heads=resident, streamed_heads=self.count - resident,
+        return dict(engine=self.engine, resident_heads=resident, streamed_heads=self.count - resident,
                     resident_gib=round(resident * self.head_gib, 3), parked_heads=len(self.parked))
 
     @torch.inference_mode()

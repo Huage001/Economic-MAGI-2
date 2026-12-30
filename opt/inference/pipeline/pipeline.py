@@ -240,6 +240,17 @@ def denoise(
 # ---------------------------------------------------------------------------
 
 
+def _text_mode(quant: str, device: torch.device) -> str:
+    mode = os.getenv("MAGI2_TEXT_MODE", "").strip().lower()
+    if mode and not (quant == "bf16" and mode == "pp_w8a8"):
+        return mode
+    if device.type != "npu":
+        return "cpu"
+    if quant == "bf16":
+        return "pp_bf16" if parallel.world_size() in (4, 8) else "stream"
+    return "pp_w8a8" if parallel.world_size() in (1, 2, 4, 8) else "stream"
+
+
 class Magi2Pipeline:
     def __init__(self, config: Magi2Config, device: torch.device, *, calibration: bool = False) -> None:
         self.calibration = calibration
@@ -255,30 +266,24 @@ class Magi2Pipeline:
             print_rank_0("[magi2] kernel and collective warmup complete")
         print_rank_0("[magi2] loading the transformer")
         self.quant = canonical_quant(os.getenv("MAGI2_QUANT", "mxfp4"))
-        if self.quant == "w8a8":
-            root = Path(os.getenv("MAGI2_BF16_DIR", ec.model_path)).resolve(strict=True)
+        if self.quant in ("bf16", "w8a8"):
+            root = Path(os.getenv("MAGI2_BF16_DIR") or ec.model_path).expanduser().resolve(strict=True)
         else:
             ckpt_root = Path(os.getenv("MAGI2_CKPT_ROOT", Path(__file__).resolve().parents[3] / "ckpt"))
             root = Path(os.getenv("MAGI2_MXFP4_DIR", ckpt_root / "mxfp4")).resolve(strict=True)
         ec.model_path = str(root)
         stats = root / "audio_latent_stats.safetensors"
         if not stats.is_file() and self.quant == "mxfp4" and os.getenv("MAGI2_BF16_DIR"):
-            stats = Path(os.environ["MAGI2_BF16_DIR"]) / "audio_latent_stats.safetensors"
+            stats = Path(os.environ["MAGI2_BF16_DIR"]).expanduser() / "audio_latent_stats.safetensors"
         if stats.is_file():
             ec.audio_latent_stats_path = str(stats)
-        if os.getenv("MAGI2_TEXT_MODE", "").strip().lower() == "stream":
+        text_mode = _text_mode(self.quant, device)
+        if text_mode == "stream":
             ec.offload_text_encoder = True
         self.model = load_model(config.arch_config, ec.model_path, device)
         print_mem_info_rank_0("[magi2] after DiT load")
         self.last_timings: dict = {}
 
-        # Select Text Encoder mode: use a resident encoder on 1, 2, 4 or 8 NPUs unless streaming is selected.
-        default_text_mode = (
-            "pp_w8a8"
-            if (device.type == "npu" and parallel.world_size() in (1, 2, 4, 8))
-            else ("stream" if device.type == "npu" else "cpu")
-        )
-        text_mode = os.getenv("MAGI2_TEXT_MODE", default_text_mode).strip().lower()
         self.pp_text_encoder = None
         self.text_encoder = None
         if text_mode in ("pp_w8a8", "pp_bf16") and device.type == "npu":
@@ -308,7 +313,9 @@ class Magi2Pipeline:
                 self.vae = None
                 if self.pp_text_encoder is None:
                     print_rank_0("[magi2] loading the text encoder on the host")
-                    self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=ec.offload_text_encoder)
+                    self.text_encoder = JointTextEncoder(
+                        ec.txt_model_path, device, offload=ec.offload_text_encoder, mode=text_mode
+                    )
                 enc_desc = (
                     f"{text_mode} (PP{parallel.world_size()})"
                     if self.pp_text_encoder is not None

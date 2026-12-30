@@ -30,7 +30,8 @@ def main():
         geo = geometry(args.resolution, args.seconds, args.fps)
         tokens = math.prod(geo["wan"][2:])
         print(json.dumps(dict(quant=quant, devices=ranks, world_size=len(ranks),
-                              rust=env.get("MAGI2_RUST_MXFP4", "1") == "1",
+                              rust=quant == "mxfp4" and env.get("MAGI2_RUST_MXFP4", "1") == "1",
+                              text_mode=env.get("MAGI2_TEXT_MODE"),
                               chunk=int(env["MAGI2_RUST_MXFP4_CHUNK"]) if quant == "mxfp4" else None,
                               load_reserve_gib=float(env["MAGI2_RUST_LOAD_RESERVE_GIB"]) if quant == "mxfp4" else float(env["MAGI2_HBM_RESERVE_GIB"]),
                               resolution=geo["size"], fps=args.fps, frames=geo["frames"],

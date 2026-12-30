@@ -179,14 +179,15 @@ def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
 
     Returns a zero-argument ``finish()`` callable yielding ``(k_global, v_global)``.
     Default keeps BF16 (exact, zero quantization error, faster on 448x256/896x512).
-    Set ``MAGI2_KV_COMM_INT8=1`` to use aligned 2-collective INT8+scale transfer on long clips.
+    Quantized models can opt into INT8+scale transfer with ``MAGI2_KV_COMM_INT8=1``.
     """
     if k.ndim != 3 or k.shape != v.shape or k.dtype != v.dtype or k.device != v.device:
         raise ValueError("Expected matching K,V [rows, KV heads, head dim]")
     ws = world_size()
     if ws == 1:
         return lambda: (k, v)
-    if k.device.type == "npu" and os.getenv("MAGI2_KV_COMM_INT8", "0") == "1":
+    if (k.device.type == "npu" and os.getenv("MAGI2_KV_COMM_INT8", "0") == "1"
+            and os.getenv("MAGI2_QUANT", "").strip().lower() != "bf16"):
         import torch_npu
 
         rows, g, d = k.shape

@@ -42,7 +42,7 @@ class Prepare(unittest.TestCase):
         self.ckpt = self.assets / "ckpt"
         self.enterContext(patch.dict(os.environ, {"MAGI2_ASSETS": str(self.assets)}, clear=True))
         self.enterContext(redirect_stdout(io.StringIO()))
-        self.enterContext(patch.object(prep, "supported", return_value=(*prep.FORMATS, "int8", "w8a8")))
+        self.enterContext(patch.object(prep, "supported", return_value=(*prep.FORMATS, "int8", "w8a8", "bf16")))
 
     def test_local_precedes_download_even_on_read_only_installs(self):
         for quant, (var, _, filename, _) in prep.FORMATS.items():
@@ -55,6 +55,17 @@ class Prepare(unittest.TestCase):
                 get.assert_not_called()
                 make.assert_not_called()
             self.assertFalse(dest.with_name(f".{quant}.quant.lock").exists())
+
+    def test_bf16_never_packs_or_downloads_a_quantized_checkpoint(self):
+        with patch.object(prep, "download") as get, patch.object(prep, "convert") as make:
+            for mode in (None, "auto", "local"):
+                prep.prepare("bf16", source=mode)
+            for invalid in (dict(source="quantize"), dict(source="download"), dict(url="org/model")):
+                with self.assertRaisesRegex(ValueError, "prepare_base"):
+                    prep.prepare("bf16", **invalid)
+            get.assert_not_called()
+            make.assert_not_called()
+        self.assertFalse(self.ckpt.exists())
 
     def test_int8_remains_load_time_only(self):
         with patch.object(prep, "download") as get, patch.object(prep, "convert") as make:

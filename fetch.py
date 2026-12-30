@@ -74,16 +74,16 @@ def check_assets(root, bf16, mx=None):
 
 def check_env():
     root = Path(os.getenv("MAGI2_CKPT_ROOT", HOME / "ckpt"))
-    bf16 = Path(os.getenv("MAGI2_BF16_DIR", root / "base"))
+    bf16 = Path(os.getenv("MAGI2_BF16_DIR") or root / "base").expanduser()
     quant = os.getenv("MAGI2_QUANT", "mxfp4")
-    if quant in ("int8", "w8a8"):
+    if quant in ("int8", "w8a8", "bf16"):
         check_assets(root, bf16)
     elif quant == "mxfp4":
         mx = Path(os.getenv("MAGI2_MXFP4_DIR", root / "mxfp4"))
         check_mx(mx)
         check_assets(root, bf16, mx)
     else:
-        raise ValueError("Expected MAGI2_QUANT=mxfp4 or int8 (w8a8)")
+        raise ValueError("Expected MAGI2_QUANT=bf16, mxfp4 or int8 (w8a8)")
 
 
 if __name__ == "__main__":

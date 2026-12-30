@@ -36,9 +36,9 @@ class StartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Wrong-sized"):
             check_safetensors(path)
 
-    def test_prepacked_and_int8_do_not_convert(self):
+    def test_prepacked_and_original_weights_do_not_convert(self):
         with patch.object(prep, "convert") as convert, patch.object(prep, "prepare_quant") as download:
-            for mode in ("w8a8", "int8"):
+            for mode in ("bf16", "w8a8", "int8"):
                 with patch.dict(os.environ, MAGI2_QUANT=mode):
                     prep.prepare()
             with patch.dict(os.environ, MAGI2_MXFP4_SOURCE="local"):
@@ -96,7 +96,7 @@ class StartupTests(unittest.TestCase):
             convert.assert_not_called()
 
     def test_all_rank_counts_and_invalid_devices(self):
-        for mode in ("int8", "w8a8", "mxfp4"):
+        for mode in ("int8", "w8a8", "mxfp4", "bf16"):
             for n in (1, 2, 4, 8):
                 devices = ",".join(str(i) for i in range(n))
                 result = subprocess.run(["bash", "run.sh", "--quant", mode, "--plan"], check=True,
@@ -105,6 +105,8 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(plan["world_size"], n)
                 self.assertEqual(plan["quant"], "w8a8" if mode == "int8" else mode)
                 self.assertEqual(plan["rust"], mode == "mxfp4")
+                if mode == "bf16":
+                    self.assertEqual(plan["text_mode"], "stream" if n < 4 else "pp_bf16")
         for devices in ("0,1,2", "4,4", "8", "0,"):
             proc = subprocess.run(["bash", "run.sh", "--plan"], env=dict(os.environ, MAGI2_DEVICES=devices),
                                   capture_output=True)

@@ -120,7 +120,9 @@ def _stream_linears(module: torch.nn.Module, device: torch.device) -> None:
 class JointTextEncoder:
     """Qwen3.5 features of the prompt. The CPU owns the model, including its vision tower and recurrent states."""
 
-    def __init__(self, model_path: str, device: torch.device | str, offload: bool = True) -> None:
+    def __init__(
+        self, model_path: str, device: torch.device | str, offload: bool = True, *, mode: str | None = None
+    ) -> None:
         import transformers
         from transformers import AutoProcessor, Qwen3_5Model
 
@@ -131,7 +133,8 @@ class JointTextEncoder:
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
         target = torch.device(device)
-        mode = os.getenv("MAGI2_TEXT_MODE", "stream" if target.type == "npu" else "cpu")
+        if mode is None:
+            mode = os.getenv("MAGI2_TEXT_MODE", "stream" if target.type == "npu" else "cpu")
         if mode not in ("stream", "cpu"):
             raise ValueError("MAGI2_TEXT_MODE must be 'stream' or 'cpu'")
         # Never put the full encoder on rank 0 alongside the DiT, even if a custom config disables offload.

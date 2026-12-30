@@ -13,14 +13,14 @@ source env.sh
 # 已有或计划下载四位成品，只补充 Qwen、EAR VAE、Turbo VAE 和 Wan 2.2 VAE
 python prepare_base.py --aux
 
-# 或者从 BF16 启动动态 INT8、采集校准数据或自行转换四位模型
+# 直接运行 BF16、启用动态 INT8、采集校准数据或自行转换四位模型
 python prepare_base.py --all
 ```
 
 | 范围 | 内容 | 预计容量 |
 | --- | --- | ---: |
 | `--aux` | [原始清单](../manifest.json) 中的 32 份辅助文件。四位成品目录需自带 `audio_latent_stats.safetensors`。 | 55.34 GiB |
-| `--all` | 上述辅助文件及 BF16 的 47 份文件，含 41 个 DiT 分片。 | 954.15 GiB |
+| `--all` | 上述辅助文件及 47 份原始 BF16 文件（约 898.81 GiB，含 41 个 DiT 分片）。 | 954.15 GiB |
 
 - 下载依赖 `huggingface_hub`。如需鉴权，在环境中提供只读 `HF_TOKEN` 或使用对应 `HF_HOME` 下的登录状态。下载命令单独启用联网，推理仍离线。
 - 默认写入 `$MAGI2_ASSETS/ckpt`。可在加载 `env.sh` 前设置 `MAGI2_CKPT_ROOT`。下载器尊重 `MAGI2_BF16_DIR` 和 `WAN22_VAE`，若本地检查工具只识别默认布局，请将标准路径软链接到对应的现有目录或文件。
@@ -50,11 +50,20 @@ source env.sh
 
 | 目录 | 模型与用途 |
 | --- | --- |
-| `base/` | [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) 原始 BF16 的索引、41 个分片、配置和 `audio_latent_stats.safetensors`。启动量化 INT8 和首次转换 MXFP4 时需要。 |
+| `base/` | [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) 原始 BF16 的索引、41 个分片、配置和 `audio_latent_stats.safetensors`。直接运行 BF16、启动时量化为 INT8 或首次转换 MXFP4 时需要。 |
 | `text_encoder/` | [Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B) 权重、分词器、模板和预处理器。 |
 | `ear_vae/` | [EAR VAE](https://huggingface.co/earlab/EAR_VAE) 的 `pretrained_weight/ear_vae_44k.pyt`。 |
 | `turbo_vae/` | [MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) 的配置和模型。 |
 | `vae/` | [Wan 2.2](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) 的 `Wan2.2_VAE.pth`，常驻超分和选择 Wan 解码器时需要。 |
+
+**原始 BF16 推理**与 W8A8 读取同一套文件。默认将完整的 41 个 DiT 分片、索引和音频统计放在 `$MAGI2_CKPT_ROOT/base`。用 `python prepare_base.py --all` 下载基础权重和辅助模型。已有完整文件时可直接复用，`--aux` 单独使用只会准备辅助模型。`python prepare_quant.py --quant bf16` 不会另行下载或打包权重。
+
+以下命令先离线核对大小，再启动只生成原片的 BF16 服务。约 954.15 GiB 是磁盘占用。推理还需要大量主机内存和 I/O 带宽，以便存放专家权重并按头传输到设备。
+
+```bash
+python prepare_base.py --all --check
+MAGI2_QUANT=bf16 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
+```
 
 **INT8** 使用 `MAGI2_QUANT=int8` 或 `w8a8`。启动时按当前卡数切分 BF16 专家并量化，每个 rank 只处理本地头。无需准备外部 INT8 权重或校准数据。原始模型和辅助文件约 954 GiB，主机需能容纳约 435 GiB 的 INT8 专家以及额外工作区。默认在内存中准备。若希望后续启动复用，可指定 `MAGI2_W8A8_CACHE=/path/to/cache`，单套缓存额外占用约 435 GiB，输入文件属性或分卡变化会产生新缓存条目。
 

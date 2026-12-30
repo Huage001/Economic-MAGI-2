@@ -57,7 +57,7 @@ def load_service(root, ws=8):
     cls.synthetic_warmup = staticmethod(lambda *_: None)
 
     def release(sr):
-        if sr.quant == "w8a8":
+        if sr.quant in ("bf16", "w8a8"):
             pool = sr.pipeline.model._expert_pool
             return sr.pipeline.capacity - (len(pool.resident) if pool else 0)
         sr.residency.sizes[:] = [1] * len(sr.residency.sizes)
@@ -89,6 +89,22 @@ class Service(unittest.TestCase):
                                       "MAGI2_RESTORE_FLOOR_GIB": "10.5", "LTX_TP_CHECK": "0"})
         env.start()
         self.addCleanup(env.stop)
+
+    def test_bf16_needs_no_resident_expert_pool(self):
+        self.pipe.quant = "bf16"
+        moe = NS(num_heads=16, local_heads=2, head_start=0)
+        self.pipe.model = NS(_expert_pool=False, _loaded_layer_info={"quant_mode": "bf16"},
+                             block=NS(layers=[NS(mlp=NS(moe_mlp=moe))]))
+        sr = self.cls(self.pipe)
+        for enabled in (False, True):
+            sr.enable_overlap = enabled
+            result = sr.run(self.root)
+            self.assertGreaterEqual(result["min_free_gib"], 26)
+            self.assertEqual(sr.before_generate(), 0)
+            self.assertEqual(sr.status()["parked_heads"], 0)
+            self.assertIs(self.pipe.model._expert_pool, False)
+            self.assertEqual(sr.status()["bf16"]["engine"], "bf16")
+            self.assertEqual(sr.status()["bf16"]["streamed_heads"], 2)
 
     def test_warmup_ltx_and_large_generation(self):
         sr = self.cls(self.pipe)

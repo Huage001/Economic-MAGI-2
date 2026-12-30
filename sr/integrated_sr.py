@@ -40,8 +40,9 @@ class IntegratedSR:
             self.quant = "mxfp4"
             self.residency = MXFP4Residency(model, self.device)
         else:
-            self.quant = "w8a8"
-            self.residency = W8A8Residency(model)
+            # BF16 uses the no-pool (synchronous host streaming) case.
+            self.quant = "bf16" if getattr(pipeline, "quant", None) == "bf16" else "w8a8"
+            self.residency = W8A8Residency(model, engine=self.quant)
         self._restore_pending = False
         self.mode = "loading"
         self.last = None

@@ -45,10 +45,10 @@ def exclusive(dest):
 
 def prepare():
     env = os.environ
-    if env["MAGI2_QUANT"] in ("int8", "w8a8"):
-        return  # Per-rank W8A8 packing happens in the loader, no intermediate model.
+    if env["MAGI2_QUANT"] in ("int8", "w8a8", "bf16"):
+        return  # Both BF16 and dynamic INT8 read the original checkpoint.
     if env["MAGI2_QUANT"] != "mxfp4":
-        raise ValueError("Expected mxfp4 or int8 (w8a8)")
+        raise ValueError("Expected bf16, mxfp4 or int8 (w8a8)")
     dest = Path(env["MAGI2_MXFP4_DIR"]).resolve()
     mode = env.get("MAGI2_QUANT_SOURCE") or env.get("MAGI2_MXFP4_SOURCE") or "auto"
     if mode not in ("auto", "local", "download", "quantize"):

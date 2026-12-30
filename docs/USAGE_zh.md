@@ -22,11 +22,27 @@ bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 
 示例在 1、2、4、8 张卡上默认使用常驻 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录。缺少默认四位模型时，启动器从 `hf://Huage001/Economic-MAGI-2/MXFP4` 下载本分支所需的文件。已有全部权重可用 `MAGI2_SR_SOURCE=local bash example.sh --source local` 离线运行。
 
-选择动态 INT8 或本地四位量化时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。详见[量化配方](QUANT_RECIPES_zh.md)和[超分资源](SR_ASSETS_zh.md)。
+直接运行 BF16、使用动态 INT8 或在本地量化四位模型时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。详见[量化配方](QUANT_RECIPES_zh.md)和[超分资源](SR_ASSETS_zh.md)。
 
 `bash run.sh` 带参数时沿用原片入口，例如 `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`。已有常驻服务时，使用 `generate.py` 提交请求。该客户端默认只生成原片，可加 `--sr` 开启 LTX，或加 `--export-latent` 仅额外导出 Wan latent，供[独立后处理](../sr/COLD.md)使用。
 
+### 使用原始 BF16 权重
+
+准备好完整权重后，在空闲设备上任选一条命令。`--quant bf16` 指定 MAGI 的推理精度。LTX 超分的 DiT 仍为 INT8。
+
+```bash
+# 运行完整示例，默认包含 LTX 超分
+bash example.sh --quant bf16
+
+# 只生成 MAGI 原片
+bash run.sh --quant bf16 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10
+```
+
+BF16 模式下，专家权重默认保存在主机内存中，按头流式传入设备。主机内存和传输带宽需求很高。如果显存不足以同时常驻 MAGI 与超分模型，可用 `MAGI2_RESIDENT_SR=0 bash example.sh --quant bf16` 分阶段运行。
+
 ## 使用常驻服务
+
+用 `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh start` 启动 BF16 服务。若已有其他精度的服务在运行，改用 `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh restart`。等 `/health` 报告 `quant` 为 `bf16` 后，再运行 `python generate.py --quant bf16 --prompt "A fox in snow."`。客户端只核对服务精度，精度不符时不会提交生成请求。
 
 执行 `source env.sh`。客户端会按 `/health` 中的 `world_size` 把后处理交给同一组进程。每个代码目录管理一个服务，默认日志在 `logs/magi2_api.log`，任务在 `output/api_videos/<job_id>/`。客户端和服务要能访问相同的任务目录与本地套接字。
 
@@ -35,13 +51,13 @@ bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 ```bash
 export MAGI2_DEVICES=0,1,2,3       # 也可设为 0、0,1 或 0,1,2,3,4,5,6,7
 export MAGI2_API_PORT=8088
-export MAGI2_QUANT=mxfp4           # 或 int8
+export MAGI2_QUANT=mxfp4           # 或 int8、bf16
 export MAGI2_RESIDENT_SR=1          # 仅生成原片时可以设为 0
 bash opt/serve_magi2.sh start
 curl -fsS "http://127.0.0.1:$MAGI2_API_PORT/health"
 ```
 
-`start` 先准备量化权重，再启动后台服务。`logs` 查看进度，`status` 查看状态，`stop` 和 `restart` 会检查是否有排队或运行中的任务。更改卡数或量化模式需要重启。`generate.py --quant` 只校验当前模型。单次运行基础模型也可以用以下命令，先确保选中的卡空闲。
+`start` 先准备所选精度的权重，再启动后台服务。`logs` 查看进度，`status` 查看状态，`stop` 和 `restart` 会检查是否有排队或运行中的任务。更改卡数或推理精度需要重启。单次运行基础模型也可以用以下命令，先确保选中的卡空闲。
 
 ```bash
 MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
@@ -49,6 +65,8 @@ MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
 ```
 
 `run.sh --plan` 只读参数，`--check` 核对已有模型与运行依赖。正常运行支持 `--prompt-file`、`--image`、`--reference-groups` 和 `--samples`，详见 `bash run.sh --help`。服务与一次性推理共用 [Ascend950 参数](../opt/a5_env.sh)。
+
+下表列出默认 MXFP4 配置。选择 BF16 时，Qwen 在 1、2 卡上默认使用 `stream`，在 4、8 卡上默认使用 `pp_bf16`。Rust 分块上限仅适用于 MXFP4。
 
 | 卡数 | Qwen 流水并行 | 每卡每个 MoE 层负责的头数 | Rust 分块上限 | 常驻 LTX |
 | ---: | ---: | ---: | ---: | ---: |

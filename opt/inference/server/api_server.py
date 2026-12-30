@@ -1,6 +1,6 @@
 """MAGI-2 Persistent Multi-Rank API Server for Ascend 950 (1/2/4/8 ranks).
 
-- Keep the MXFP4-H32 or W8A8 transformer and optional resident SR models warm between requests.
+- Keep the BF16, MXFP4-H32 or W8A8 transformer and optional resident SR models warm between requests.
 - Rank 0 runs an async aiohttp HTTP server with a serialized GPU job queue, broadcasting each job
   descriptor to peer ranks via HCCL broadcast_object.
 - Supports both synchronous and asynchronous (/v1/videos/generations -> /v1/jobs/{id}/video) calls,
@@ -448,7 +448,7 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         free, total = torch.npu.mem_get_info(pipeline.device)
         layer_info = getattr(pipeline.model, "_loaded_layer_info", {"total_layers": 40, "real_layers": 40, "partial": False})
         rust_mx = getattr(pipeline.model, "_rust_mxfp4_pool", None)
-        if quant == "w8a8":
+        if quant in ("w8a8", "bf16"):
             pool = getattr(pipeline.model, "_expert_pool", None)
             if pool:
                 resident, streamed = len(pool.resident), len(pool.items)
@@ -456,7 +456,8 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
                 resident = 0
                 streamed = sum(getattr(m, "local_heads", 0) for m in pipeline.model.modules())
             pool_info = dict(
-                type="ExpertPool", resident_heads=resident, streamed_heads=streamed,
+                type="BF16HostStream" if quant == "bf16" else "ExpertPool",
+                resident_heads=resident, streamed_heads=streamed,
                 total_local_heads=resident + streamed, slots=len(pool.slots) if pool else 0,
             )
         elif rust_mx is not None:

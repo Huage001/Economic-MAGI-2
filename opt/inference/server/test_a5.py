@@ -69,6 +69,21 @@ class A5ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.post(quant=mode)).status, 202)
         self.assertEqual((await self.post(quant="mxfp4")).status, 409)
 
+    async def test_bf16_health_and_mode_guard(self):
+        self.pipe.quant = "bf16"
+        self.pipe.model = NS(_expert_pool=False, modules=lambda: [NS(local_heads=2)])
+        dispatcher = NS(needs_restart=False, jobs={}, started_ts=time.time(), submit=self.submit)
+        app = api._create_app(dispatcher, self.pipe, load_sec=1)
+        self.routes = {r.resource.canonical: r.handler for r in app.router.routes()}
+        npu = NS(memory_allocated=lambda _: 2**30, mem_get_info=lambda _: (2**30, 2**31))
+        with patch.object(torch, "npu", npu, create=True):
+            data = json.loads((await self.routes["/health"](None)).body)
+        self.assertEqual(data["quant"], "bf16")
+        self.assertEqual(data["expert_pool"]["type"], "BF16HostStream")
+        self.assertEqual(data["expert_pool"]["streamed_heads"], 2)
+        self.assertEqual((await self.post(quant="int8")).status, 409)
+        self.assertEqual((await self.post(quant="bf16")).status, 202)
+
     async def test_api_rejects_wrong_model_or_invalid_settings(self):
         self.assertEqual((await self.post(quant="unsupported")).status, 409)
         self.assertEqual((await self.post(spark_gqa_shared_kv="false")).status, 400)

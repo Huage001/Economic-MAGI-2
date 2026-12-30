@@ -3,7 +3,7 @@
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
 
-"""Load MXFP4-H32 or quantize the official BF16 checkpoint for dynamic W8A8 on Ascend 950."""
+"""Load original BF16, dynamic W8A8, or MXFP4-H32 weights on Ascend 950."""
 
 from __future__ import annotations
 
@@ -34,8 +34,8 @@ def _checkpoint_index(ckpt_dir: str) -> dict[str, str]:
 
 
 @torch.no_grad()
-def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.device, *, vllm_recipe=False) -> int:
-    dense8 = os.getenv("MAGI2_W8A8_DENSE", "1") == "1"
+def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.device, *, quant: str) -> int:
+    dense8 = quant != "bf16" and os.getenv("MAGI2_W8A8_DENSE", "1") == "1"
     if dense8:
         from inference.model.w8a8_dense import prepare_dense
         print_rank_0("[magi2] packing BF16 dense attention/MLP projections to W8A8")
@@ -83,7 +83,7 @@ def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.de
                     tensor = torch.nn.Parameter(tensor, requires_grad=False)
                 setattr(module, attr, tensor)
                 if dense8 and isinstance(module, GroupedLinear) and tensor.dtype == torch.bfloat16:
-                    prepare_dense(module, vllm_recipe=vllm_recipe)
+                    prepare_dense(module, vllm_recipe=quant == "w8a8")
                     resident_bytes += module.packed_weight.nbytes + module.output_scale.nbytes - size
                     del tensor
     if device.type == "npu":
@@ -93,15 +93,19 @@ def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.de
 
 def canonical_quant(value: str) -> str:
     mode = str(value).strip().lower()
-    if mode not in ("int8", "w8a8", "mxfp4"):
-        raise ValueError("MAGI2_QUANT must be mxfp4, w8a8 or int8")
+    if mode not in ("int8", "w8a8", "mxfp4", "bf16"):
+        raise ValueError("MAGI2_QUANT must be mxfp4, w8a8, int8 or bf16")
     return "w8a8" if mode == "int8" else mode
 
 
 @torch.no_grad()
-def _load_w8a8(model, config, ckpt_dir, device):
-    """Each rank packs only its local MoE heads, leaving routing weights in floating point."""
-    from inference.model.w8a8_moe import pack_experts
+def _load_base(model, config, ckpt_dir, device, quant):
+    """Keep each rank's BF16 expert slices on the host or pack them for dynamic INT8."""
+    if quant == "w8a8":
+        from inference.model.w8a8_moe import pack_experts
+    else:
+        # Both the service and the first forward can request eager INT8 prefetch.
+        model._expert_pool = False
 
     index = _checkpoint_index(ckpt_dir)
     by_file = defaultdict(list)
@@ -110,20 +114,28 @@ def _load_w8a8(model, config, ckpt_dir, device):
         for attr in ("W_gate_up", "W_down"):
             name = f"block.layers.{layer_idx}.mlp.moe_mlp.{attr}"
             if name not in index:
-                raise KeyError(f"Missing {name} in {ckpt_dir}. W8A8 requires the original BF16 weights")
+                raise KeyError(f"Missing {name} in {ckpt_dir}. {quant.upper()} requires the original BF16 weights")
             by_file[index[name]].append((moe, attr, name))
 
-    dense_bytes = _load_dense(model, index, device, vllm_recipe=True)
+    dense_bytes = _load_dense(model, index, device, quant=quant)
     host_bytes = 0
     for n, (path, entries) in enumerate(sorted(by_file.items()), 1):
         with safe_open(path, framework="pt", device="cpu") as shard:
             for moe, attr, name in entries:
                 start = moe.head_start * moe.num_experts
                 stop = start + moe.local_heads * moe.num_experts
-                weight = shard.get_slice(name)[start:stop]
                 target = getattr(moe, attr)
+                bank = shard.get_slice(name)
+                expected = (moe.num_heads * moe.num_experts, *target.shape[1:])
+                if tuple(bank.get_shape()) != expected:
+                    raise ValueError(f"Expected {expected} in {name}, got {bank.get_shape()}")
+                weight = bank[start:stop]
                 if weight.shape != target.shape or weight.dtype != torch.bfloat16:
                     raise ValueError(f"Expected BF16 {tuple(target.shape)} in {name}, got {weight.shape} {weight.dtype}")
+                if quant == "bf16":
+                    setattr(moe, attr, torch.nn.Parameter(weight, requires_grad=False))
+                    host_bytes += weight.nbytes
+                    continue
                 packed = pack_experts(
                     weight, device, source=(path, name, moe.head_start),
                     full_bank=(moe.num_heads, moe.num_experts),
@@ -134,16 +146,19 @@ def _load_w8a8(model, config, ckpt_dir, device):
                 del weight, packed
         if n % 5 == 0 or n == len(by_file):
             print_rank_0(
-                f"[magi2][W8A8] MoE shard {n}/{len(by_file)}, dense={dense_bytes/2**30:.2f} GiB, "
+                f"[magi2][{quant.upper()}] MoE shard {n}/{len(by_file)}, dense={dense_bytes/2**30:.2f} GiB, "
                 f"host experts={host_bytes/2**30:.2f} GiB/rank", flush=True,
             )
-    model._loaded_layer_info = dict(
-        total_layers=config.num_layers, real_layers=config.num_layers, partial=False,
-        reused_layers=[], quant_mode="w8a8", weight_granularity="channel",
-        activation_granularity="token", symmetric=True, dynamic_activations=True,
-    )
+    model._loaded_layer_info = {
+        "total_layers": config.num_layers, "real_layers": config.num_layers,
+        "partial": False, "reused_layers": [], "quant_mode": quant,
+    }
+    if quant == "w8a8":
+        model._loaded_layer_info.update(
+            weight_granularity="channel", activation_granularity="token", symmetric=True, dynamic_activations=True
+        )
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
-        raise RuntimeError("Unmaterialized tensor after W8A8 load")
+        raise RuntimeError(f"Unmaterialized tensor after {quant.upper()} load")
     return model.eval()
 
 
@@ -158,8 +173,8 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
         model = Magi2Transformer(config)
     model.pre_adapter.rope.to_empty(device=device)
     model.reset_buffers()
-    if quant == "w8a8":
-        return _load_w8a8(model, config, ckpt_dir, device)
+    if quant in ("bf16", "w8a8"):
+        return _load_base(model, config, ckpt_dir, device, quant)
     manifest = read_manifest(ckpt_dir)
     model._expert_pool = False
     moe_layers = list(config.moe_config.moe_layers)
@@ -175,7 +190,7 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
         flush=True,
     )
     t_d0 = time.perf_counter()
-    resident_bytes = _load_dense(model, _checkpoint_index(ckpt_dir), device)
+    resident_bytes = _load_dense(model, _checkpoint_index(ckpt_dir), device, quant=quant)
     t_dense = time.perf_counter() - t_d0
     print_rank_0(
         f"[magi2][MXFP4-H32] dense loaded ({resident_bytes/2**30:.2f} GiB) in {t_dense:.2f}s",
