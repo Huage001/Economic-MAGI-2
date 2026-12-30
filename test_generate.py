@@ -4,6 +4,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -21,6 +22,10 @@ def response(data, status=200):
 
 class GenerateTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, MAGI2_API_PORT="8088")
+        env.start()
+        os.environ.pop("MAGI2_QUANT", None)
+        self.addCleanup(env.stop)
         # No test may open a network connection or launch the shell.
         connection = patch.object(generate, "HTTPConnection")
         shell = patch.object(generate.subprocess, "run")
@@ -54,6 +59,13 @@ class GenerateTests(unittest.TestCase):
 
     def queue(self, *responses):
         self.client.getresponse.side_effect = list(responses)
+
+    def test_int8_alias_and_custom_port(self):
+        self.queue(response({**self.health, "quant": "w8a8"}), response(self.reply))
+        with patch.dict(os.environ, MAGI2_API_PORT="18792"):
+            self.invoke("--quant", "int8")
+        self.assertEqual(self.connection.call_args.args, ("127.0.0.1", 18792))
+        self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], "w8a8")
 
     def test_int4_requires_exact_service(self):
         for metadata in ({}, {"quant": "w8a8"}):
@@ -126,9 +138,9 @@ class GenerateTests(unittest.TestCase):
 
     def test_ltx_preview_resolves_schedule_without_changing_generation(self):
         request, default = self.offline("--sr")
-        self.assertEqual((default["ltx_noise"], default["ltx_steps"]), (0.909375, 3))
-        self.assertEqual(default["ltx_sigmas"], [0.909375, 0.725, 0.421875, 0.0])
-        for flags, noise, steps in ((("--ltx-noise", "0.5"), 0.5, 3), (("--ltx-steps", "1"), 0.909375, 1),
+        self.assertEqual((default["ltx_noise"], default["ltx_steps"]), (0.725, 2))
+        self.assertEqual(default["ltx_sigmas"], [0.725, 0.421875, 0.0])
+        for flags, noise, steps in ((("--ltx-noise", "0.5"), 0.5, 2), (("--ltx-steps", "1"), 0.421875, 1),
                                     (("--ltx-noise", "1", "--ltx-steps", "2"), 1.0, 2)):
             with self.subTest(flags=flags):
                 payload, plan = self.offline("--sr-backend", "ltx", *flags)
@@ -149,7 +161,9 @@ class GenerateTests(unittest.TestCase):
         anchors = next(ast.literal_eval(stmt.value) for stmt in tree.body
                        if isinstance(stmt, ast.Assign)
                        and getattr(stmt.targets[0], "id", None) == "STAGE_2_DISTILLED_SIGMA_VALUES")
-        self.assertEqual(generate.ltx_schedule()["ltx_sigmas"], anchors)
+        self.assertEqual(generate.ltx_schedule()["ltx_sigmas"], anchors[-3:])
+        self.assertEqual(generate.ltx_schedule(ltx_steps=2)["ltx_sigmas"], anchors[-3:])
+        self.assertEqual(generate.ltx_schedule(ltx_steps=3)["ltx_sigmas"], anchors)
         self.assertEqual(generate.ltx_schedule(anchors[0], 3)["ltx_sigmas"], anchors)
         self.assertEqual(generate.ltx_schedule(0.4, 1)["ltx_sigmas"], [0.4, 0.0])
         scaled = generate.ltx_schedule(anchors[0] / 2, 6)["ltx_sigmas"]

@@ -7,19 +7,19 @@ source env.sh
 export MAGI2_QUANT=int4
 usage() {
     echo 'Usage: bash convert_int4.sh [--download | --calibrated]'
-    echo '  --download     Fetch calibrated Huage001/MAGI-2-INT4-G64 into MAGI2_RR_DIR'
+    echo '  --download     Fetch calibrated G64 from MAGI2_INT4_URL into MAGI2_RR_DIR'
     echo '  --calibrated   Convert MAGI2_BF16_DIR using RR_CALIBRATION per-expert maxima'
     echo '  no arguments   Legacy direct conversion into ckpt/int4 or MAGI2_RR_DIR'
 }
 if (( $# > 1 )); then usage >&2; exit 64; fi
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
-    --download|--calibrated)
+    --download)
+        export MAGI2_DOWNLOAD_WORKERS="${MAGI2_DOWNLOAD_WORKERS:-${RR_DOWNLOAD_WORKERS:-16}}"
+        exec python -B -u prepare_quant.py --quant int4 --source download
+        ;;
+    --calibrated)
         export MAGI2_RR_DIR="${MAGI2_RR_DIR:-$MAGI2_CKPT_ROOT/int4-g64}"
-        if [[ "$1" == --download ]]; then
-            export HF_HUB_OFFLINE=0
-            exec python -B -u tools/redroman/download.py
-        fi
         export RR_CALIBRATION="${RR_CALIBRATION:-$MAGI2_HOME/output/magi2_redroman_calib_amax.safetensors}"
         ;;
     "") export MAGI2_RR_DIR="${MAGI2_RR_DIR:-$MAGI2_CKPT_ROOT/int4}" ;;

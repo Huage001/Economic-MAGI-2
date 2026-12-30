@@ -1,106 +1,153 @@
-# Economic-MAGI-2 · 昇腾版
+# Economic-MAGI-2 · Ascend 910B
 
-基于 Sand AI MAGI-2 修改的非官方推理工程。当前分支 `main` 对应单机 Ascend 910B3 和 HCCL。[Nvidia 分支](https://github.com/Huage001/Economic-MAGI-2/tree/Nvidia) 使用 CUDA、NCCL 和两套上游稀疏算子。两边使用相同的客户端、HTTP 接口和超分交接格式。
+**中文** · [English](README_EN.md) · [main](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [Nvidia](https://github.com/Huage001/Economic-MAGI-2/tree/Nvidia) · [A5](https://github.com/Huage001/Economic-MAGI-2/tree/A5)
 
-| 入口 | 使用场景 |
-| --- | --- |
-| [权重与目录](docs/WEIGHTS.md) | Qwen、音视频 VAE、MAGI、UniLatent、LTX 和 FlashVSR |
-| [校准版 W4A16](docs/INT4.md) | 下载 RedRoman G64 或自行校准转换，核对 1、2、4、8 卡设置 |
-| [动态 W8A8](docs/W8A8.md) | 按 vLLM Ascend 配方加载 BF16 权重，按需保存分片缓存 |
-| [生成参数](docs/USAGE.md) | 自定义尺寸、帧率、稀疏注意力、TeaCache、提前交接和 API |
-| [分阶段超分](sr/COLD.md) | 1、2、4、8 卡用同一个原片导出分别运行 Wan 和 LTX |
+当前分支为 **main**。先用 MAGI-2 生成带立体声的原片，再把 latent 交给 LTX-2.5 或 Wan 2.1 FlashVSR 超分。三个分支共用请求参数，算子、量化格式和显存管理按硬件适配。
 
-[查看 910B3 实测表](docs/910B.md)。校准版 G64 W4A16 和动态 W8A8 都已在 1、2、4、8 卡上测试。每种配置分别生成 256p、512p、720p 的 10 秒原片，再执行 Wan ×2 和 LTX 时空 ×2，合计 72 个输出通过音视频解码检查。表中单独标出常驻与独立超分、服务启动和重跑条件。
+| 分支 | 设备 | 示例默认 MoE | 其他精度 | 默认卡数 |
+| --- | --- | --- | --- | ---: |
+| main | 昇腾 910B | G64 INT4 W4A16 | 动态 INT8 | 8 |
+| Nvidia | NVIDIA A100 | G64 INT4 W4A4 | 动态 INT8、NVFP4 参考实现 | 8 |
+| A5 | 昇腾 950DT | MXFP4 W4A4 | 动态 INT8 | 4 |
 
-## 选择权重
+**默认示例**　执行 `bash example.sh`，按 10 秒、12.5 fps、种子 42 生成 896×512 原片，再用 LTX 做空间和时间 ×2。125 帧插值后保留首尾帧，得到 1792×1024、25 fps、249 帧。视频流时长 9.96 秒，音轨 10 秒。
 
-两种模式均支持 1、2、4、8 张卡。默认是 `w8a8`，使用新校准权重请显式选 `int4`。
+## 1. 配置环境
 
-- **INT4** 选用 [Huage001/MAGI-2-INT4-G64](https://huggingface.co/Huage001/MAGI-2-INT4-G64)。路由专家用 W4A16，在 Gate/Up 和 Down 前分别应用逐专家输入缩放。也可以用 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4) 的量化方法，通过本仓库的[采集与转换脚本](tools/redroman/CALIBRATION.md)从原始 BF16 分片重新校准。
-- **INT8** 从原始 BF16 启动，使用 [vLLM Ascend 动态 INT8 MoE 配方](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py)。权重逐输出通道对称量化，激活逐 token 动态量化，路由和输出头保留浮点。引擎直接打包 MAGI 的三维专家参数，默认不写磁盘缓存。
-
-## 环境
-
-原部署环境为 Linux aarch64、Python 3.12、PyTorch 2.7.1、匹配的 torch_npu、torchvision、torchaudio 和 CANN 9.0.1。用已安装该组合的镜像，确认 `npu-smi info`、FFmpeg 和 ffprobe 可用。预编译的 [AscendC 动态库](libexec) 依赖对应 ABI。跨设备或变更版本时需要重新验证。使用 Bash，在仓库根目录执行。
+使用 Linux AArch64、Python 3.12、CANN 9.0.1、torch 2.7.1 镜像。预装匹配的 torch_npu、torchvision 0.22、torchaudio 2.7.1 以及 CMake 和 C++ 编译器。校准版 G64 首次运行会编译 AscendC 逆缩放算子。 使用 Bash，在仓库根目录执行。准备 FFmpeg、ffprobe、curl、flock 和 setsid，确认分配的设备空闲。使用现有环境可设置 `MAGI2_VENV` 为绝对路径。请在 `source env.sh` 前按机器实际情况修改权重根目录和 CANN 路径。预编译库需要匹配运行时 ABI。
 
 ```bash
+git branch --show-current
+npu-smi info
 python3.12 -m venv --system-site-packages .venv
 .venv/bin/python -m pip install -r requirements-venv.txt
-# 若已加载工具包的 set_env.sh，env.sh 默认使用 ASCEND_HOME_PATH
-# export MAGI2_CANN=/path/to/cann-9.0.1
-export MAGI2_ASSETS="$PWD"   # 或包含 ckpt 和 sr/ckpt 的外部目录
+export MAGI2_CANN="/usr/local/Ascend/ascend-toolkit/latest"
+export MAGI2_ASSETS="$PWD"
+export MAGI2_DEVICES=0,1,2,3,4,5,6,7
+export MAGI2_RR_CHUNK_MAX=8192
 source env.sh
-python -c 'import torch, torch_npu; print(torch.npu.device_count())'
-sha256sum -c --quiet SHA256SUMS
+python -c 'import torch, torch_npu, torchaudio, av; print(torch.npu.device_count())'
+( source sr/ltx_env.sh && python -c 'import ltx_stage; print(ltx_stage._api().sigmas)' )
+bash example.sh --dry-run
 ```
 
-## 启动和验证
+最后一条命令只预览分辨率、帧数和采样参数，不占卡。若已有独立的 LTX 依赖目录，启动前设置 `LTX_DEPS`。音频导入失败时先检查 `torchaudio` 和 torch 版本是否匹配。
 
-以下命令在同一个 Bash 会话中运行。准备好[辅助权重](docs/WEIGHTS.md)后，从下面三种情况中选一种。
+## 2. 准备 MAGI 权重和量化
+
+[基础权重清单](manifest.json) 固定了 [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) 和辅助模型的版本。下载前在当前环境设置 `HF_TOKEN`，或使用同一 `HF_HOME` 执行 `HF_HUB_OFFLINE=0 hf auth login`。令牌请勿写入仓库或链接。下载命令单独联网，推理时读取本地文件。
+
+### 已有四位成品，或从 Hugging Face 下载成品
+
+只需另备 32 份辅助文件，约 55.34 GiB。成品目录应包含清单、稠密权重、专家分片和音频统计。已有权重时将 `MAGI2_RR_DIR` 指向清单所在目录。
+
+这 55.34 GiB 是磁盘文件总量。Qwen3.5-27B 文本编码器占 51.77 GiB（24 份），Wan 2.2 VAE 占 2.63 GiB（1 份），EAR 音频 VAE 占 0.55 GiB（1 份），TurboVAED 视频解码器占 0.40 GiB（6 份）。各项独立四舍五入。Wan 2.2 VAE 与超分共用，估算总容量时只计一次。
 
 ```bash
-# 1. 已有 G64 校准权重，直接指向包含 magi2_int4.json 的目录
-export MAGI2_QUANT=int4
-export MAGI2_RR_DIR=/data/MAGI-2-INT4-G64-calibrated-20261230/base
-bash run.sh --quant int4 --check
-
-# 2. 还没有 G64 权重，下载到新目录
-# export MAGI2_QUANT=int4 MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
-# bash convert_int4.sh --download
-# bash run.sh --quant int4 --check
-
-# 3. 使用官方全量 BF16 分片并在启动时量化
-# export MAGI2_QUANT=w8a8
-# python fetch.py --check
-# bash run.sh --quant w8a8 --check
+python prepare_base.py --aux --workers 8
+export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
+python prepare_quant.py --quant int4 --source local
 ```
 
-指定空闲物理卡。以下示例只开基础模型服务，既能生成原片，也能导出两种超分通用的输入。API 默认监听本机 8088，服务日志在 `logs/`，任务目录在 `output/api_videos/`。首次使用校准版 G64 会尝试[编译输入缩放算子](opt/g64_invop/README.md)，需要对应版本的 CANN 开发环境和 CMake。
+需要下载时，把下面留空的地址填成 `ORG/MODEL` 或 `hf://ORG/MODEL/subfolder`，选择对应命令。下载时会固定版本，先写临时目录并校验。中断后可重复执行。
 
 ```bash
-export MAGI2_DEVICES=0,1,2,3  # 也可选 0、0,1 或 0,1,2,3,4,5,6,7
-export MAGI2_RESIDENT_SR=0
+export MAGI2_INT4_URL=""
+python prepare_quant.py --quant int4 --source download
+```
+
+### 从原始权重量化，或用动态 INT8
+
+原始权重共 79 份，约 954.15 GiB。四位转换还需留出成品空间。先准备第 3 节超分文件，再任选一条启动命令。
+
+```bash
+python prepare_base.py --all
+bash example.sh --quant int4 --source quantize
+bash example.sh --quant int8
+```
+
+- 默认 `--source auto` 优先使用已有成品。成品缺失时续跑已有转换，或按已配置的地址下载。没有地址时从 BF16 量化。换配方请使用新目录。`--source local` 只读本地量化成品，另设 `MAGI2_SR_SOURCE=local` 可让超分也只做本地校验。
+- `int8` 和 `w8a8` 使用 [vLLM 官方动态 INT8 策略](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py)。加载时对权重按输出通道对称量化，推理时对激活按 token 动态量化。路由和输出头保留浮点，无需校准语料或安装 vLLM。可通过 `MAGI2_W8A8_CACHE` 缓存打包结果。
+- 四位转换参考 [RedRoman 量化脚本](https://github.com/RedRoman/MAGI-2-INT4)。首次自动采集激活峰值，也可通过 `RR_CALIBRATION` 指定统计文件。G64 对每个专家的通道进行平滑，按 64 元素分组拟合有符号 INT4 的最小均方误差尺度。910B 上校准 G64 使用 W4A16。八卡默认让压缩专家常驻，少卡使用分块 FP16-NZ 加载。带平滑的分片要求正确应用逆缩放，不能强制走旧的 Rust 无逆缩放路径。详见 [910B](docs/910B.md) 和 [INT4](docs/INT4.md)。
+
+详见[基础权重](docs/WEIGHTS.md)和[量化配方](docs/QUANT_RECIPES.md)。`python prepare_base.py --aux --check` 可检查文件大小，追加 `--verify` 校验已有文件的哈希。
+
+## 3. 准备超分权重
+
+先用下载账号在 [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) 接受许可并取得权限。默认入口也会在启动前按需补齐超分文件。
+
+```bash
+python sr/assets.py --backend ltx --list
+python sr/assets.py --backend ltx --workers 8
+python sr/assets.py --backend ltx --check --verify
+```
+
+| 选择 | 文件数 | 内容 |
+| --- | ---: | --- |
+| `ltx` | 20 | UniLatent 12 份、Wan VAE 2 份、22B INT8 ConvRot DiT、视频和音频 VAE、空间和时间放大器、仓库自带的 SoL-H3 固定条件 |
+| `wan21` | 16 | UniLatent 9 份、Wan VAE 2 份、FlashVSR DiT、TCDecoder、固定提示词、投影器和解码头 |
+| `all` | 25 | 两条路径共用 11 份。常驻服务需要同时支持两种超分时选此项 |
+
+[UniLatent 清单](sr/manifest.json)、[LTX 清单](sr/ltx_manifest.json) 和[其他来源](sr/assets.json) 已配置可公开获取的权重。Wan 的两个自训文件地址留空。将下例保存为 `sources.json`，换成自己的路径。本地文件通过校验后建立软链接，Hub 文件下载后校验。
+
+```json
+{
+  "projector_21000.pt": "/data/wan/projector_21000.pt",
+  "decoder_head_1950.safetensors": "hf://ORG/MODEL/wan/decoder_head_1950.safetensors"
+}
+```
+
+```bash
+python sr/assets.py --backend wan21 --config sources.json
+bash example.sh --sr-backend wan21 --sr-scale 2 --config sources.json
+```
+
+也可用 `MAGI2_SR_CONFIG` 指定 JSON。支持绝对路径、相对配置文件的路径、Hub 仓库、`hf://` 及 Hugging Face resolve 或 blob 链接。每个文件的名称、链接、目标位置和校验方法见[超分权重说明](docs/SR_ASSETS.md)。
+
+## 4. 启动一次完整推理
+
+```bash
+bash example.sh
+bash example.sh --devices 0,1,2,3,4,5,6,7 --prompt "A fox walking through snow, soft footsteps." --seed 42
+bash example.sh --resolution 448x256 --fps 25 --seconds 10 --sr-backend wan21 --sr-scale 4
+bash example.sh --resolution 512p --sr-start 75% --sparse --teacache --ltx-steps 2
+bash example.sh --resolution 720p --no-sparse --no-teacache --no-sr --dry-run
+```
+
+`example.sh` 在本机启动临时服务，等指定数量的进程就绪后提交一次请求，结束时关闭本次服务。已有服务在运行时请换一个代码目录或使用第 5 节的客户端。最后两行打印成片和 `example.json` 路径，默认在 `output/api_videos/<job_id>/`。`cold_wall_s` 包括准备、加载和停服时间。启动日志在 `logs/magi2_api.log`。`bash run.sh` 不带参数运行同一示例，带参数时保留原片推理入口。
+
+| 参数 | 默认值与可选行为 |
+| --- | --- |
+| `--devices` | 未指定时采用 `0,1,2,3,4,5,6,7` 或已有环境配置。可选 1、2、4、8 张不同的卡。可运行的尺寸取决于精度、主机内存和显存余量。 |
+| `--resolution` | `512p` 和 `540p` 都是 896×512。`256p` 为 448×256，`720p` 为 1280×720。支持 `宽x高`，两边均须是 16 的倍数，超分时短边至少 128。 |
+| `--fps`、`--seconds` | 12.5 或 25 fps，0.5 到 20 秒。用 `--dry-run` 查看取整后的帧数。 |
+| `--sparse`、`--no-sparse` | 默认自动选择。强制 MAGI 使用混合稀疏注意力或全注意力，不改变超分注意力。 |
+| `--teacache`、`--no-teacache` | 默认启用。做完整计算对照时关闭。 |
+| `--sr-backend`、`--sr-scale` | LTX 固定 ×2、输出 25 fps。Wan 支持 ×2 和 ×4，保留原始帧率和音轨。 |
+| `--sr-start` | 默认完成全部 16 步。设为 75% 时在第 12 步用最后的 velocity 估计 `x0`，再交给超分。 |
+| `--ltx-steps`、`--ltx-noise` | 默认两步，`0.725 → 0.421875 → 0`。一步从 0.421875 开始，三步从 0.909375 开始。可指定 0 到 1 的强度。只传 `--ltx-steps 0` 可跳过去噪。 |
+| `--no-sr`、`--export-latent` | 前者只生成原片，后者还导出 `sample_000.wan.safetensors` 供单独超分。 |
+
+## 5. 常驻服务和加速项
+
+```bash
+export MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_QUANT=int4 MAGI2_RESIDENT_SR=1
+export MAGI2_RR_CHUNK_MAX=8192
 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh status
-# 等待加载完成，确认 /health 的 status、world_size 和 quant
-curl -fsS http://127.0.0.1:8088/health
-python generate.py --prompt "A red fox walks through fresh snow among pine trees." \
-  --resolution 512p --fps 12.5 --seconds 10 --seed 42 --sparse --teacache --export-latent
+# 等 /health 返回对应的 quant、world_size 和 sr_backends 后再请求
+python generate.py --prompt "A fox in autumn woods, leaves rustling." --resolution 512p --fps 12.5 --seconds 10 --sr
+bash opt/serve_magi2.sh stop
 ```
 
-返回的 `generation.job_dir` 内有原片和 `sample_000.wan.safetensors`。按[分阶段超分](sr/COLD.md)在另一组空闲卡上运行，或在基础服务空闲时先用 `bash opt/serve_magi2.sh stop` 释放原卡。只需要原片时把 `--export-latent` 换成 `--no-sr`。
-
-准备好全部超分权重后，八卡也可以启用同一进程组的常驻超分。先停止本目录的基础服务，再运行以下命令。启动前请确认所选卡空闲。
-
-```bash
-export MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_RESIDENT_SR=1
-bash opt/serve_magi2.sh start
-# 等待 /health 返回可用的 sr_backends，任选一种
-python generate.py --prompt "A fox in autumn woods." --resolution 256p \
-  --seconds 10 --fps 12.5 --no-sparse --teacache --sr-backend wan21 --sr-scale 2
-python generate.py --prompt "A fox in autumn woods." --resolution 512p \
-  --seconds 10 --fps 12.5 --sparse --teacache --sr-start 75% --sr-backend ltx
-```
-
-## 推理策略
-
-- MAGI 使用 16 步、序列并行和 MoE 专家分片，Qwen 分段运行。全注意力默认只做一次合并的 KV All-Gather，保留 64 个 Q 头、8 个 KV 头和逐头 Sink。`MAGI2_ATTN_SP=ulysses` 可切换回双 All-to-All。
-- 稀疏注意力走 Ulysses，沿用 [Ascend-H3](https://github.com/Huage001/Ascend-H3) 的昇腾实现。显式 `--sparse` 前 4 步走 Spark-H3，余下 12 步走 128 token 块稀疏。默认各保留约 10%，非目标视频部分保持全注意力。自动策略在视频 token 数少于 14337 时选全注意力。
-- 八卡常驻 LTX 使用 TP8 和 W8A8，块保留比例为 20%。固定文本条件直接读缓存。12.5 fps 时追加时间 ×2，25 fps 只做空间 ×2。音频不加噪，细化时参与前向。Wan 2.1 可做空间 ×2 或 ×4，保留原帧率和音轨。FlashVSR 默认使用[昇腾原生 128 × 128 块稀疏注意力](docs/USAGE.md#wan-flashvsr-自注意力)，无需另换权重。
-- 若本机预编译稀疏或 mHC 库不兼容，可先设置 `MAGI2_SPARSE_ASCENDC=0 MAGI2_MHC=eager MAGI2_MHC_MIX_ASCENDC=0` 并导出后排查。分辨率、时长和显存余量都影响可行性。
-
-## 离线测试
-
-```bash
-python -m unittest test_generate test_rr_api
-PYTHONPATH=opt:sr python -m unittest sr.test_bundle sr.test_ltx_stage sr.test_flash_grid sr.test_flash_bsa sr.test_int4_residency
-python generate.py --dry-run --prompt "A fox." --resolution 656x368 --fps 25 --sr-backend wan21 --sr-scale 4
-```
-
-这些测试检查参数和数据交接。真机验证应分别保留原片和超分任务的 JSON、耗时与输出视频，区分首次启动和热请求。
+- 直接调用 `generate.py` 默认只出原片，加 `--sr` 启用 LTX。精度在服务启动前指定。服务端口默认 8088，可通过 `MAGI2_API_PORT` 修改。
+- 全注意力保留本地 Q，合并 KV 后只做一次 All-Gather。`MAGI2_ATTN_SP=ulysses` 可切回两次 All-to-All。稀疏注意力走 Ulysses，前 4 步 Spark-H3、后 12 步块稀疏，后端为 [Ascend-H3](https://github.com/Huage001/Ascend-H3) + AscendC BSA。`MAGI2_SPARK_KEEP` 和 `MAGI2_BLOCK_KEEP` 默认均为 0.10。服务默认 `MAGI2_TEACACHE_THRESHOLD=0.25`，`MAGI2_TEACACHE_MAX_SKIP=1`。
+- MAGI 做序列并行和 MoE 专家分片。常驻 LTX 做张量并行，视频自注意力保留 20% 的块。文本直接读取固定条件。音频参与每一步前向，始终不加噪、不更新。25 fps 原片跳过时间放大器。
+- 示例默认在八卡常驻 LTX，少卡则先释放原片模型再超分。设置 `MAGI2_RESIDENT_SR=0` 可显式分阶段运行。Wan 默认分阶段执行，只需准备对应的 16 份文件。详见[分阶段超分](sr/COLD.md)和[高级参数](docs/USAGE.md)。
+- 在仓库根目录用 `python -B -m unittest test_example test_generate test_prepare_base test_prepare_quant sr.test_assets` 做离线检查。
 
 ## 来源与修改
 
 Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved.
 
-以 [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2/tree/bb7cae9e853ea0e598c585470ec6cc4bbeffaffe) 为基础。`opt/inference/**`、`opt/configs/**` 与启动入口为本项目修改版，涉及并行、量化、注意力、采样、导出和服务。根目录工具、`opt/native/`、`libexec/` 与 `sr/` 为新增或集成适配。请查阅 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[第三方说明](opt/THIRD_PARTY_LICENSES.md) 以及 [UniLatent](sr/vendor/uni/LICENSE)、[LTX](sr/vendor/ltx/LICENSE)、[FlashVSR](sr/vendor/flash/LICENSE-FlashVSR) 各自许可。
+基于 [SandAI MAGI-2](https://github.com/SandAI-org/MAGI-2/tree/bb7cae9e853ea0e598c585470ec6cc4bbeffaffe)。本项目修改了采样、注意力、并行、量化、导出和服务，集成了硬件算子和超分组件。请查阅 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[第三方说明](opt/THIRD_PARTY_LICENSES.md) 及 [UniLatent](sr/vendor/uni/LICENSE)、[LTX](sr/vendor/ltx/LICENSE)、[FlashVSR](sr/vendor/flash/LICENSE-FlashVSR) 各自许可。

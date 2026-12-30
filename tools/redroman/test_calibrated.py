@@ -99,21 +99,34 @@ class Calibration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside checkpoint"):
             _verify_hashes(self.dest, required, 2)
 
+    @patch.dict("os.environ", {"MAGI2_INT4_URL": "org/checkpoint", "RR_DOWNLOAD_WORKERS": "3"}, clear=True)
     def test_download_checks_before_publish(self):
         self.dest.mkdir()
         hub = Mock()
-        def get_manifest(*, repo_id, revision, local_dir, filename):
-            self.assertEqual((repo_id, revision), (download.REPO, download.REVISION))
-            stage = Path(local_dir)
-            stage.mkdir(exist_ok=True)
-            manifest = stage / filename
-            atomic_json(manifest, dict(format=FORMAT, rank=0, banks={str(i): {} for i in range(72)},
-                                       smooth=True, smooth_alpha=.5, mse_fit=True))
-            return manifest
+        commit = "b" * 40
+        hub.HfApi.return_value.model_info.return_value.sha = commit
 
-        hub.hf_hub_download.side_effect = get_manifest
+        def get_metadata(*, repo_id, revision, local_dir, filename):
+            self.assertEqual((repo_id, revision), ("org/checkpoint", commit))
+            path = Path(local_dir) / filename
+            if filename == INDEX:
+                atomic_json(path, {"weight_map": {"dense": "dense.safetensors"}})
+            else:
+                self.assertEqual(filename, MANIFEST)
+                banks = {str(i): {"parts": [[0, 2, f"experts-{i}.safetensors"]]} for i in range(72)}
+                atomic_json(path, dict(format=FORMAT, rank=0, banks=banks, smooth=True, smooth_alpha=.5, mse_fit=True))
+            return path
+
+        def get_shards(*, local_dir, allow_patterns, max_workers, **kwargs):
+            self.assertIn(AUDIO, allow_patterns)
+            self.assertIn("experts-71.safetensors", allow_patterns)
+            self.assertEqual(max_workers, 3)
+            (Path(local_dir) / AUDIO).touch()
+
+        hub.hf_hub_download.side_effect = get_metadata
+        hub.snapshot_download.side_effect = get_shards
         with patch.dict(sys.modules, huggingface_hub=hub), \
-                patch.object(download, "audit", side_effect=[ValueError("bad shard"), {}, {}]):
+                patch.object(download, "audit", side_effect=[ValueError("bad shard"), {}]) as audit:
             with self.assertRaisesRegex(ValueError, "bad shard"):
                 download.fetch(self.dest)
             self.assertEqual(list(self.dest.iterdir()), [])
@@ -122,7 +135,9 @@ class Calibration(unittest.TestCase):
             self.assertEqual(hub.snapshot_download.call_count, 2)
             calls = hub.snapshot_download.call_args_list
             self.assertEqual(calls[0].kwargs["local_dir"], calls[1].kwargs["local_dir"])
-            self.assertEqual(calls[1].kwargs["revision"], download.REVISION)
+            self.assertEqual(calls[1].kwargs["revision"], commit)
+            hub.HfApi.return_value.model_info.assert_called_once_with("org/checkpoint", revision="main")
+            self.assertEqual(audit.call_count, 2)
             self.assertTrue((self.dest / MANIFEST).is_file())
 
     def test_unrelated_revision(self):

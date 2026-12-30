@@ -1,6 +1,7 @@
 """Verify the live MAGI sampler handoff on both presets with small synthetic stand-ins for DiT and encoders."""
 
 from pathlib import Path
+import unittest
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 import torch
@@ -17,8 +18,11 @@ def run():
     pipe.ec = load_config(ROOT / "opt/configs/magi2.json").evaluation_config
     pipe.model = object()
     pipe.sr_export = True
+    pipe._calibration = False
+    pipe.pp_text_encoder = None
+    pipe._offload_non_dit = False
     pipe.device = torch.device("cpu")
-    pipe._encode_conditions = lambda req, w, h: dict(
+    pipe._encode_conditions = lambda req, w, h, *, pre_text=None: dict(
         text=torch.randn(7, 5120),
         ref_images=[],
         ref_videos=[],
@@ -31,9 +35,11 @@ def run():
     def standin(model, seq, **opts):
         assert opts["steps"] == 16 and opts["first_frame"] is None
         assert opts["video"].shape == (48, *seq.grid)
+        seq.handoff = dict(sr_start=opts["sr_start"], base_steps=16, scheduled_steps=16, x0_predicted=False)
+        seq.teacache_enabled = False
         return opts["video"], opts["audio"]
 
-    with TemporaryDirectory() as td, patch.object(magi, "denoise", standin):
+    with TemporaryDirectory(dir=Path(__file__).parent) as td, patch.object(magi, "denoise", standin):
         for res in ("256p", "540p"):
             for seconds in (2, 10):
                 req = magi.Request(
@@ -60,6 +66,11 @@ def run():
             data, meta, geo = read(capture.with_suffix(".wan.safetensors"), "wan")
             assert data["waveform"].shape[-1] == 441000
             print("PASS automatic sample retains Wan latent and MP4")
+
+
+class ExportTests(unittest.TestCase):
+    def test_sampler_export(self):
+        run()
 
 
 if __name__ == "__main__":
