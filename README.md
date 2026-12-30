@@ -1,4 +1,4 @@
-# Economic-MAGI-2 · NVIDIA A100
+# Economic-MAGI-2
 
 **English** · [中文](README_ZH.md) · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [Ascend910B](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend910B) · [Ascend950](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend950)
 
