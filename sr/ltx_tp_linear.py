@@ -131,6 +131,8 @@ class _ExchangeRowLinear(_ExchangeRow, nn.Linear):
 class _ExchangeRowInt8(_ExchangeRow, Int8ConvRotLinear):
     """Keep only the local [K/P,N] ND shard between calls for HCCL gather."""
 
+    _can_share_quant = False
+
     def pack_npu_(self, *, use_nz: bool = True) -> None:
         super().pack_npu_(use_nz=False)
 
@@ -148,16 +150,16 @@ def _rotate(layer, x):
     return x
 
 
-def _npu_weights(layer, x):
+def _npu_weights(layer, device, dtype):
     if layer._weight_kn_packed:
         w = layer.weight
     else:
-        if layer._lazy_w_kn is None or layer._lazy_w_kn.device != x.device:
+        if layer._lazy_w_kn is None or layer._lazy_w_kn.device != device:
             layer._lazy_w_kn = layer.weight.t().contiguous()
         w = layer._lazy_w_kn
     scale = layer.weight_scale
-    if x.dtype == torch.bfloat16:
-        if layer._scale_bf16 is None or layer._scale_bf16.device != x.device:
+    if dtype == torch.bfloat16:
+        if layer._scale_bf16 is None or layer._scale_bf16.device != device:
             layer._scale_bf16 = scale.to(torch.bfloat16).contiguous()
         scale = layer._scale_bf16
     return w, scale
@@ -166,26 +168,30 @@ def _npu_weights(layer, x):
 class _NarrowColumnInt8(Int8ConvRotLinear):
     """For 4/8-wide gate shards, align N internally without changing the checkpoint layout."""
 
-    def _project(self, x):
-        if x.device.type != "npu":
-            return super()._project(x)
+    def _matmul_npu(self, q, scale, out_dtype):
         import torch_npu
 
-        x = _rotate(self, x)
-        w, scale = _npu_weights(self, x)
+        w, w_scale = _npu_weights(self, q.device, out_dtype)
         # The parent only NZ-packs widths divisible by 16. A narrow gate stays ND.
         pad = (-self.out_features) % 16
         w = F.pad(w, (0, pad))
-        scale = F.pad(scale, (0, pad), value=1)
-        q, sx = torch_npu.npu_dynamic_quant(x.contiguous(), dst_type=torch.int8)
+        w_scale = F.pad(w_scale, (0, pad), value=1)
         y = torch_npu.npu_quant_matmul(
-            q, w, scale, pertoken_scale=sx.reshape(-1), output_dtype=x.dtype,
+            q, w, w_scale, pertoken_scale=scale.reshape(-1), output_dtype=out_dtype,
         )[:, :self.out_features].contiguous()
         return y if self.bias is None else y + self.bias
+
+    def _project(self, x):
+        if x.device.type != "npu":
+            return super()._project(x)
+        q, sx = self._quantize_npu(x)
+        return self._matmul_npu(q, sx, x.dtype)
 
 
 class _RowInt8(Int8ConvRotLinear):
     """Local ConvRot blocks, global per-token quantization and reduced output."""
+
+    _can_share_quant = False
 
     def _project(self, x):
         x = _rotate(self, x)
@@ -202,7 +208,7 @@ class _RowInt8(Int8ConvRotLinear):
             q, sx = torch_npu.npu_dynamic_quant(padded, dst_type=torch.int8)
             q = q[:, :self.in_features].contiguous()
             del padded
-            w, scale = _npu_weights(self, x)
+            w, scale = _npu_weights(self, x.device, x.dtype)
             y = torch_npu.npu_quant_matmul(
                 q, w, scale, pertoken_scale=sx.reshape(-1), output_dtype=x.dtype,
             )

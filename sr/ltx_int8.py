@@ -32,6 +32,80 @@ def _rotation(size, device, dtype):
     return (h / size**0.5).to(device=device, dtype=dtype)
 
 
+_CONVROT_QUANT_OP = None
+
+
+def _get_convrot_quant_op():
+    """Lazily load the Ascend C fused ConvRot-256 + DynamicRowQuant op."""
+    global _CONVROT_QUANT_OP
+    if _CONVROT_QUANT_OP is not None:
+        return _CONVROT_QUANT_OP
+    lib = Path(__file__).resolve().parent.parent / "libexec" / "libltx_convrot256_quant_910b3.so"
+    if not lib.is_file():
+        _CONVROT_QUANT_OP = False
+        return False
+    try:
+        torch.ops.load_library(str(lib))
+        op = getattr(getattr(torch.ops, "magi2_ltx", None), "convrot256_quant", None)
+        _CONVROT_QUANT_OP = op if op is not None else False
+    except Exception:
+        _CONVROT_QUANT_OP = False
+    return _CONVROT_QUANT_OP
+
+
+def _fused_convrot256_quant(x, group_size, in_features):
+    """Run fused Ascend C MIX ConvRot-256 + DynamicRowQuant when eligible, else None."""
+    if (
+        group_size != 256
+        or in_features > 16384
+        or in_features % 256
+        or x.device.type != "npu"
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or os.getenv("LTX_CONVROT_FUSED", "1") != "1"
+    ):
+        return None
+    op = _get_convrot_quant_op()
+    if not op:
+        return None
+    return op(x.contiguous())
+
+
+# Per-Attention-forward cache so to_v / to_q / to_k / to_gate_logits sharing the
+# exact same input tensor reuse a single ConvRot-256 + DynamicRowQuant result.
+_QUANT_CACHE_STACK: list[dict] = []
+
+
+def _enter_quant_cache(module, args):
+    if os.getenv("LTX_SHARED_QUANT", "1") == "1":
+        _QUANT_CACHE_STACK.append({})
+
+
+def _exit_quant_cache(module, args, output):
+    if _QUANT_CACHE_STACK:
+        _QUANT_CACHE_STACK.pop().clear()
+
+
+def _attach_attention_quant_cache(model) -> int:
+    """Attach scoped ConvRot+Quant input-sharing hooks on Attention modules."""
+    attached = 0
+    for mod in model.modules():
+        if getattr(mod, "_ltx_quant_cache_attached", False):
+            continue
+        projs = [
+            getattr(mod, name, None)
+            for name in ("to_q", "to_k", "to_v", "to_gate_logits")
+        ]
+        if sum(isinstance(p, Int8ConvRotLinear) for p in projs) >= 2:
+            to_out = getattr(mod, "to_out", None)
+            if isinstance(to_out, nn.Sequential) and len(to_out) > 0 and isinstance(to_out[0], Int8ConvRotLinear):
+                to_out[0]._can_share_quant = False
+            mod.register_forward_pre_hook(_enter_quant_cache)
+            mod.register_forward_hook(_exit_quant_cache, always_call=True)
+            mod._ltx_quant_cache_attached = True
+            attached += 1
+    return attached
+
+
 class Int8ConvRotLinear(nn.Module):
     """INT8 weights in checkpoint order and one FP32 scale per output channel."""
 
@@ -70,44 +144,85 @@ class Int8ConvRotLinear(nn.Module):
         if self.weight_scale.device.type == "npu":
             self._scale_bf16 = self.weight_scale.to(torch.bfloat16).contiguous()
 
-    def _project(self, x):
+    def _quantize_npu(self, x):
+        import torch_npu
+
+        fused = _fused_convrot256_quant(x, self.group_size, self.in_features)
+        if fused is not None:
+            return fused
         if self.group_size:
             h = _rotation(self.group_size, x.device, x.dtype)
             x = (x.reshape(-1, self.group_size) @ h).reshape(-1, self.in_features)
-        if x.device.type == "npu":
-            import torch_npu
+        return torch_npu.npu_dynamic_quant(x.contiguous(), dst_type=torch.int8)
 
-            if self._weight_kn_packed:
-                w_kn = self.weight
-            else:
-                if self._lazy_w_kn is None or self._lazy_w_kn.device != x.device:
-                    self._lazy_w_kn = self.weight.t().contiguous()
-                w_kn = self._lazy_w_kn
-            w_scale = (
-                self._scale_bf16
-                if (self._scale_bf16 is not None and x.dtype == torch.bfloat16 and self._scale_bf16.device == x.device)
-                else (self.weight_scale.to(torch.bfloat16) if x.dtype == torch.bfloat16 else self.weight_scale)
-            )
-            q, scale = torch_npu.npu_dynamic_quant(x.contiguous(), dst_type=torch.int8)
-            y = torch_npu.npu_quant_matmul(
-                q, w_kn, w_scale,
-                pertoken_scale=scale.reshape(-1), output_dtype=x.dtype,
-            )
+    def _matmul_npu(self, q, scale, out_dtype):
+        import torch_npu
+
+        if self._weight_kn_packed:
+            w_kn = self.weight
+        else:
+            if self._lazy_w_kn is None or self._lazy_w_kn.device != q.device:
+                self._lazy_w_kn = self.weight.t().contiguous()
+            w_kn = self._lazy_w_kn
+        w_scale = (
+            self._scale_bf16
+            if (self._scale_bf16 is not None and out_dtype == torch.bfloat16 and self._scale_bf16.device == q.device)
+            else (self.weight_scale.to(torch.bfloat16) if out_dtype == torch.bfloat16 else self.weight_scale)
+        )
+        y = torch_npu.npu_quant_matmul(
+            q, w_kn, w_scale,
+            pertoken_scale=scale.reshape(-1), output_dtype=out_dtype,
+        )
+        return y if self.bias is None else y + self.bias
+
+    def _project(self, x):
+        if x.device.type == "npu":
+            q, scale = self._quantize_npu(x)
+            return self._matmul_npu(q, scale, x.dtype)
         elif x.device.type == "cpu":
+            if self.group_size:
+                h = _rotation(self.group_size, x.device, x.dtype)
+                x = (x.reshape(-1, self.group_size) @ h).reshape(-1, self.in_features)
             # Small reference models and parity tests only.
             scale = x.float().abs().amax(1, keepdim=True).clamp_min(1e-20) / 127
             q = (x.float() / scale).round().clamp_(-127, 127).int()
             w_t = self.weight.int() if self._weight_kn_packed else self.weight.int().t()
             y = ((q @ w_t).float() * scale * self.weight_scale).to(x.dtype)
+            return y if self.bias is None else y + self.bias
         else:
             raise ValueError(f"Unsupported W8A8 device {x.device}")
-        return y if self.bias is None else y + self.bias
+
+    _can_share_quant = True
 
     def forward(self, x):
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected input width {self.in_features}, got {x.shape[-1]}")
         rows = x.reshape(-1, self.in_features)
         chunk = int(os.getenv("LTX_INT8_CHUNK", "32768" if x.device.type == "npu" else "8192"))
+        if _QUANT_CACHE_STACK and self._can_share_quant and x.device.type == "npu" and len(rows) > 0:
+            cache = _QUANT_CACHE_STACK[-1]
+            ver = -1 if x.is_inference() else x._version
+            key = (id(x), x.data_ptr(), tuple(x.shape), tuple(x.stride()), x.dtype, x.device, ver, self.group_size, chunk)
+            entry = cache.get(key)
+            if entry is None:
+                chunks_qs = [
+                    self._quantize_npu(rows[start:start + chunk])
+                    for start in range(0, len(rows), chunk)
+                ]
+                # Keep a reference to x so id(x)/data_ptr() cannot be recycled within this scope.
+                cache[key] = (x, chunks_qs)
+            else:
+                chunks_qs = entry[1]
+            if len(chunks_qs) == 1:
+                y = self._matmul_npu(chunks_qs[0][0], chunks_qs[0][1], x.dtype)
+            else:
+                y = x.new_empty((len(rows), self.out_features))
+                pos = 0
+                for q_c, s_c in chunks_qs:
+                    n = len(q_c)
+                    y[pos:pos + n] = self._matmul_npu(q_c, s_c, x.dtype)
+                    pos += n
+            return y.reshape(*x.shape[:-1], self.out_features)
         # Bound the rotated BF16 and dynamic INT8 temporaries for large video FFNs.
         if 0 < len(rows) <= chunk:
             y = self._project(rows)
@@ -233,9 +348,15 @@ class ConvRotBuilder(SimpleBuilder):
                 if isinstance(mod, Int8ConvRotLinear):
                     mod.pack_npu_(use_nz=use_nz)
             torch.npu.empty_cache()
+        shared_attn = _attach_attention_quant_cache(model) if device.type == "npu" else 0
+        fused_convrot = (
+            device.type == "npu"
+            and os.getenv("LTX_CONVROT_FUSED", "1") == "1"
+            and bool(_get_convrot_quant_op())
+        )
         print(
             f"[LTX] {type(model).__name__} on {device}, {count} W8A8 linears, {rotated} ConvRot"
-            f" (prepack={prepack}, nz={use_nz})",
+            f" (prepack={prepack}, nz={use_nz}, fused_convrot={fused_convrot}, shared_attn={shared_attn})",
             flush=True,
         )
         return model.eval()

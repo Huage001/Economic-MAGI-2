@@ -131,6 +131,47 @@ class Int8Tests(unittest.TestCase):
         print(f"[LTX] NPU W8A8 ConvRot relative L2 {rel:.6f}")
         self.assertLess(rel, 0.02)
 
+    @unittest.skipUnless(os.environ.get("LTX_TEST_NPU"), "set LTX_TEST_NPU=npu:0 for hardware parity")
+    @torch.inference_mode()
+    def test_fused_convrot256_parity(self):
+        import torch_npu
+        from ltx_int8 import _get_convrot_quant_op, _rotation
+
+        device = torch.device(os.environ["LTX_TEST_NPU"])
+        torch_npu.npu.set_device(device)
+        op = _get_convrot_quant_op()
+        self.assertTrue(op, "libltx_convrot256_quant_910b3.so must load on Ascend NPU")
+
+        for dtype in (torch.bfloat16, torch.float16):
+            for m, k in ((0, 256), (1, 256), (19, 512), (35, 2048), (17, 3072), (65, 4096), (33, 8192), (19, 16384)):
+                x = torch.randn(m, k, dtype=dtype)
+                if m > 0:
+                    x[0].zero_()
+                if m > 1:
+                    x[1] *= 1e-4  # underflow pre-scale test
+                if m > 2 and dtype == torch.bfloat16:
+                    x[2] *= 1e4   # overflow pre-scale test (exceeds FP16 max)
+                x_npu = x.to(device)
+                q_fused, s_fused = op(x_npu)
+                self.assertEqual(q_fused.shape, (m, k))
+                self.assertEqual(s_fused.shape, (m,))
+                self.assertEqual(q_fused.dtype, torch.int8)
+                self.assertEqual(s_fused.dtype, torch.float32)
+                if m == 0:
+                    continue
+                h_f32 = _rotation(256, torch.device("cpu"), torch.float32)
+                rot_ref = (x.float().reshape(-1, 256) @ h_f32).reshape(m, k)
+                s_ref = rot_ref.abs().amax(dim=-1) / 127.0
+                dq_fused = q_fused.cpu().float() * s_fused.cpu().unsqueeze(-1)
+                self.assertEqual(float(q_fused[0].cpu().abs().max()), 0.0)
+                self.assertEqual(float(s_fused[0].cpu()), 0.0)
+                for row in range(1, m):
+                    denom = float(rot_ref[row].norm().clamp_min(1e-20))
+                    rel_dq = float((dq_fused[row] - rot_ref[row]).norm()) / denom
+                    rel_s = abs(float(s_fused[row].cpu()) - float(s_ref[row])) / max(float(s_ref[row]), 1e-20)
+                    self.assertLess(rel_s, 5e-3, f"scale mismatch dtype={dtype} m={m} k={k} row={row}: {rel_s}")
+                    self.assertLess(rel_dq, 0.03, f"dequant mismatch dtype={dtype} m={m} k={k} row={row}: {rel_dq}")
+
 
 if __name__ == "__main__":
     unittest.main()
