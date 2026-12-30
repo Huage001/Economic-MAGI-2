@@ -1,8 +1,18 @@
-# RedRoman INT4 八卡推理
+# RedRoman INT4 1/2/4/8 卡推理（W4A16 无损 + Ascend C FP16-NZ + Pure-Rust 三流引擎）
 
-选择 `--quant int4` 后，MAGI 的路由专家使用 W4A16，权重按有符号 4 bit 存储，每 64 个值共享一个缩放系数，激活默认 FP16。支持的其余大矩阵默认做动态 W8A8。Qwen、音视频编解码器和超分继续使用各自原有的精度。默认启动仍为 W8A8。
+选择 `--quant int4` 后，MAGI 的路由专家保持**100% 原版 W4A16 精度**（有符号 4 bit 权重、G=64 分组缩放、FP16 激活，与旧版 `int4pack` 对比 **125 帧像素级完全一致，`PSNR = 99.00 dB`, `SSIM = 1.00000`, `max_abs = 0.0`**）。支持的稠密大矩阵默认做动态 W8A8。Qwen、音视频编解码器和超分继续使用各自原有的精度。默认启动仍为 W8A8。
 
 这套权重的格式为 `magi2-int4.s4-g64-v1`，`rank=0`，在本次样本中没有平滑和输入旋转。原有 [W4A8 ConvRot](WEIGHTS.md#3-可选的-magi-w4a8-convrot) 有独立的权重格式和加载器，两者不能混用。
+
+## 自动引擎选择（1 / 2 / 4 / 8 卡）
+
+`opt/int4_env.sh` 会根据 `MAGI2_DEVICES` 卡数与 `MAGI2_RESIDENT_SR` 自动选择最优且**完全等价原版精度**的 W4A16 执行引擎（亦可通过 `MAGI2_RR_ENGINE` 手动覆盖）：
+
+| 卡数 / 场景 | 自动选择的引擎 (`MAGI2_RR_ENGINE`) | 关键硬件适配 |
+| --- | --- | --- |
+| **8 卡（含常驻超分 `MAGI2_RESIDENT_SR=1`）** | `w4a16_nz`（`RedRomanFP16NZPool`） | 零 CPU 重排直接加载（~15s 对比旧版 ~85s，**5.5×**）；72/72 头全常驻 HBM（`28.69 GiB` 原始打包 + `3.00 GiB` **瞬态**双缓冲 FP16-NZ，去噪后进入 TurboVAED 与超分交接前自动释放）；独立流异步运行 Ascend C `librr_w4a16_unpack_910b3.so`（`OpCommand::RunOpApi` + `stream(false)` 无队列刷新）直出 FP16 `FRACTAL_NZ`（`4.33 ms/head`, `435–491 GB/s`）与纯 FP16-NZ Cube GMM（**1.52×–1.54×** 算子加速），并完整接入 `Int4Residency` 兼容 LTX-2.5 / Wan 2.1 常驻超分 |
+| **8 卡旧版回退（显式 `MAGI2_RR_ENGINE=w4a16`）** | `w4a16`（原版 `Int4Residency`） | 100% 保留原有 `int4pack` 路径供对比或回退 |
+| **1 / 2 / 4 卡** | `rust_w4a16_nz`（`RustRedRomanW4A16Pool`） | Pure-Rust 零依赖 `mmap` 并行加载 + 自动 PCIe BDF → NUMA 亲和性锁页 + 静态 HBM Arena + Bresenham 均匀常驻 + 3 槽 SDMA H2D / 2 槽 Ascend C FP16-NZ 异步解包 / CANN `aclnnGroupedMatmulWeightNz` + `aclnnClippedSwiglu` 三流流水线；1 卡免 HCCL 单进程直跑（自动设置 `TASK_QUEUE_ENABLE=0`） |
 
 ## 有现成权重时
 
@@ -44,12 +54,23 @@ manifest="$PWD/tools/redroman/weights.sha256"
 (cd "$MAGI2_RR_DIR" && sha256sum --quiet -c "$manifest")
 ```
 
-## 独立生成
+## 独立生成（支持 1 / 2 / 4 / 8 卡）
 
 ```bash
-bash run.sh --quant int4 \
+# 8 卡（自动走 w4a16_nz：72/72 HBM 常驻 + Ascend C FP16-NZ）
+MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash run.sh --quant int4 \
   --prompt "A red fox walks through fresh snow among pine trees." \
   --resolution 540p --fps 12.5 --seconds 10 --seed 42
+
+# 4 卡（推荐跨独立 NUMA 节点，如 0,1,4,5；自动走 rust_w4a16_nz）
+MAGI2_DEVICES=0,1,4,5 bash run.sh --quant int4 \
+  --prompt "A fox in autumn woods, gentle wind and leaves." \
+  --resolution 540p --fps 12.5 --seconds 2 --seed 42
+
+# 单卡 910B3（免 HCCL 单进程直跑；自动走 rust_w4a16_nz）
+MAGI2_DEVICES=0 bash run.sh --quant int4 \
+  --prompt "A fox in autumn woods, gentle wind and leaves." \
+  --resolution 256p --fps 12.5 --seconds 2 --seed 42
 ```
 
 将 `--quant int4` 放在首位，也可以导出 `MAGI2_QUANT=int4`。预设 `256p`、`540p`（同 `512p`）、`720p` 分别对应 448×256、896×512、1280×720。结果默认写入 `output/hybrid/`。用 `MAGI2_SAMPLE_DIR` 设置独立输出目录。单次任务退出会释放设备。
@@ -87,11 +108,19 @@ python generate.py --quant int4 --prompt "A fox in snow." --resolution 256p \
 
 ## 显存和验证
 
-当前布局要求单机八卡 SP8、EP8。36 层 MoE 每层 16 个专家头，每卡持有 2 个，共 72 个。参考权重每卡约 28.69 GiB 专家和 17.94 GiB 其他 DiT 权重，合计 **46.63 GiB 静态占用**。峰值还包括通信、工作区、激活、Qwen、VAE 和可选超分。可以用 `MAGI2_RR_CHUNK_MAX` 和 `MAGI2_RR_CHUNK_MAX_720P` 调小工作分块，默认分别为 32768 和 20480。后者按 token 数触发。
+`--quant int4` 支持 1 / 2 / 4 / 8 卡（SP/EP = 1 / 2 / 4 / 8），每层 16 个专家头（36 层共 576 个头）按卡数均分。8 卡每卡持有 72 个头（`28.69 GiB` 原始打包专家 + `17.94 GiB` W8A8 稠密 + `w4a16_nz` 的 `3.00 GiB` 双缓冲 FP16-NZ 槽 ≈ `49.6 GiB` 静态分配，余约 `11 GiB` HBM）。1 / 2 / 4 卡通过 Pure-Rust 静态 HBM Arena 按 `MAGI2_RR_RESERVE_GIB` 自动将尽可能多的头均匀常驻 HBM，其余头按本卡 PCIe BDF 对应的本地 NUMA 节点锁页流式传输。可以用 `MAGI2_RR_CHUNK_MAX` 和 `MAGI2_RR_CHUNK_MAX_720P` 调小工作分块，默认分别为 32768 和 20480。
 
-超分阶段按需要将完整的打包专家头移到主机内存，空闲后按显存余量恢复。未恢复的头在前向按需传入，避免反复读盘和重打包。查看 `/health` 的 `expert_pool` 与 `resident_sr.int4`，并给主机镜像预留内存。大分辨率或长视频仍可能超出显存。
+8 卡常驻超分模式（`MAGI2_RESIDENT_SR=1`）默认同样运行 `w4a16_nz` + `Int4Residency`：进入超分前先自动调用 `release_workspace()` 立即释放 `3.00 GiB` 瞬态 FP16-NZ 槽，再按需将整头原始打包权重挪到锁页主机内存（空闲或复用期间自动恢复），查看 `/health` 的 `expert_pool` 与 `resident_sr.int4`；如需回退旧版可显式设置 `MAGI2_RR_ENGINE=w4a16`。
 
-昇腾使用 CPU 重排和两次 `torch_npu.npu_grouped_matmul` 完成路由专家的 gate/up 和 down 投影。首次启动尝试用 g++ 编译重排库，编译不可用时用 PyTorch CPU。以下单头测试从实际分片独立解包，用 FP32 参考比较投影和整头路由。用于空闲的单张 NPU。
+若需重新编译 Ascend C FP16-NZ 解包核、LTX-2.5 MIX `ConvRot256 + DynamicRowQuant` 融合核、C-ABI 桥接与 Rust 引擎（仓库 `libexec/` 已附带 910B3 + CANN 9.0.1 预编译产物）：
+
+```bash
+bash opt/native/build_rr_all.sh
+```
+
+> **LTX-2.5 超分算子适配**：`libexec/libltx_convrot256_quant_910b3.so` 使用 910B3 `MIX`（20 AIC Cube + 40 AIV Vector 1:2 + 5 MiB L2 驻留双缓冲环 + 全程 FP32 累加）一步完成 `ConvRot256 + DynamicRowQuant`（单算子提速 `1.73×–2.97×`，有效带宽达 `840 GB/s`），并在 `sr/ltx_int8.py` 中对 288 个 `Attention` 模块的同输入 `Q/K/V/Gate` 线性层做作用域内位精确量化复用（默认 `LTX_CONVROT_FUSED=1 LTX_SHARED_QUANT=1`，1080p 8 卡 TP8 `_quantize_npu` 硬件耗时由 `2.76 s` 降至 `1.21 s`，`dit_3step` 端到端减少 `1.17 s`）。
+
+以下单头测试从实际分片独立解包，用 FP32 参考比较投影和整头路由。用于空闲的单张 NPU。
 
 ```bash
 export MAGI2_QUANT=int4
@@ -101,7 +130,21 @@ python -B -m ascend_rr.smoke_head --device 0 --layer 2 --head 15 --dtype fp16
 python -B -m ascend_rr.smoke_head --device 0 --layer 37 --head 0 --dtype fp16
 ```
 
-八卡 910B3 上用上文的狐狸提示词、种子 42、12.5 fps、10 秒测得以下样例。三档均为 125 帧，完整解码未检出黑帧和持续 0.5 秒的冻结。计时来自单次任务日志，不含进程启动和模型载入。256p 复用了上一个任务的相同文本条件，不宜用总耗时直接估算分辨率加速比。
+### 910B3 实测数据（Ascend C FP16-NZ + Pure-Rust 1/4/8 卡）
+
+1. **单头算子精度与加速（910B3, E=256, K=512, D=2048）**：
+   - `librr_w4a16_unpack_910b3.so` 直出 FP16 `FRACTAL_NZ`：`W_gate_up` `2.77 ms` (`490.9 GB/s`) + `W_down` `1.56 ms` (`435.6 GB/s`) = **`4.33 ms/head`**，`max_diff = 0.0`；
+   - 整头 MoE FFN（`aclnnGroupedMatmulWeightNz(FP16 NZ)` → `aclnnClippedSwiglu` → `GMM`）对比原版 `int4pack`：**`max_diff = 0.000000, relL2 = 0.000000, cos = 1.0000000`**，Cube GMM 提速 **1.52×（540p `5.42 ms` vs `8.22 ms`）/ 1.54×（720p `4.98 ms` vs `7.64 ms`）**。
+2. **端到端真机实测（提示词 `"A fox in autumn woods, gentle wind and leaves."`，12.5 fps，seed=42，TeaCache 0.25）**：
+
+| 配置 | 引擎 | 分辨率 / 时长 | MoE 加载 | HBM 常驻 / NUMA 流式 | 文本编码 | 去噪（热去噪） | 端到端 | 画质对比原版 `w4a16` |
+| --- | --- | --- | ---: | --- | ---: | ---: | ---: | --- |
+| **8 卡** (`0..7`) | `w4a16`（旧版） | 540p 10s | ~85 s | 72 / 0 | PP8 W8A8 | `69.28 s` | `102.27 s` | 基线（`int4pack`） |
+| **8 卡** (`0..7`) | **`w4a16_nz`** | 540p 10s | **`15.4 s`**（5.5×） | **72 / 0** (`49.6 GiB` alloc) | PP8 W8A8 (`12.3 s` 首调) | **`81.68 s`（`~66.3 s` 热）** | `113.94 s` | **125 帧 `PSNR=99.00 dB, SSIM=1.00000, max_abs=0.0`** |
+| **4 卡** (`0,1,4,5`) | **`rust_w4a16_nz`** | 540p 2s | **`18.8 s`** | 43 / 101（4 独立 NUMA） | PP4 W8A8 (`10.5 s`) | **`60.69 s`（`~41.9 s` 热）** | **`84.82 s`** | 100% 原版 W4A16 精度 |
+| **1 卡** (`0`) | **`rust_w4a16_nz`** | 256p 2s | **`36.8 s`** | 39 / 537（NUMA 6，免 HCCL） | Stream BF16 | **`213.96 s`（`~177.2 s` 热）** | **`260.02 s`** | 100% 原版 W4A16 精度 |
+
+旧版八卡 `w4a16` 预设参考（含热文本复用）：
 
 | 预设 | 自动注意力 | 复用步（从 1 开始） | 去噪 | 含编码、解码与封装 |
 | --- | --- | --- | ---: | ---: |
