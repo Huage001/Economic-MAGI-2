@@ -79,9 +79,9 @@ bash example.sh --quant int8
 
 - 默认 `--source auto` 优先使用已有成品。如有未完成的量化则继续转换，否则直接下载 INT4-G64。换配方请使用新目录。`--source local` 只读本地量化成品，另设 `MAGI2_SR_SOURCE=local` 可让超分也只做本地校验。
 - `int8` 和 `w8a8` 使用 [vLLM 官方动态 INT8 策略](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py)。加载时对权重按输出通道对称量化，推理时对激活按 token 动态量化。路由和输出头保留浮点，无需校准语料或安装 vLLM。可通过 `MAGI2_W8A8_CACHE` 缓存打包结果。
-- 四位转换参考 [RedRoman 量化脚本](https://github.com/RedRoman/MAGI-2-INT4)。首次自动采集激活峰值，也可通过 `RR_CALIBRATION` 指定统计文件。G64 对每个专家的通道进行平滑，按 64 元素分组拟合有符号 INT4 的最小均方误差尺度。910B 上校准 G64 使用 W4A16。八卡默认让压缩专家常驻，少卡使用分块 FP16-NZ 加载。带平滑的分片要求正确应用逆缩放，不能强制走旧的 Rust 无逆缩放路径。详见 [910B](docs/910B.md) 和 [INT4](docs/INT4.md)。
+- 四位转换参考 [RedRoman 量化脚本](https://github.com/RedRoman/MAGI-2-INT4)。首次自动采集激活峰值，也可通过 `RR_CALIBRATION` 指定统计文件。G64 对每个专家的通道进行平滑，按 64 元素分组拟合有符号 INT4 的最小均方误差尺度。910B 上校准 G64 使用 W4A16。八卡默认让压缩专家常驻，少卡使用分块 FP16-NZ 加载。带平滑的分片要求正确应用逆缩放，不能强制走旧的 Rust 无逆缩放路径。详见 [910B](docs/910B_zh.md) 和 [INT4](docs/INT4_zh.md)。
 
-详见[基础权重](docs/WEIGHTS.md)和[量化配方](docs/QUANT_RECIPES.md)。`python prepare_base.py --aux --check` 可检查文件大小，追加 `--verify` 校验已有文件的哈希。
+详见[基础权重](docs/WEIGHTS_zh.md)和[量化配方](docs/QUANT_RECIPES_zh.md)。`python prepare_base.py --aux --check` 可检查文件大小，追加 `--verify` 校验已有文件的哈希。
 
 ## 3. 准备超分权重
 
@@ -106,7 +106,7 @@ python sr/assets.py --backend wan21
 bash example.sh --sr-backend wan21 --sr-scale 2
 ```
 
-默认无需手填链接。若要覆盖个别来源，将下例保存为 `sources.json`，通过 `--config sources.json` 或 `MAGI2_SR_CONFIG` 指定。已有旧格式文件仍可成对复用。详见[超分权重说明](docs/SR_ASSETS.md)。
+默认无需手填链接。若要覆盖个别来源，将下例保存为 `sources.json`，通过 `--config sources.json` 或 `MAGI2_SR_CONFIG` 指定。已有旧格式文件仍可成对复用。详见[超分权重说明](docs/SR_ASSETS_zh.md)。
 
 ```json
 {
@@ -154,7 +154,7 @@ bash opt/serve_magi2.sh stop
 - 直接调用 `generate.py` 默认只出原片，加 `--sr` 启用 LTX。精度在服务启动前指定。服务端口默认 8088，可通过 `MAGI2_API_PORT` 修改。
 - 全注意力保留本地 Q，合并 KV 后只做一次 All-Gather。`MAGI2_ATTN_SP=ulysses` 可切回两次 All-to-All。稀疏注意力走 Ulysses，前 4 步 Spark-H3、后 12 步块稀疏，后端为 [Ascend-H3](https://github.com/Huage001/Ascend-H3) + AscendC BSA。`MAGI2_SPARK_KEEP` 和 `MAGI2_BLOCK_KEEP` 默认均为 0.10。服务默认 `MAGI2_TEACACHE_THRESHOLD=0.25`，`MAGI2_TEACACHE_MAX_SKIP=1`。
 - MAGI 做序列并行和 MoE 专家分片。常驻 LTX 做张量并行，视频自注意力保留 20% 的块。文本直接读取固定条件。音频参与每一步前向，始终不加噪、不更新。25 fps 原片跳过时间放大器。
-- 示例默认在八卡常驻 LTX，少卡则先释放原片模型再超分。设置 `MAGI2_RESIDENT_SR=0` 可显式分阶段运行。Wan 默认分阶段执行，只需准备对应的 16 份文件。详见[分阶段超分](sr/COLD.md)和[高级参数](docs/USAGE.md)。
+- 示例默认在八卡常驻 LTX，少卡则先释放原片模型再超分。设置 `MAGI2_RESIDENT_SR=0` 可显式分阶段运行。Wan 默认分阶段执行，只需准备对应的 16 份文件。详见[分阶段超分](sr/COLD.md)和[高级参数](docs/USAGE_zh.md)。
 - 在仓库根目录用 `python -B -m unittest test_example test_generate test_prepare_base test_prepare_quant sr.test_assets` 做离线检查。
 
 ## 来源与修改

@@ -1,23 +1,25 @@
-# MAGI-2 量化准备
+# Preparing quantized MAGI-2 weights
 
-三个分支共用 `prepare_quant.py`。从仓库根目录执行 `source env.sh`。启动器会优先复用本地成品，缺失时按下表准备。预量化模型包含 DiT 和音频统计。Qwen 和 VAE 另用 `python prepare_base.py --aux` 准备，约 55.34 GiB。超分依赖见[超分资源](SR_ASSETS.md)。
+**English** · [中文](QUANT_RECIPES_zh.md)
 
-| 分支 | `--quant` | 本地目录变量及默认位置 | 默认来源 |
+All three branches use `prepare_quant.py`. Run `source env.sh` from the repository root. The launcher checks for a local checkpoint first, then uses the source below. A prequantized checkpoint includes the DiT and audio statistics. Run `python prepare_base.py --aux` to prepare Qwen and the VAEs separately (about 55.34 GiB). See [super-resolution assets](SR_ASSETS.md) for the remaining dependencies.
+
+| Branch | `--quant` | Directory variable and default | Default source |
 |---|---|---|---|
-| main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)，约 265.01 GiB |
-| Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)，约 264.31 GiB |
-| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | [NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂无成品。发布前用 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 本地校准并转换 |
-| 三个分支 | `w8a8` 或 `int8` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 加载原始 BF16 时动态量化 |
+| main, Ascend910B | `int4` | `MAGI2_RR_DIR`, `$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64), about 265.01 GiB |
+| Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`, `$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4), about 264.31 GiB |
+| main | `nvfp4` | `MAGI2_NVFP4_DIR`, `$MAGI2_CKPT_ROOT/nvfp4` | The [NVFP4 directory](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is ready. Until the weights are published, calibrate and convert [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) locally. |
+| All three | `w8a8` or `int8` | `MAGI2_BF16_DIR`, `$MAGI2_CKPT_ROOT/base` | Quantize the original BF16 weights at load time. |
 
-## 下载与本地加载
+## Downloading or reusing a local checkpoint
 
-下载已发布的四位成品时，按当前分支选择一条命令。下列地址都是内置默认值，`--url` 可以省略。每次只下载指定精度目录的模型文件，不要求先下载 BF16。
+For a released four-bit checkpoint, run the setup commands and choose the download command for your branch. The URLs shown are built in, so you can omit `--url`. The downloader fetches only the selected precision folder. You can skip the BF16 download.
 
 ```bash
 source env.sh
 python prepare_base.py --aux
 
-# main 或 Ascend910B
+# main or Ascend910B
 python prepare_quant.py --quant int4 --source download \
   --url hf://Huage001/Economic-MAGI-2/INT4-G64
 
@@ -26,53 +28,53 @@ python prepare_quant.py --quant mxfp4 --source download \
   --url hf://Huage001/Economic-MAGI-2/MXFP4
 ```
 
-`main` 分支已内置 `hf://Huage001/Economic-MAGI-2/NVFP4`。当前请按[从 BF16 转换](#从-bf16-转换)准备 NVFP4。成品发布后，准备好 `--aux` 即可运行 `python prepare_quant.py --quant nvfp4 --source download`。
+The `main` branch also has a built-in source for NVFP4, `hf://Huage001/Economic-MAGI-2/NVFP4`. Until the weights are available, follow [Converting from BF16](#converting-from-bf16). After publication, prepare `--aux` and run `python prepare_quant.py --quant nvfp4 --source download`.
 
-已有本地成品时可直接指定对应目录。未指定 `MAGI2_RR_DIR` 时，保留对 `int4-g64`、相邻 G64 目录、`ckpt/int4` 和旧版 RedRoman 目录的搜索顺序。需要更换版本或配方时请指向新目录。准备好全部依赖后，以下命令可完整离线运行。
+For a local checkpoint, set the matching directory variable. If `MAGI2_RR_DIR` is unset, the launcher checks `int4-g64`, adjacent G64 directories, `ckpt/int4` and legacy RedRoman directories in that order. Select a fresh directory when changing versions or recipes. Once all dependencies are in place, these commands work offline.
 
 ```bash
 python prepare_base.py --aux --check
 MAGI2_SR_SOURCE=local bash example.sh --source local
 ```
 
-`--source` 优先于 `MAGI2_QUANT_SOURCE`，其次读取 `MAGI2_INT4_SOURCE`、`MAGI2_MXFP4_SOURCE` 或 `MAGI2_NVFP4_SOURCE`。下表适用于四位模型。目录已有成品时始终优先复用，推理前再检查分片。
+The launcher reads `--source` first, then `MAGI2_QUANT_SOURCE`, then the precision-specific setting (`MAGI2_INT4_SOURCE`, `MAGI2_MXFP4_SOURCE` or `MAGI2_NVFP4_SOURCE`). The modes below apply to four-bit checkpoints. The launcher always reuses a complete checkpoint at the destination and checks the shards before inference.
 
-| 模式 | 缺少成品时的行为 |
+| Mode | Behavior when the checkpoint is missing |
 |---|---|
-| `auto`（默认） | 续跑未完成的转换或下载。首次准备时，从对应的 G64、MXFP4 或 NVFP4 子目录下载 |
-| `local` | 立即报缺失文件，不下载，不量化 |
-| `download` | 从 Hub 下载已发布的 G64、MXFP4 或 NVFP4 成品 |
-| `quantize` | 从本机 BF16 加载，按需采集激活峰值，转换并保存 |
+| `auto` (default) | Resume an interrupted conversion or download. On first use, download the corresponding G64, MXFP4 or NVFP4 folder. |
+| `local` | Report missing files immediately. Skip downloads and quantization. |
+| `download` | Fetch the published G64, MXFP4 or NVFP4 checkpoint from the Hub. |
+| `quantize` | Load local BF16 weights, collect activation maxima if needed, convert and save the result. |
 
-NVFP4 与 MXFP4 采用相同的下载流程。若目标修订的权重尚未发布完整，下载会中止。需要从 BF16 本地转换时，使用 `--source quantize`。
+NVFP4 and MXFP4 follow the same download procedure. The downloader stops if the selected revision is incomplete. Use `--source quantize` for local BF16 conversion.
 
-`MAGI2_INT4_URL`、`MAGI2_MXFP4_URL` 或 `MAGI2_NVFP4_URL` 可覆盖默认来源，支持 Hugging Face 仓库 ID、`hf://` 路径或 HTTPS 仓库目录链接。留空仍使用内置目录。可用 `--revision`、`MAGI2_INT4_REVISION`、`MAGI2_MXFP4_REVISION` 或 `MAGI2_NVFP4_REVISION` 指定修订。下载锁定首次解析的提交，默认并发 16 个文件，`MAGI2_DOWNLOAD_WORKERS` 可调整。中断后重跑原命令。
+Override a source with `MAGI2_INT4_URL`, `MAGI2_MXFP4_URL` or `MAGI2_NVFP4_URL`. Each accepts a Hugging Face repository ID, an `hf://` path or an HTTPS directory link. An empty value selects the built-in folder. Choose a revision with `--revision`, `MAGI2_INT4_REVISION`, `MAGI2_MXFP4_REVISION` or `MAGI2_NVFP4_REVISION`. The downloader pins the first resolved commit and transfers up to 16 files concurrently by default. Adjust `MAGI2_DOWNLOAD_WORKERS` to change concurrency. Rerun the same command after an interruption.
 
-INT4-G64 和 MXFP4 目录的核心文件均为 1152 个专家分片、41 个稠密分片、音频统计和两份索引，共 1196 个。下载后检查分片头和索引。有 `SHA256.json` 时，核对清单覆盖范围并计算两份索引及音频统计的哈希。首次下载时可设置 `MAGI2_VERIFY_HASHES=1` 全量校验，额外读取整套权重。通过校验后才将临时目录改名。
+INT4-G64 and MXFP4 each contain 1,196 core files, including 1,152 expert shards, 41 dense shards, audio statistics and two indexes. After download the launcher checks the shard headers and indexes. When `SHA256.json` is present, it checks that the ledger covers all required files and hashes the two indexes and audio statistics. Set `MAGI2_VERIFY_HASHES=1` on the initial download to verify every hash. This reads the full checkpoint again. The launcher renames the staging directory only after verification succeeds.
 
-## 从 BF16 转换
+## Converting from BF16
 
-先用 `python prepare_base.py --all` 准备完整原始模型和辅助模型，合计约 954.15 GiB，另需为转换结果预留空间。若已有相同文件，脚本按清单复用。校准时需要空闲设备，已有合适的激活统计可跳过采集。只准备权重时按分支任选一条转换命令。
+Run `python prepare_base.py --all` to prepare the full original checkpoint and auxiliary models (about 954.15 GiB). Reserve additional space for the converted output. The script reuses existing files that match the manifest. Calibration requires idle devices. You can skip collection if you already have suitable activation statistics. To prepare weights without running inference, choose one conversion command for your branch.
 
 ```bash
 source env.sh
 export MAGI2_DEVICES=0,1,2,3
 python prepare_base.py --all
-# main 或 Ascend910B
+# main or Ascend910B
 python prepare_quant.py --quant int4 --source quantize
-# main（NVIDIA A100）
+# main (NVIDIA A100)
 python prepare_quant.py --quant nvfp4 --source quantize
 # Ascend950
 python prepare_quant.py --quant mxfp4 --source quantize
 ```
 
-也可以由 `bash example.sh --source quantize` 在启动时转换当前分支的默认四位精度。在 main 分支使用 NVFP4 时，执行 `bash example.sh --quant nvfp4 --source quantize`。动态 INT8 使用 `bash example.sh --quant w8a8`，无需预先生成量化副本。
+To convert the default four-bit format for your branch at startup, run `bash example.sh --source quantize`. For NVFP4 on `main`, run `bash example.sh --quant nvfp4 --source quantize`. For dynamic INT8, run `bash example.sh --quant w8a8`. The loader quantizes directly from BF16.
 
-## 配方
+## Quantization recipes
 
-- **动态 INT8** 采用 [vLLM Ascend 官方示例](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py) 的 [INT8 预设](https://github.com/vllm-project/compressed-tensors/blob/main/src/compressed_tensors/quantization/quant_scheme.py)。加载 BF16 时，每个进程按输出通道对本地专家和适用的稠密投影做对称量化，推理时激活按 token 动态量化。保留浮点路由和输出头，无需语料校准。MAGI 的专家参数是三维张量，仓库使用等价的分行打包和对应设备的动态算子，不依赖 vLLM 运行时。默认不写 INT8 副本，可选 `MAGI2_W8A8_CACHE`。独立工具 `python opt/quant/w8a8_int8_dynamic_moe.py --plan` 可估算跨卡数复用缓存的空间。Ascend950 旧缓存与新权重尺度不同，首次使用时会生成新键。
-- **INT4 G64** 按 [RedRoman 的量化方法](https://github.com/RedRoman/MAGI-2-INT4) 采集 36 层 Gate/Up 和 Down 的逐专家、逐通道峰值。默认使用三条提示词、448×256、12.5 fps、10 秒、去噪步号 0/5/10/15。用 `RR_CALIBRATION` 指定 72 个张量的统计文件。先平滑，再按 64 元素分组拟合带符号 INT4 的最小均方误差尺度。平滑乘数为权重峰值与激活峰值之比的平方根，限制在 [1/32, 32]，未观测的通道取 1。Ascend910B 使用 W4A16。main 在 A100 上设置 `MAGI2_RR_ACT_BITS=4` 启用原生有符号 INT4 W4A4。
-- **NVFP4** 用 `MAGI2_NVFP4_CALIB` 指定统计文件。默认复用 G64 的采集器，Gate/Up 在每个 MoE Head 内共享 256 个专家的通道峰值，平滑指数 0.25，Down 不平滑。随后进行 H32 旋转、E2M1 量化和每 16 元素 E4M3 尺度编码。A100 无原生 NVFP4 矩阵乘指令，`MAGI2_NVFP4_BACKEND=auto` 使用保留 W4A4 舍入的参考实现，解量化后做 BF16 矩阵乘，性能与原生 INT4 不同。
-- **MXFP4** 用 `MAGI2_MXFP4_CALIB` 指定统计文件。默认采集同样三条提示词的 4 秒样本，仅需要 36 个 Gate/Up 峰值张量。Head 共享指数 0.25 的平滑乘数，Down 不平滑，执行 H32 旋转、32 元素分组和 950 原生动态 MX 量化。NVFP4 与 MXFP4 参数布局不同，成品不能互换。
+- **Dynamic INT8** uses the [INT8 preset](https://github.com/vllm-project/compressed-tensors/blob/main/src/compressed_tensors/quantization/quant_scheme.py) from the [official vLLM Ascend example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py). At BF16 load time each rank symmetrically quantizes its local experts and eligible dense projections per output channel. During inference the kernels dynamically quantize activations per token. Routing and the output head remain in floating point. No calibration corpus is required. MAGI stores expert parameters in three-dimensional tensors. This repository implements equivalent row-wise packing and device-specific dynamic operators without a vLLM runtime dependency. By default it skips writing an INT8 copy. Set `MAGI2_W8A8_CACHE` to enable caching. Run `python opt/quant/w8a8_int8_dynamic_moe.py --plan` to estimate the storage for a cache shared across device counts. Older Ascend950 caches use different weight scales, so the first run creates a new key.
+- **INT4 G64** follows the [RedRoman recipe](https://github.com/RedRoman/MAGI-2-INT4). It collects per-expert, per-channel peaks for the Gate/Up and Down projections in 36 layers. Defaults are three prompts, 448×256, 12.5 fps, 10 seconds and denoising steps 0/5/10/15. Set `RR_CALIBRATION` to the file containing 72 statistics tensors. After smoothing, the converter fits signed INT4 scales by minimizing mean squared error in groups of 64 elements. The smoothing multiplier is `sqrt(weight_peak / activation_peak)`, clamped to [1/32, 32]. Unobserved channels use 1. Ascend910B runs W4A16. On A100 with `main`, set `MAGI2_RR_ACT_BITS=4` for native signed INT4 W4A4.
+- **NVFP4** reads statistics from `MAGI2_NVFP4_CALIB`. By default it reuses the G64 collector. The 256 experts in each MoE head share Gate/Up channel peaks. The smoothing exponent is 0.25 and Down stays unsmoothed. The converter applies an H32 rotation, E2M1 quantization and E4M3 scales per 16 elements. A100 lacks native NVFP4 matrix instructions. On A100, `MAGI2_NVFP4_BACKEND=auto` runs the reference path, which preserves W4A4 rounding, dequantizes and multiplies in BF16. Its performance differs from native INT4.
+- **MXFP4** reads statistics from `MAGI2_MXFP4_CALIB`. By default it collects 4-second samples for the same three prompts and needs only 36 Gate/Up peak tensors. Experts in each head share a smoothing multiplier with exponent 0.25. Down stays unsmoothed. This path uses an H32 rotation, groups of 32 elements and native dynamic MX quantization on the 950. NVFP4 and MXFP4 use incompatible parameter layouts.
 
-执行 `python -B -m unittest test_prepare_quant` 可离线检查来源选择、版本锁定与断点恢复。测试不会启动真实权重下载。
+Run `python -B -m unittest test_prepare_quant` to check source selection, revision pinning and interrupted downloads offline. The tests do not download real weights.

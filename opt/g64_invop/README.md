@@ -29,6 +29,6 @@ bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh status
 ```
 
-日志中的 `G64 inverse scaling=ascendc` 表示已加载融合实现。八卡 `w4a16` 可用 `MAGI2_RR_INV=torch` 对照原计算路径。1、2、4 卡使用 `w4a16_nz` 时需要 Ascend C 缩放算子，按[启动说明](../../docs/INT4.md)让脚本自动选引擎。没有逐专家逆缩放的旧权重不会调用该算子。默认从当前目录加载 `libmagi2_g64_inv.so`，也可通过 `MAGI2_G64_SO` 指定编译产物的完整路径。
+日志中的 `G64 inverse scaling=ascendc` 表示已加载融合实现。八卡 `w4a16` 可用 `MAGI2_RR_INV=torch` 对照原计算路径。1、2、4 卡使用 `w4a16_nz` 时需要 Ascend C 缩放算子，按[启动说明](../../docs/INT4_zh.md)让脚本自动选引擎。没有逐专家逆缩放的旧权重不会调用该算子。默认从当前目录加载 `libmagi2_g64_inv.so`，也可通过 `MAGI2_G64_SO` 指定编译产物的完整路径。
 
 自动分块时，`MAGI2_RR_CHUNK_MAX` 限制每块的输入 token 数，超过 65,536 个 token 的请求改用 `MAGI2_RR_CHUNK_MAX_720P`。先按上限确定块数，再均分 token。每个 token 路由到 8 个专家，算子的实际输入行数为每块 token 数的 8 倍。分块大小会影响矩阵乘法调用次数和峰值显存，不改变注意力保留比例、去噪步数或 TeaCache 设置。

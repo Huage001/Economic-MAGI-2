@@ -1,14 +1,16 @@
-# 校准版 RedRoman G64 W4A16
+# Calibrated RedRoman G64 W4A16
 
-`--quant int4` 选择 RedRoman 专家权重。每 64 个值共享一个缩放系数，专家激活使用 FP16，支持的稠密投影默认使用动态 W8A8。校准版为 `rank=0`、`smooth=true`、`smooth_alpha=0.5`、`mse_fit=true`。新旧两套权重的生成结果可能不同。
+**English** · [中文](INT4_zh.md)
 
-## 权重来源
+Use `--quant int4` to select RedRoman expert weights. Each group of 64 values shares one scale. Expert activations use FP16, and supported dense projections use dynamic W8A8 by default. The calibrated checkpoint uses `rank=0`, `smooth=true`, `smooth_alpha=0.5` and `mse_fit=true`. The new and legacy checkpoints may produce different results.
 
-先按[环境与权重](WEIGHTS.md)准备 Qwen 和音视频辅助模型，然后在仓库根目录执行。三种方式任选其一。
+## Weight sources
 
-- 已有校准权重时，直接指定本地目录 `MAGI2_RR_DIR`。
-- 默认从 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 下载校准版 G64，可另设 `MAGI2_INT4_REVISION`。预留约 265 GiB 和临时空间，执行 `bash convert_int4.sh --download`。下载中断后重复相同命令。
-- 自行校准时，执行 `python prepare_base.py --all` 准备完整官方 BF16 分片。先执行 `bash opt/quant/calibrate.sh --seconds 10`，再运行 `bash convert_int4.sh --calibrated`。脚本源自 [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4)。语料、自定义设备、统计格式、MSE 拟合和断点恢复详见[校准说明](../tools/redroman/CALIBRATION.md)。
+Follow the [setup and weights guide](WEIGHTS.md) to prepare Qwen and the auxiliary audio and video models. Choose one of the following three options and run the commands from the repository root.
+
+- If you already have calibrated weights, set `MAGI2_RR_DIR` to their local directory.
+- To download calibrated G64 weights from the default [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) folder, reserve about 265 GiB plus temporary space and run `bash convert_int4.sh --download`. You can set `MAGI2_INT4_REVISION` to select a revision. If the download stops, rerun the same command to resume.
+- To calibrate the model yourself, run `python prepare_base.py --all` to prepare all the official BF16 shards. Run `bash opt/quant/calibrate.sh --seconds 10` followed by `bash convert_int4.sh --calibrated`. The scripts are based on [RedRoman/MAGI-2-INT4](https://github.com/RedRoman/MAGI-2-INT4). See the [calibration guide](../tools/redroman/CALIBRATION.md) for details on the calibration corpus, device selection, statistics format, MSE fitting and resuming interrupted runs.
 
 ```bash
 export MAGI2_ASSETS=/data/MAGI-2
@@ -21,41 +23,45 @@ python prepare_quant.py --quant int4 --source download --url hf://Huage001/Econo
 bash run.sh --quant int4 --check
 ```
 
-`MAGI2_RR_DIR` 指向含 `magi2_int4.json` 和 `model.safetensors.index.json` 的目录。未指定时，先查找 `$MAGI2_CKPT_ROOT/int4-g64`，然后检查与 `MAGI2_ASSETS` 同级的新版目录，最后兼容旧的 `int4` 和 `MAGI-2-INT4-RedRoman/base`。多版本共存时建议显式指定路径，核对 `magi2_int4.json` 的 `smooth` 字段。预检会检查完整分片布局、辅助文件和卡数配置，运行 `python -m ascend_rr.check --root "$MAGI2_RR_DIR" --hashes` 可额外比对上游提供的哈希清单。
+Point `MAGI2_RR_DIR` at the directory containing `magi2_int4.json` and `model.safetensors.index.json`. If you omit it, the launcher checks `$MAGI2_CKPT_ROOT/int4-g64` first, then looks for the newer directories alongside `MAGI2_ASSETS`. It checks the legacy `int4` and `MAGI-2-INT4-RedRoman/base` locations last. If multiple versions are installed, set the path explicitly and check the `smooth` field in `magi2_int4.json`.
 
-## 设备与加载策略
+The preflight check verifies the full shard layout, auxiliary files and device count configuration. To compare the weights against the upstream hash manifest as well, run `python -m ascend_rr.check --root "$MAGI2_RR_DIR" --hashes`.
 
-| 卡数 | MAGI2_DEVICES 示例 | 每卡每层 MoE 头数 | 校准版自动引擎 | 文本编码 |
+## Devices and loading strategy
+
+| NPUs | Example MAGI2_DEVICES | MoE heads per layer per NPU | Engine selected automatically for calibrated weights | Text encoding |
 | ---: | --- | ---: | --- | --- |
 | 8 | `0,1,2,3,4,5,6,7` | 2 | `w4a16` | pp_w8a8 |
 | 4 | `0,1,2,3` | 4 | `w4a16_nz` | pp_w8a8 |
 | 2 | `0,1` | 8 | `w4a16_nz` | stream |
 | 1 | `0` | 16 | `w4a16_nz` | stream |
 
-- 八卡默认用打包的 INT4 权重直接计算。1、2、4 卡在 Qwen 卸载后按剩余显存创建专家池，保留一部分压缩权重在主机锁页内存，异步传输并用 Ascend C 解包到双缓冲的 FP16 FRACTAL_NZ 槽。首次请求包含这部分初始化耗时。进程组内 36 层共 576 个头，少卡模式需要数百 GiB 可用主机内存。
-- 两次投影均按真实路由使用对应的逆缩放。逆缩放向量按层和专家头常驻显存，避免与临时槽位错配。Gate/Up 前保留 BF16 输入，Down 前保留 FP16 输入，乘法用 FP32，最后转成 FP16。
-- `smooth=true` 时默认 `MAGI2_RR_INV=ascendc`。首次启动自动编译，共用一个代码目录时加文件锁。可按[算子说明](../opt/g64_invop/README.md)手动编译和校验。八卡 `w4a16` 可用 `MAGI2_RR_INV=torch` 做对照。旧 `rust_w4a16_nz` 没有逐专家输入缩放，只用于未校准且无旋转的旧权重。
-- 自动分块的校准版默认上限为 32768 token，单卡和双卡为 16384。超过 65536 token 时用 `MAGI2_RR_CHUNK_MAX_720P=12288`。实际块长按块数均分。每个 token 还要分发给 8 个专家，增大上限会提高临时显存需求。长序列在局部投影、重排和注意力处也会分块。
-- `MAGI2_RR_RESERVE_GIB` 用于给流式专家池之外的激活等预留显存。1、2、4 卡默认分别为 40、30、20 GiB。实际可行性还取决于可用 HBM、输入尺寸、时长和其他进程。
+- With eight NPUs, the default engine computes directly on packed INT4 weights. With 1, 2 or 4 NPUs, it offloads Qwen and sizes the expert pool to fit the remaining device memory. It keeps some compressed weights in pinned host memory, transfers them asynchronously and uses Ascend C to unpack them into double-buffered FP16 FRACTAL_NZ slots. The first request includes this initialization time. The process group holds 576 heads across 36 layers. Smaller configurations require hundreds of GiB of free host memory.
+- Both projections apply the inverse scale for the expert selected by routing. The inverse scale vectors stay in device memory, indexed by layer and expert head, so they stay aligned with the correct head as temporary slots are reused. The input stays in BF16 before Gate/Up and FP16 before Down. The runtime applies the inverse scales in FP32 and casts the scaled inputs to FP16.
+- With `smooth=true`, the default is `MAGI2_RR_INV=ascendc`. The operator compiles automatically at first launch. A file lock coordinates builds when processes share a code directory. See the [operator guide](../opt/g64_invop/README.md) for manual builds and verification. For a reference run with `w4a16` on eight NPUs, set `MAGI2_RR_INV=torch`. The legacy `rust_w4a16_nz` engine lacks per-expert input scaling and only supports older uncalibrated weights without rotation.
+- Automatic chunking for calibrated weights defaults to a limit of 32768 tokens, or 16384 on one or two NPUs. Sequences longer than 65536 tokens use `MAGI2_RR_CHUNK_MAX_720P=12288`. The runtime divides the tokens evenly across the resulting chunks. Each token goes to 8 experts, so raising the limit increases temporary memory use. For long sequences, the runtime also splits local projections, reordering and attention into chunks.
+- `MAGI2_RR_RESERVE_GIB` reserves device memory outside the streaming expert pool for activations and other allocations. The defaults are 40, 30 and 20 GiB for 1, 2 and 4 NPUs, respectively. Whether a run fits also depends on available HBM, input dimensions, duration and other processes.
 
-## 生成与超分
+## Generation and super-resolution
 
-`bash example.sh` 或无参数 `bash run.sh` 默认使用 G64 W4A16 生成 512p、10 秒、12.5 fps 原片，再做 LTX 两步超分。`bash example.sh --source quantize` 可在权重缺失时先校准并转换。下列带参数的 `run.sh` 只生成原片，沿用上文的设备与路径。
+By default, `bash example.sh` and `bash run.sh` without arguments use G64 W4A16 to generate a 10-second 512p base video at 12.5 fps, then run two steps of LTX super-resolution. If the weights are missing, `bash example.sh --source quantize` runs calibration and conversion first. The following `run.sh` command uses the device and path settings above and generates only the base video.
 
 ```bash
 bash run.sh --quant int4 --prompt "A fox in autumn woods." \
   --resolution 512p --fps 12.5 --seconds 10 --seed 42
 ```
 
-常驻 API 可复用加载的权重并导出后处理输入。
+The resident API service can reuse the loaded weights and export the inputs for post-processing.
 
 ```bash
 export MAGI2_RESIDENT_SR=0
 bash opt/serve_magi2.sh start
-# 等待服务就绪
+# Wait for the service to be ready.
 curl -fsS http://127.0.0.1:8088/health
 python generate.py --quant int4 --prompt "A fox in autumn woods." \
   --resolution 512p --seconds 10 --fps 12.5 --sparse --teacache --export-latent
 ```
 
-1、2、4、8 卡均可按[分阶段流程](../sr/COLD.md)在空闲设备上对同一份 `sample_000.wan.safetensors` 顺序运行 Wan 与 LTX。若复用原卡，确认服务没有进行中的请求后执行 `bash opt/serve_magi2.sh stop`。八卡也可启动 `MAGI2_RESIDENT_SR=1`，按[客户端说明](USAGE.md)选择后端。切换权重、卡数或常驻方式需重启服务。客户端的 `--quant` 用于避免误用已加载的其他模型。
+With 1, 2, 4 or 8 NPUs, follow the [staged workflow](../sr/COLD.md) to run Wan and LTX in sequence on idle devices using the same `sample_000.wan.safetensors` file. To reuse the original devices, wait until the service has no active requests, then run `bash opt/serve_magi2.sh stop`.
+
+With eight NPUs, you can also start the service with `MAGI2_RESIDENT_SR=1` and choose a backend as described in the [client guide](USAGE.md). Restart the service whenever you change the weights, device count or residency mode. The client's `--quant` option guards against accidentally using a different model already loaded by the service.
