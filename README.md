@@ -1,7 +1,7 @@
 <h1 align="center">Economic-MAGI-2</h1>
 
 <p align="center">
-  <strong>上海交通大学 · Shanghai Jiao Tong University</strong>
+  <img src="https://github.com/user-attachments/assets/a8d6ae59-c5e5-49d2-9f51-65884e594dbe" width="52" align="absmiddle" alt="SJTU">&nbsp;&nbsp;<strong>Shanghai Jiao Tong University</strong>
 </p>
 
 <p align="center">
