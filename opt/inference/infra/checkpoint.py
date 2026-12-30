@@ -182,14 +182,6 @@ def _load_w4a8_convrot(
                         + packed.codebook.nbytes + packed.pair_lut.nbytes
                     )
                 elif kind == "w4a8_moe":
-                    if os.getenv("MAGI2_RUST_MOE", "0") == "1":
-                        if not isinstance(module, MultiHeadMoE):
-                            raise TypeError(f"{key_or_prefix}: expected MultiHeadMoE, got {type(module)}")
-                        model._w4a8_ckpt_dir = str(ckpt_dir)
-                        module._is_w4a8 = True
-                        module._rust_moe = True
-                        module._parameters.pop(attr, None)
-                        continue
                     cfg = json.loads(bytes(f.get_tensor(key_or_prefix + ".comfy_quant").tolist()))
                     if cfg.get("format") != "asym_w4a8_int8" or not cfg.get("convrot") or cfg.get("convrot_groupsize") != 256:
                         raise ValueError(f"{key_or_prefix}: unsupported comfy_quant config {cfg}")
@@ -228,109 +220,17 @@ def _load_w4a8_convrot(
     if reused_layers:
         _apply_reused_layers(model, reused_layers)
 
-    dense_mode = _maybe_upgrade_w4a8_dense(model, device)
-
     model._loaded_layer_info = {
         "total_layers": config.num_layers,
         "real_layers": config.num_layers - len(reused_layers),
         "reused_layers": sorted(reused_layers.keys()),
         "partial": bool(reused_layers),
         "quant_mode": "w4a8_convrot",
-        "dense_mode": dense_mode,
-        "rust_moe": os.getenv("MAGI2_RUST_MOE", "0") == "1",
     }
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise RuntimeError("unmaterialized tensor after W4A8 checkpoint load")
-    print_rank_0(f"[magi2][W4A8] loaded {len(targets)} logical weights from {ckpt_dir} (dense={dense_mode})")
+    print_rank_0(f"[magi2][W4A8] loaded {len(targets)} logical weights from {ckpt_dir}")
     return model.eval()
-
-
-def _maybe_upgrade_w4a8_dense(model: Magi2Transformer, device: torch.device) -> str:
-    """Optionally replace selected W4A8 dense projections with lossless 42.5 dB W8A8-NZ from BF16 base.
-
-    Controlled by MAGI2_W4A8_DENSE_MODE:
-      - w4a8: keep all dense layers in packed W4A8 (lowest HBM ~10.1 GiB/rank, best for 1-card 720p)
-      - hybrid_attn_mlps: upgrade 40x Attention + L0/L1/L38/L39 dense MLPs to W8A8-NZ (+3.7 GiB, big SSIM gain)
-      - hybrid_all_dense: upgrade all dense projections to W8A8-NZ (+7.8 GiB)
-      - hybrid_attn_shared: upgrade Attention + shared/modality experts to W8A8-NZ
-      - auto: use hybrid_attn_mlps when BF16 base checkpoint is present, else fall back to w4a8
-    """
-    req_mode = os.getenv("MAGI2_W4A8_DENSE_MODE", "w4a8").strip().lower()
-    if req_mode in ("", "w4a8"):
-        return "w4a8"
-    valid_hybrid = ("hybrid_attn_mlps", "hybrid_all_dense", "hybrid_attn_shared")
-    if req_mode != "auto" and req_mode not in valid_hybrid:
-        raise ValueError(f"Unsupported MAGI2_W4A8_DENSE_MODE={req_mode!r}; expected w4a8, auto, or {valid_hybrid}")
-
-    bf16_dir = os.getenv("MAGI2_W4A8_BF16_DIR", "").strip()
-    if not bf16_dir:
-        ckpt_root = os.getenv("MAGI2_CKPT_ROOT", "").strip()
-        if ckpt_root:
-            bf16_dir = os.path.join(ckpt_root, "base")
-    has_bf16 = bool(bf16_dir) and os.path.isfile(os.path.join(bf16_dir, INDEX_FILE))
-    if not has_bf16:
-        if req_mode == "auto":
-            print_rank_0(
-                "[magi2][W4A8] MAGI2_W4A8_DENSE_MODE=auto: BF16 base not found, keeping pure W4A8 dense layers",
-                flush=True,
-            )
-            return "w4a8"
-        raise FileNotFoundError(
-            f"MAGI2_W4A8_DENSE_MODE={req_mode} requires BF16 base shards with {INDEX_FILE}; "
-            f"checked {bf16_dir!r}. Set MAGI2_W4A8_BF16_DIR or use MAGI2_W4A8_DENSE_MODE=w4a8."
-        )
-
-    mode = "hybrid_attn_mlps" if req_mode == "auto" else req_mode
-    index = _checkpoint_index(bf16_dir)
-    selected = []
-    for mod_name, mod in model.named_modules():
-        if not isinstance(mod, GroupedLinear) or not hasattr(mod, "w4a8_weight"):
-            continue
-        if mode == "hybrid_all_dense":
-            keep_w8 = True
-        elif mode == "hybrid_attn_mlps":
-            keep_w8 = (".attention." in mod_name) or (".mlp.gate_up_proj" in mod_name) or (".mlp.down_proj" in mod_name)
-        else:
-            keep_w8 = (".attention." in mod_name) or ("shared_" in mod_name) or ("modality_" in mod_name)
-        if keep_w8:
-            w_key = f"{mod_name}.weight"
-            if w_key in index:
-                selected.append((mod_name, mod, w_key, index[w_key]))
-
-    by_file = defaultdict(list)
-    for item in selected:
-        by_file[item[3]].append(item)
-
-    from inference.model.w8a8_dense import prepare_dense
-
-    delta_bytes = 0
-    for path, items in sorted(by_file.items()):
-        with safe_open(path, framework="pt", device="cpu") as f:
-            for _, mod, w_key, _ in items:
-                old_w = mod.w4a8_weight
-                old_bytes = (
-                    old_w.q.nbytes + old_w.s_rel.nbytes + old_w.s_channel.nbytes
-                    + old_w.codebook.nbytes + old_w.pair_lut.nbytes
-                )
-                delattr(mod, "w4a8_weight")
-                del old_w
-                bf16_w = f.get_tensor(w_key).to(device)
-                mod.weight = torch.nn.Parameter(bf16_w, requires_grad=False)
-                prepare_dense(mod)
-                new_bytes = mod.output_scale.nbytes
-                if getattr(mod, "_nz_weights", None) is not None:
-                    new_bytes += sum(t.nbytes for t in mod._nz_weights)
-                else:
-                    new_bytes += mod.packed_weight.nbytes
-                delta_bytes += new_bytes - old_bytes
-    if device.type == "npu":
-        torch.npu.empty_cache()
-    print_rank_0(
-        f"[magi2][W4A8] upgraded {len(selected)} dense modules to lossless W8A8-NZ "
-        f"(mode={mode}, delta={delta_bytes / 2**30:+.2f} GiB/rank, source={bf16_dir})",
-        flush=True,
-    )
-    return mode
 
 
 

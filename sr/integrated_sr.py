@@ -39,6 +39,12 @@ class IntegratedSR:
         if pipeline.model._expert_pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
             from int4_residency import Int4Residency
             self.int4 = Int4Residency(pipeline.model, self.device)
+        elif getattr(pipeline.model, "_is_rr_fp16_nz", False):
+            from ascend_rr.rust_pool import RedRomanFP16NZPool
+            from int4_residency import Int4Residency
+            if pipeline.model._expert_pool is None:
+                pipeline.model._expert_pool = RedRomanFP16NZPool.for_model(pipeline.model, self.device)
+            self.int4 = Int4Residency(pipeline.model, self.device)
         elif pipeline.model._expert_pool is not None:
             raise RuntimeError("Preload SR before creating the MAGI expert pool")
         self.parked = self.int4.parked if self.int4 is not None else []

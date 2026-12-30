@@ -257,5 +257,76 @@ class Service(unittest.TestCase):
         self.assertNotIn("int4", sr.status())
 
 
+class FP16NZPoolResidency(unittest.TestCase):
+    def test_lend_releases_workspace_and_restore_reserves_transient_slots(self):
+        # Model 4 packed RedRoman heads (~1.0 GiB each for clean accounting) inside a mock RedRomanFP16NZPool.
+        head_items = [
+            (
+                (torch.empty((2, 4, 8), dtype=torch.uint8, device="meta"), torch.empty((2, 4), dtype=torch.float16, device="meta")),
+                (torch.empty((2, 4, 4), dtype=torch.uint8, device="meta"), torch.empty((2, 4), dtype=torch.float16, device="meta")),
+            )
+            for _ in range(4)
+        ]
+        released = {"calls": 0}
+
+        class FakeNZPool:
+            is_rr_pool = True
+            is_rust_engine = False
+            def __init__(self):
+                self.items = list(head_items)
+                self.slots = [object(), object()]
+                self.h2d_slots = []
+                self.hbm_count = len(self.items)
+                self.host_count = 0
+                self.unique_hbm_gib = 0.0
+            def release_workspace(self):
+                released["calls"] += 1
+                self.slots.clear()
+                self.h2d_slots.clear()
+
+        pool = FakeNZPool()
+        m = NS(_expert_pool=pool, _is_rr_fp16_nz=True, _rr_resident_heads=4)
+        state = Int4Residency(m, DEVICE)
+        state.sizes = [1.0, 1.0, 1.0, 1.0]
+        self.assertEqual(len(state.resident), 4)
+        self.assertEqual(pool.hbm_count, 4)
+
+        workspace_freed = {"gib": 0.0}
+        def free():
+            # Lending releases 3.0 GiB transient NZ slots + 1.0 GiB per parked head.
+            return (3.0 if not pool.slots else 0.0) + sum(state.sizes[i] for i in state.parked)
+
+        def copy_to_host(t):
+            return torch.ones(t.shape, dtype=t.dtype, device="cpu")
+
+        def copy_to_meta(t, dev):
+            return torch.empty(t.shape, dtype=t.dtype, device=dev)
+
+        with patch.object(torch.Tensor, "cpu", copy_to_host):
+            # Target 5.0 GiB = 3.0 GiB transient NZ slots + 2 parked heads (2.0 GiB).
+            got = state.lend(5.0, free)
+        self.assertEqual(released["calls"], 1)
+        self.assertEqual(got, 5.0)
+        self.assertEqual(len(state.resident), 2)
+        self.assertEqual(len(state.parked), 2)
+        self.assertEqual(pool.hbm_count, 2)
+        self.assertEqual(pool.host_count, 2)
+        self.assertEqual(m._rr_resident_heads, 2)
+
+        # With floor=1.0 GiB and slots currently released (3.0 GiB) + 1 remaining parked head (0.8 GiB):
+        # free=5.0 -> can restore 1 head (leaving 4.0 >= 1.0 + 3.0 + 0.8? No, 4.0 < 4.8!),
+        # while with extra free headroom (e.g. +1.5 GiB after SR finishes = 6.5 GiB), both heads restore cleanly!
+        with patch.object(torch.Tensor, "to", copy_to_meta):
+            restored_tight = state.restore(1.0, free)
+            self.assertEqual(restored_tight, 0)
+            restored_full = state.restore(1.0, lambda: free() + 2.0)
+        self.assertEqual(restored_full, 2)
+        self.assertEqual(len(state.resident), 4)
+        self.assertEqual(len(state.parked), 0)
+        self.assertEqual(pool.hbm_count, 4)
+        self.assertEqual(pool.host_count, 0)
+        self.assertEqual(m._rr_resident_heads, 4)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

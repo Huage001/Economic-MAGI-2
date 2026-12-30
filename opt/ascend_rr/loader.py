@@ -220,17 +220,83 @@ def _experts_rr(self, x, probs, ids, pool=None):
     return out
 
 
+def rr_engine_mode() -> str:
+    return os.getenv("MAGI2_RR_ENGINE", "w4a16").strip().lower()
+
+
 def settings():
-    for key, expected in (("MAGI2_RR_ENGINE", "w4a16"), ("MAGI2_RR_MODE", "resident"), ("MAGI2_RR_BITS", "16")):
+    engine = rr_engine_mode()
+    if engine not in ("w4a16", "w4a16_nz", "rust_w4a16_nz"):
+        raise ValueError(f"MAGI2_RR_ENGINE must be w4a16, w4a16_nz, or rust_w4a16_nz, got {engine!r}")
+    for key, expected in (("MAGI2_RR_MODE", "resident"), ("MAGI2_RR_BITS", "16")):
         if os.getenv(key, expected).strip().lower() != expected:
             raise ValueError(f"This INT4 backend requires {key}={expected}")
     dtype = os.getenv("MAGI2_RR_DTYPE", "fp16").strip().lower()
     if dtype not in ("fp16", "bf16"):
         raise ValueError("MAGI2_RR_DTYPE must be fp16 or bf16")
+    if engine in ("w4a16_nz", "rust_w4a16_nz") and dtype != "fp16":
+        raise ValueError(f"MAGI2_RR_ENGINE={engine} requires MAGI2_RR_DTYPE=fp16")
     dense8 = os.getenv("MAGI2_W8A8_DENSE", "1")
     if dense8 not in ("0", "1"):
         raise ValueError("MAGI2_W8A8_DENSE must be 0 or 1")
     return (torch.float16 if dtype == "fp16" else torch.bfloat16), dense8 == "1"
+
+
+@torch.no_grad()
+def _run_head_fp16_nz(self, x, probs, ids, h, pool=None):
+    if pool is None:
+        raise RuntimeError("MAGI2_RR_ENGINE=w4a16_nz requires RedRomanFP16NZPool")
+    if not len(x):
+        return torch.empty_like(x)
+    import torch_npu
+    from inference.model.moe_route import combine, dispatch
+
+    gu_nz, dn_nz = pool.take(self, h)
+    out = torch.empty_like(x)
+    step = _step_chunk(self, len(x))
+    for start in range(0, len(x), max(1, step)):
+        part = slice(start, start + step)
+        inputs, counts, inverse = dispatch(x[part].to(torch.float16).contiguous(), ids[part], self.num_experts)
+        gl = counts.to(device=x.device, dtype=torch.int64)
+        gu = torch_npu.npu_grouped_matmul(
+            [inputs], [gu_nz], group_list=gl, group_type=0, split_item=3, group_list_type=1,
+        )[0]
+        del inputs
+        hid = clipped_swiglu_fast(gu)
+        del gu
+        res = torch_npu.npu_grouped_matmul(
+            [hid], [dn_nz], group_list=gl, group_type=0, split_item=3, group_list_type=1,
+        )[0]
+        del hid, gl, counts
+        out[part] = combine(res, probs[part], inverse).to(x.dtype)
+        del res, inverse
+    pool.release(self, h)
+    return out
+
+
+@torch.no_grad()
+def _run_head_rust_rr(self, x, probs, ids, h, pool=None):
+    if pool is None or not getattr(pool, "is_rust_rr_engine", False):
+        raise RuntimeError("MAGI2_RR_ENGINE=rust_w4a16_nz requires RustRedRomanW4A16Pool")
+    if not len(x):
+        return torch.empty_like(x)
+    from inference.model.moe_route import combine, dispatch
+
+    stream_ptr = 0 if getattr(pool, "use_opcmd", False) else torch.npu.current_stream(x.device).npu_stream
+    head_idx = pool.acquire(self, h, stream_ptr)
+    out = torch.empty_like(x)
+    top_k = max(1, int(ids.shape[1]))
+    max_tok = max(1, pool.max_chunk_m // top_k)
+    step = min(_step_chunk(self, len(x)), max_tok)
+    for start in range(0, len(x), max(1, step)):
+        part = slice(start, start + step)
+        inputs, counts, inverse = dispatch(x[part].to(torch.float16).contiguous(), ids[part], self.num_experts)
+        gl = counts.to(device=x.device, dtype=torch.int64).contiguous()
+        res = torch.empty_like(inputs)
+        pool.exec_chunk_f16(head_idx, stream_ptr, inputs.contiguous(), gl, res, group_list_type=1)
+        out[part] = combine(res, probs[part], inverse).to(x.dtype)
+    pool.release(head_idx, stream_ptr)
+    return out
 
 
 def bind_moe(moe, name, root, desc, device, *, compute_dtype):
@@ -301,10 +367,17 @@ def load_model(config, ckpt_dir, device):
     from inference.utils import print_rank_0
 
     root, device = Path(ckpt_dir).resolve(), torch.device(device)
-    if device.type != "npu" or parallel.world_size() != 8:
-        raise ValueError("RedRoman W4A16 requires 8 NPU ranks")
+    engine = rr_engine_mode()
+    ws = parallel.world_size()
+    if engine in ("rust_w4a16_nz", "w4a16_nz"):
+        if device.type != "npu" or ws not in (1, 2, 4, 8):
+            raise ValueError(f"RedRoman {engine} requires 1, 2, 4, or 8 NPU ranks, got {ws}")
+    elif device.type != "npu" or ws != 8:
+        raise ValueError("RedRoman W4A16 resident backend requires 8 NPU ranks (or set MAGI2_RR_ENGINE=rust_w4a16_nz)")
     dt, dense8 = settings()
     desc = manifest(root)
+    if engine in ("rust_w4a16_nz", "w4a16_nz") and (desc.get("smooth") or desc.get("input_matrices")):
+        raise ValueError(f"MAGI2_RR_ENGINE={engine} requires rank-0 smooth=False RedRoman weights without input_matrices")
     model, owners, by_file = layout(config, root, desc)
     model.pre_adapter.rope.to_empty(device=device)
     model.reset_buffers()
@@ -315,6 +388,29 @@ def load_model(config, ckpt_dir, device):
     registered = {id(t) for t in model.buffers()}
     dense += sum(t.nbytes for m in model.modules() for t in (getattr(m, "_nz_weights", None) or ())
                  if id(t) not in registered)
+    if engine in ("rust_w4a16_nz", "w4a16_nz"):
+        run_fn = _run_head_rust_rr if engine == "rust_w4a16_nz" else _run_head_fp16_nz
+        for _, m in owners:
+            m._run_head = MethodType(run_fn, m)
+            m._experts = MethodType(_experts_rr, m)
+        model._is_rust_rr = (engine == "rust_w4a16_nz")
+        model._is_rr_fp16_nz = (engine == "w4a16_nz")
+        model._rr_ckpt_dir = str(root)
+        # Defer MoE pool allocation until AFTER Qwen + VAE offload!
+        model._expert_pool = None
+        if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
+            raise RuntimeError("unmaterialized tensors after loading RedRoman dense weights")
+        model._loaded_layer_info = dict(
+            total_layers=config.num_layers, real_layers=config.num_layers, reused_layers=[],
+            partial=False, quant_mode="int4_redroman", expert_dtype=str(dt), dense8=dense8,
+            engine=engine, rust_moe=(engine == "rust_w4a16_nz"),
+        )
+        print_rank_0(
+            f"[RedRoman-{engine}] EP{ws} dense8={dense8}, dense={dense / 2**30:.3f} GiB, "
+            f"W4A16->FP16-NZ exact (MoE pool deferred until after Qwen/VAE offload)"
+        )
+        return model.eval().requires_grad_(False)
+
     print_rank_0(
         f"[RedRoman] dense8={dense8}, dense={dense / 2**30:.3f} GiB, W4A16 {dt}, resident"
     )

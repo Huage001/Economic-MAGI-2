@@ -36,19 +36,27 @@ def check_assets(ec):
         raise ValueError("Missing or wrong-sized auxiliary model files: " + ", ".join(invalid))
 
 
-def check(root, plan=False, hashes=False):
+def check(root, plan=False, hashes=False, nproc=None):
     from inference.infra import parallel
     from inference.model.magi2 import GroupedLinear, Magi2Transformer, MultiHeadMoE
+    from .loader import rr_engine_mode
 
     cfg = load_config(str(Path(__file__).resolve().parents[1] / "configs/magi2.json"))
     dtype, dense8 = settings()
+    engine = rr_engine_mode()
+    ws = int(nproc if nproc is not None else os.getenv("MAGI2_RR_NPROC", "8"))
+    if engine in ("rust_w4a16_nz", "w4a16_nz"):
+        if ws not in (1, 2, 4, 8):
+            raise ValueError(f"MAGI2_RR_ENGINE={engine} requires 1, 2, 4, or 8 NPUs, got {ws}")
+    elif ws != 8:
+        raise ValueError("RedRoman W4A16 resident backend requires 8 NPUs (or set MAGI2_RR_ENGINE=rust_w4a16_nz)")
     desc = {}
     if not plan:
         desc = manifest(root)
         print("audit", audit(root, verify_hashes=hashes))
     with (
-        patch.object(parallel, "world_size", return_value=8),
-        patch.object(parallel, "rank", return_value=7),
+        patch.object(parallel, "world_size", return_value=ws),
+        patch.object(parallel, "rank", return_value=ws - 1),
     ):
         if plan:
             with torch.device("meta"):
@@ -73,10 +81,12 @@ def check(root, plan=False, hashes=False):
         for m in model.modules()
         if isinstance(m, GroupedLinear) and m.weight.dtype == torch.bfloat16
     )
+    expected_lh = 16 // ws
+    expected_start = (ws - 1) * expected_lh
     used = 0
     for name, m in owners:
-        if m.head_start != 14 or m.local_heads != 2:
-            raise ValueError(f"unexpected MAGI-2 EP8 layout for {name}")
+        if m.head_start != expected_start or m.local_heads != expected_lh:
+            raise ValueError(f"unexpected MAGI-2 EP{ws} layout for {name}")
         e, d, k = m.local_heads * m.num_experts, m.d_expert, m.d_head
         used += 3 * e * d * k // 64 * 34
         if desc.get("smooth"):
@@ -85,12 +95,24 @@ def check(root, plan=False, hashes=False):
         used += sum(2 * k * k for h in range(m.head_start, m.head_start + m.local_heads)
                     if str(h) in transforms)
     selected = dense - (savings if dense8 else 0)
-    print(f"EP8 {len(owners)} MoE layers W4A16 {dtype} resident")
+    mode_tag = (
+        "rust_w4a16_nz (3-stream FP16-NZ exact)" if engine == "rust_w4a16_nz" else
+        "w4a16_nz (Ascend C FP16-NZ exact)" if engine == "w4a16_nz" else "resident"
+    )
+    print(f"EP{ws} {len(owners)} MoE layers W4A16 {dtype} {mode_tag}")
     print(f"dense original={dense / 2**30:.3f} GiB, dense8={(dense - savings) / 2**30:.3f} GiB")
-    print(f"per rank resident experts={used / 2**30:.3f} GiB, static weights={(used + selected) / 2**30:.3f} GiB")
+    print(f"per rank local experts={used / 2**30:.3f} GiB ({len(owners)*expected_lh} heads), static dense={selected / 2**30:.3f} GiB")
     print("Excludes activations, HCCL, workspace, text and VAEs.")
     if not plan:
-        print("PASS metadata and EP8 model layout")
+        libexec = Path(__file__).resolve().parents[2] / "libexec"
+        if engine == "rust_w4a16_nz":
+            for lib in ("libmagi2_rust_engine.so", "libmagi2_ascendc_c.so"):
+                if not (libexec / lib).is_file():
+                    raise FileNotFoundError(f"Missing {libexec / lib} (run bash opt/native/build_w4a8_all.sh)")
+        elif engine == "w4a16_nz":
+            if not (libexec / "librr_w4a16_unpack_910b3.so").is_file():
+                raise FileNotFoundError(f"Missing {libexec / 'librr_w4a16_unpack_910b3.so'} (run bash opt/native/build_w4a8_all.sh)")
+        print(f"PASS metadata and EP{ws} model layout")
 
 
 def main():

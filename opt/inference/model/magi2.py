@@ -325,35 +325,6 @@ class MultiHeadMoE(nn.Module):
         # One head at a time (1.5 GiB BF16 / 0.75 GiB W8A8 / 0.424 GiB packed W4A8).
         span = slice(h * self.num_experts, (h + 1) * self.num_experts)
         is_w4a8 = getattr(self, "_is_w4a8", False)
-        if is_w4a8 and pool is not None and getattr(pool, "is_rust_engine", False):
-            stream_ptr = torch.npu.current_stream(x.device).npu_stream
-            head_idx = pool.acquire(self, h, stream_ptr)
-            out = torch.empty_like(x)
-            top_k = max(1, int(ids.shape[1]))
-            max_tok = max(1, pool.max_chunk_m // top_k)
-            if self.chunk > 0:
-                step_chunk = min(self.chunk, max_tok)
-            else:
-                n_tok = x.shape[0]
-                n_chunks = max(1, (n_tok + max_tok - 1) // max_tok)
-                step_chunk = (n_tok + n_chunks - 1) // n_chunks
-            fused_quant = os.getenv("MAGI2_MOE_FUSED_QUANT", "1") == "1"
-            for start in range(0, x.shape[0], max(1, step_chunk)):
-                part = slice(start, start + step_chunk)
-                x_part = rotate_convrot256(x[part])
-                if fused_quant:
-                    q_in, sx_in, counts, inverse = dispatch_quant(x_part, ids[part], self.num_experts)
-                    ends = counts.cumsum(0).to(device=x.device, dtype=torch.int64).contiguous()
-                    results = torch.empty((q_in.shape[0], x.shape[1]), dtype=x.dtype, device=x.device)
-                    pool.exec_chunk_q(head_idx, stream_ptr, q_in.contiguous(), sx_in.float().contiguous(), ends, results)
-                else:
-                    inputs, counts, inverse = dispatch(x_part, ids[part], self.num_experts)
-                    ends = counts.cumsum(0).to(device=x.device, dtype=torch.int64).contiguous()
-                    results = torch.empty_like(inputs)
-                    pool.exec_chunk_bf16(head_idx, stream_ptr, inputs.contiguous(), ends, results)
-                out[part] = combine(results, probs[part], inverse)
-            pool.release(head_idx, stream_ptr)
-            return out
         quantized = is_w4a8 or (hasattr(self, "W_gate_up") and self.W_gate_up.dtype == torch.int8)
         if is_w4a8:
             if pool is not None:
@@ -468,9 +439,10 @@ class MoELayer(nn.Module):
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
         moe, pool = self.moe_mlp, getattr(ctx, "expert_pool", None)
-        # Reuse a single rowwise quantization when all three dense projections use W8A8.
+        # The INT4 expert path keeps the dense projections in W8A8. All three
+        # projections consume the same normalized rows, including during EP overlap.
         use_shared_q = (
-            os.environ.get("MAGI2_QUANT") in ("int4", "w4a8")
+            os.environ.get("MAGI2_QUANT") == "int4"
             and x.shape[0] > 0
             and hasattr(self.split_linear, "output_scale")
             and hasattr(self.shared_gate_up_proj, "output_scale")
@@ -708,7 +680,15 @@ class Magi2Transformer(nn.Module):
         def run_blocks(rows):
             rows = rows[ctx.perm]
             if self._expert_pool is None and rows.device.type == "npu":
-                self._expert_pool = W4A8MoEPool.for_model(self, rows.device) or ExpertPool.for_model(self, rows.device)
+                rr_pool = None
+                if getattr(self, "_is_rust_rr", False) or getattr(self, "_is_rr_fp16_nz", False):
+                    from ascend_rr.rust_pool import RedRomanFP16NZPool, RustRedRomanW4A16Pool
+                    rr_pool = RustRedRomanW4A16Pool.for_model(self, rows.device) or RedRomanFP16NZPool.for_model(self, rows.device)
+                self._expert_pool = (
+                    rr_pool
+                    or W4A8MoEPool.for_model(self, rows.device)
+                    or ExpertPool.for_model(self, rows.device)
+                )
             ctx.expert_pool = pool = self._expert_pool or None
             try:
                 if pool:

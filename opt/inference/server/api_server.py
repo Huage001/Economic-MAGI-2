@@ -491,7 +491,11 @@ async def _resident_socket(dispatcher: MasterDispatcher):
 def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec: float) -> web.Application:
     app = web.Application(client_max_size=16 * 1024 * 1024)
 
-    quant = ("int4" if hasattr(pipeline.model, "_rr_resident_heads") else
+    quant = ("int4" if (hasattr(pipeline.model, "_rr_resident_heads")
+                        or getattr(pipeline.model, "_is_rust_rr", False)
+                        or getattr(pipeline.model, "_is_rr_fp16_nz", False)
+                        or getattr(pipeline.model._expert_pool, "is_rr_pool", False)
+                        or getattr(pipeline.model._expert_pool, "is_rust_rr_engine", False)) else
              "w4a8" if hasattr(pipeline.model._expert_pool, "hbm_count") else
              "w8a8" if os.getenv("MAGI2_W8A8", "1") == "1" else "bf16")
 
@@ -517,15 +521,16 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
             total_heads = sum(len(m.rr_heads) for m in pipeline.model.modules() if hasattr(m, "rr_heads"))
             pool_info = dict(type="RedRomanW4A16", resident_heads=count,
                              streamed_heads=total_heads-count, total_local_heads=total_heads)
-        elif getattr(pool, "is_rust_engine", False):
+        elif getattr(pool, "is_rr_pool", False) or getattr(pool, "is_rust_rr_engine", False):
             pool_info = {
-                "type": "RustW4A8MoEPool",
+                "type": type(pool).__name__,
                 "numa_node": getattr(pool, "numa_node", -1),
                 "hbm_resident_heads": pool.hbm_count,
                 "host_overflow_heads": pool.host_count,
                 "total_local_heads": pool.total_heads,
                 "unique_hbm_gib": round(getattr(pool, "unique_hbm_gib", 0.0), 2),
                 "max_chunk_m": getattr(pool, "max_chunk_m", 0),
+                "unpack_slots": len(getattr(pool, "slots", ())),
             }
         elif hasattr(pool, "hbm_count"):
             pool_info = {

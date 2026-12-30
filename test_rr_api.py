@@ -93,3 +93,119 @@ class AuxiliaryFilesTests(unittest.TestCase):
             self.assertIn("model.safetensors-00011-of-00011.safetensors", message)
             self.assertIn("ear_vae_44k.pyt", message)
             self.assertNotIn("model-00001-of-00041.safetensors", message)
+
+
+class RedRomanHardwareEngineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_health_reports_redroman_rust_and_fp16_nz_pools(self):
+        gib = 2**30
+        device = SimpleNamespace(
+            memory_allocated=lambda _: 49 * gib,
+            mem_get_info=lambda _: (11 * gib, 64 * gib),
+            get_device_name=lambda _: "Ascend910B3",
+        )
+        cases = (
+            (
+                "RustRedRomanW4A16Pool",
+                type("RustRedRomanW4A16Pool", (), {
+                    "is_rust_engine": True,
+                    "is_rust_rr_engine": True,
+                    "is_rr_pool": True,
+                    "numa_node": 6,
+                    "hbm_count": 43,
+                    "host_count": 101,
+                    "total_heads": 144,
+                    "unique_hbm_gib": 17.13,
+                    "max_chunk_m": 131072,
+                    "slots": (),
+                })(),
+                {"_is_rust_rr": True, "_is_rr_fp16_nz": False},
+                0,
+            ),
+            (
+                "RedRomanFP16NZPool",
+                type("RedRomanFP16NZPool", (), {
+                    "is_rust_engine": False,
+                    "is_rust_rr_engine": False,
+                    "is_rr_pool": True,
+                    "numa_node": -1,
+                    "hbm_count": 72,
+                    "host_count": 0,
+                    "total_heads": 72,
+                    "unique_hbm_gib": 28.69,
+                    "max_chunk_m": 0,
+                    "slots": (None, None),
+                })(),
+                {"_is_rust_rr": False, "_is_rr_fp16_nz": True},
+                2,
+            ),
+        )
+        for expected_name, pool, flags, expected_slots in cases:
+            with self.subTest(pool=expected_name):
+                dispatcher = SimpleNamespace(needs_restart=False, jobs={}, started_ts=time.time(), submit=Mock())
+                model = SimpleNamespace(
+                    _expert_pool=pool,
+                    _loaded_layer_info={
+                        "total_layers": 40,
+                        "real_layers": 40,
+                        "reused_layers": [],
+                        "partial": False,
+                        "quant_mode": "int4_redroman",
+                    },
+                    **flags,
+                )
+                pipeline = SimpleNamespace(device="cpu", model=model, pp_text_encoder=None)
+                app = api_server._create_app(dispatcher, pipeline, load_sec=15.0)
+                routes = {(r.method, r.resource.canonical): r.handler for r in app.router.routes()}
+                with patch.object(api_server.torch, "npu", device, create=True):
+                    response = await routes["GET", "/health"](None)
+                self.assertEqual(response.status, 200)
+                data = json.loads(response.body)
+                self.assertEqual(data["quant"], "int4")
+                self.assertEqual(data["expert_pool"]["type"], expected_name)
+                self.assertEqual(data["expert_pool"]["unpack_slots"], expected_slots)
+
+    def test_run_sh_int4_plan_selects_engine_for_1_2_4_8_and_sr(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent
+        for devices, sr_flag, engine_override, expected_tag in (
+            ("0", "0", None, "EP1 36 MoE layers W4A16 torch.float16 rust_w4a16_nz"),
+            ("0,1", "0", None, "EP2 36 MoE layers W4A16 torch.float16 rust_w4a16_nz"),
+            ("0,1,4,5", "0", None, "EP4 36 MoE layers W4A16 torch.float16 rust_w4a16_nz"),
+            ("0,1,2,3,4,5,6,7", "0", None, "EP8 36 MoE layers W4A16 torch.float16 w4a16_nz"),
+            ("0,1,2,3,4,5,6,7", "1", None, "EP8 36 MoE layers W4A16 torch.float16 w4a16_nz"),
+            ("0,1,2,3,4,5,6,7", "1", "w4a16", "EP8 36 MoE layers W4A16 torch.float16 resident"),
+        ):
+            with self.subTest(devices=devices, sr=sr_flag, engine=engine_override):
+                env = {
+                    **os.environ,
+                    "MAGI2_DEVICES": devices,
+                    "MAGI2_RESIDENT_SR": sr_flag,
+                    "MAGI2_VENV": str(Path(sys.executable).parent.parent),
+                }
+                if engine_override is None:
+                    env.pop("MAGI2_RR_ENGINE", None)
+                else:
+                    env["MAGI2_RR_ENGINE"] = engine_override
+                env.pop("TASK_QUEUE_ENABLE", None)
+                proc = subprocess.run(
+                    ["bash", "run.sh", "--quant", "int4", "--plan"],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(expected_tag, proc.stdout)
+
+        bad = subprocess.run(
+            ["bash", "run.sh", "--quant", "int4", "--plan"],
+            cwd=root,
+            env={**os.environ, "MAGI2_DEVICES": "0,1,2", "MAGI2_VENV": str(Path(sys.executable).parent.parent)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)

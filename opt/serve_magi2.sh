@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Persistent MAGI-2 service.
 #   - W8A8: 4 or 8 devices
-#   - RedRoman INT4: 8 devices
-#   - W4A8-ConvRot + Rust Engine: 1, 2, 4, or 8 devices
+#   - RedRoman INT4: 1, 2, 4, or 8 devices (8c uses w4a16_nz including Resident SR; 1/2/4c uses rust_w4a16_nz)
 # Usage:
-#   MAGI2_QUANT=w4a8 MAGI2_DEVICES=0,1,4,5 bash opt/serve_magi2.sh start
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
+#   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,4,5 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 #   MAGI2_DEVICES=3,4,5,6 bash opt/serve_magi2.sh start           # 4 cards (leaves NPUs 0,1,2,7 free e.g. for LTX-2.5 SR)
 #   bash opt/serve_magi2.sh status | logs | stop | restart
 set -eo pipefail
@@ -13,7 +12,6 @@ umask 077
 cd "$(dirname "$0")/.."
 source env.sh
 source opt/int4_env.sh
-source opt/w4a8_env.sh
 
 export PYTHONPATH="$MAGI2_HOME/opt:$PYTHONPATH"
 export MAGI2_DEVICES="${MAGI2_DEVICES:-0,1,2,3,4,5,6,7}"
@@ -86,6 +84,11 @@ if (( NPROC == 8 )); then
 else
     export MAGI2_RESIDENT_SR="${MAGI2_RESIDENT_SR:-0}"
 fi
+# 8-card Resident SR supports both w4a16_nz (default, Int4Residency + transient NZ slots) and legacy w4a16;
+# rust_w4a16_nz uses a static HBM Arena and therefore falls back to w4a16_nz when Resident SR is active.
+if [[ "${MAGI2_QUANT:-}" == int4 && "$MAGI2_RESIDENT_SR" == 1 && "${MAGI2_RR_ENGINE:-}" == rust_w4a16_nz ]]; then
+    export MAGI2_RR_ENGINE=w4a16_nz
+fi
 if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
     source sr/ltx_env.sh
     # MAGI requires its pinned Transformers version. LTX uses projected contexts.
@@ -98,9 +101,9 @@ if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
 fi
 
 check_devices() {
-    if [[ "${MAGI2_QUANT:-}" == w4a8 ]]; then
+    if [[ "${MAGI2_QUANT:-}" == int4 && ( "${MAGI2_RR_ENGINE:-}" == rust_w4a16_nz || "${MAGI2_RR_ENGINE:-}" == w4a16_nz ) ]]; then
         if (( NPROC != 1 && NPROC != 2 && NPROC != 4 && NPROC != 8 )); then
-            echo "W4A8-ConvRot MAGI2_DEVICES must specify 1, 2, 4, or 8 NPU IDs, got $NPROC ($MAGI2_DEVICES)" >&2
+            echo "RedRoman INT4 ($MAGI2_RR_ENGINE) MAGI2_DEVICES must specify 1, 2, 4, or 8 NPU IDs, got $NPROC ($MAGI2_DEVICES)" >&2
             exit 64
         fi
     elif (( NPROC != 4 && NPROC != 8 )); then
@@ -137,10 +140,10 @@ case "$cmd" in
             exit 0
         fi
         if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
-            (( NPROC == 8 )) || { echo 'RedRoman INT4 requires eight devices' >&2; exit 64; }
+            if [[ "${MAGI2_RR_ENGINE:-w4a16}" != rust_w4a16_nz && "${MAGI2_RR_ENGINE:-w4a16}" != w4a16_nz ]]; then
+                (( NPROC == 8 )) || { echo 'RedRoman INT4 legacy resident backend requires eight devices' >&2; exit 64; }
+            fi
             prepare_int4
-        elif [[ "${MAGI2_QUANT:-}" == w4a8 ]]; then
-            prepare_w4a8 check
         fi
         check_devices
         echo "Starting MAGI-2 API on ${NPROC} NPUs ($MAGI2_DEVICES) -> http://${MAGI2_API_HOST}:${MAGI2_API_PORT}"

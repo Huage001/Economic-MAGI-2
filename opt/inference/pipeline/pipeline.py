@@ -262,16 +262,6 @@ class Magi2Pipeline:
             ec.model_path = str(root)
             ec.audio_latent_stats_path = str(root / AUDIO)
             ec.offload_text_encoder = True
-        elif os.environ.get("MAGI2_QUANT") == "w4a8":
-            from pathlib import Path
-
-            root = Path(os.environ["MAGI2_W4A8_DIR"]).resolve(strict=True)
-            ec.model_path = str(root)
-            stats = root / "audio_latent_stats.safetensors"
-            if stats.is_file():
-                ec.audio_latent_stats_path = str(stats)
-            if os.getenv("MAGI2_TEXT_MODE", "").strip().lower() == "stream":
-                ec.offload_text_encoder = True
         self.model = loader(config.arch_config, ec.model_path, device)
         print_mem_info_rank_0("[magi2] after DiT load")
         self.last_timings: dict = {}
@@ -520,6 +510,9 @@ class Magi2Pipeline:
         valid_tokens = seq.valid
         del seq
         print_mem_info_rank_0("[magi2] denoising done")
+        pool = getattr(self.model, "_expert_pool", None)
+        if hasattr(pool, "release_workspace"):
+            pool.release_workspace()
 
         if dev.type == "npu":
             torch.npu.empty_cache()
