@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate one video using the local MAGI-2 service and optional eight-card SR."""
+"""Generate one video using the local MAGI-2 service and optional SR on the same ranks."""
 
 import argparse
 from contextlib import closing
@@ -29,8 +29,8 @@ def sr_filename(backend, scale):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompt", required=True, help="Text describing the video and audio.")
-    parser.add_argument("--quant", choices=("w8a8", "int4"), default=os.getenv("MAGI2_QUANT"),
-                        help="Require this model on the running service. Select MAGI2_QUANT at startup.")
+    parser.add_argument("--quant", choices=("mxfp4", "int8", "w8a8"), default=os.getenv("MAGI2_QUANT"),
+                        help="Require the running model to match (int8 aliases w8a8).")
     parser.add_argument("--resolution", default="512p",
                         help="256p, 512p (default), 540p, 720p or WIDTHxHEIGHT, multiples of 16.")
     parser.add_argument("--fps", type=float, choices=(12.5, 25), default=12.5, help="Source fps (default 12.5).")
@@ -95,7 +95,7 @@ def arguments(argv):
     payload = dict(prompt=args.prompt.strip(), resolution=resolution, fps=args.fps,
                    seconds=args.seconds, seed=args.seed, teacache=args.teacache, enable_sr=backend is not None)
     if args.quant is not None:
-        payload["quant"] = args.quant
+        payload["quant"] = "w8a8" if args.quant == "int8" else args.quant
     if args.sparse is not None:
         payload["sparse_attention"] = args.sparse
     if sr_start < 1:
@@ -134,14 +134,17 @@ def request(path, payload=None):
     return result
 
 
-def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None, quant=None):
+def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None, workers_hint=None):
     directory = generation.get("job_dir")
     if not isinstance(directory, str) or not directory:
         raise RuntimeError("Missing job_dir for super-resolution")
     job = Path(directory)
     if not job.is_absolute() or job.name != generation["job_id"] or Path(generation["output_path"]).parent != job:
         raise RuntimeError("Inconsistent job_dir, job_id or output_path")
-    command = ["bash", "sr/run_sr.sh", "post", "--job", str(job), "--workers", "8"]
+    workers = str(workers_hint if workers_hint is not None else os.getenv("MAGI2_SR_WORKERS", "4"))
+    if workers not in ("1", "2", "4", "8"):
+        raise RuntimeError(f"Unexpected A5 service world_size={workers}")
+    command = ["bash", "sr/run_sr.sh", "post", "--job", str(job), "--workers", workers]
     if backend == "wan21":
         command.extend(["--backend", backend, "--scale", str(scale)])
     else:
@@ -149,8 +152,7 @@ def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps
             command.extend(["--ltx-noise", str(ltx_noise)])
         if ltx_steps is not None:
             command.extend(["--ltx-steps", str(ltx_steps)])
-    opts = {"env": dict(os.environ, MAGI2_QUANT="int4")} if quant == "int4" else {}
-    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, **opts)
+    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
     if run.returncode:
         raise RuntimeError(f"SR exited with code {run.returncode} for {job}. {run.stdout[-600:]}")
     output = job / sr_filename(backend, scale)
@@ -199,7 +201,8 @@ def generate(payload, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None)
                   output_path=generation["output_path"])
     if payload["enable_sr"]:
         result["output_path"], result["post"] = postprocess(
-            generation, backend, scale, ltx_noise=ltx_noise, ltx_steps=ltx_steps, quant=health.get("quant"))
+            generation, backend, scale, ltx_noise=ltx_noise, ltx_steps=ltx_steps,
+            workers_hint=health.get("world_size"))
     result["wall_s"] = round(time.monotonic() - start, 3)
     return result
 

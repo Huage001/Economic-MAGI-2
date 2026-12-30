@@ -11,17 +11,19 @@ Ulysses head split. Sparse routing uses Ulysses. Dense weights are replicated.
 """
 
 from __future__ import annotations
+from functools import lru_cache
 
 import os
 from typing import Any
 
 import torch
-import torch_npu  # noqa: F401
 import torch.distributed as dist
 
 
 def init_distributed() -> torch.device:
     """Join the torchrun world (if any) and pick this rank's NPU."""
+    import torch_npu  # noqa: F401  Register NPU devices and HCCL before use.
+
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
     if "WORLD_SIZE" in os.environ and not dist.is_initialized():
@@ -76,6 +78,11 @@ def gather_rows(x: torch.Tensor) -> torch.Tensor:
     ws = world_size()
     if ws == 1:
         return x
+    if _use_ag_via_a2a(x):
+        send = x.contiguous().unsqueeze(0).expand(ws, *x.shape).contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send)
+        return recv.view(ws * x.shape[0], *x.shape[1:])
     out = x.new_empty(ws * x.shape[0], *x.shape[1:])
     dist.all_gather_into_tensor(out, x.contiguous())
     return out
@@ -120,6 +127,25 @@ def attention_sp(stage):
     return mode if stage == "full" else "ulysses"
 
 
+
+@lru_cache(maxsize=4)
+def _is_950_device(dev_idx: int) -> bool:
+    try:
+        return "950" in torch.npu.get_device_name(dev_idx)
+    except Exception:
+        return False
+
+
+def _use_ag_via_a2a(tensor: torch.Tensor) -> bool:
+    if tensor.device.type != "npu":
+        return False
+    mode = os.getenv("MAGI2_KV_AG_VIA_A2A", "auto").strip().lower()
+    if mode == "1":
+        return True
+    if mode == "0":
+        return False
+    return _is_950_device(tensor.device.index or 0)
+
 def gather_kv(k: torch.Tensor, v: torch.Tensor):
     """One equal-size collective, retaining rank order, GQA width and tail padding.
 
@@ -137,6 +163,12 @@ def gather_kv(k: torch.Tensor, v: torch.Tensor):
     if k.device.type == "cpu":
         # Also works with Gloo versions without all_gather_into_tensor.
         dist.all_gather(list(gathered.chunk(ws)), packed)
+    elif _use_ag_via_a2a(packed):
+        # On Ascend 950DT UB (CANN 9.2.1), all_to_all_single runs at ~165 GB/s with zero large-payload hang.
+        send = packed.unsqueeze(0).expand(ws, -1, -1, -1, -1).contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send)
+        gathered = recv.view(ws * len(k), *packed.shape[1:])
     else:
         dist.all_gather_into_tensor(gathered, packed)
     return gathered.unbind(1)
@@ -155,29 +187,58 @@ def gather_kv_async(k: torch.Tensor, v: torch.Tensor):
     if ws == 1:
         return lambda: (k, v)
     if k.device.type == "npu" and os.getenv("MAGI2_KV_COMM_INT8", "0") == "1":
+        import torch_npu
+
         rows, g, d = k.shape
         packed = torch.stack((k, v), dim=1).contiguous()
         q_kv, s_kv = torch_npu.npu_dynamic_quant(packed.view(-1, d), dst_type=torch.int8)
         q_kv = q_kv.view(rows, 2, g, d).contiguous()
         s_kv = s_kv.float().view(rows, 2, g).contiguous()
-        q_all = q_kv.new_empty(ws * rows, 2, g, d)
-        s_all = s_kv.new_empty(ws * rows, 2, g)
-        w_q = dist.all_gather_into_tensor(q_all, q_kv, async_op=True)
-        w_s = dist.all_gather_into_tensor(s_all, s_kv, async_op=True)
+        if _use_ag_via_a2a(q_kv):
+            q_send = q_kv.unsqueeze(0).expand(ws, -1, -1, -1, -1).contiguous()
+            s_send = s_kv.unsqueeze(0).expand(ws, -1, -1, -1).contiguous()
+            q_recv = torch.empty_like(q_send)
+            s_recv = torch.empty_like(s_send)
+            w_q = dist.all_to_all_single(q_recv, q_send, async_op=True)
+            w_s = dist.all_to_all_single(s_recv, s_send, async_op=True)
 
-        def finish_int8():
-            w_q.wait()
-            w_s.wait()
-            deq = (q_all.to(k.dtype) * s_all.to(k.dtype).unsqueeze(-1))
-            return deq.unbind(1)
+            def finish_int8():
+                w_q.wait()
+                w_s.wait()
+                q_all = q_recv.view(ws * rows, 2, g, d)
+                s_all = s_recv.view(ws * rows, 2, g)
+                deq = (q_all.to(k.dtype) * s_all.to(k.dtype).unsqueeze(-1))
+                return deq.unbind(1)
+        else:
+            q_all = q_kv.new_empty(ws * rows, 2, g, d)
+            s_all = s_kv.new_empty(ws * rows, 2, g)
+            w_q = dist.all_gather_into_tensor(q_all, q_kv, async_op=True)
+            w_s = dist.all_gather_into_tensor(s_all, s_kv, async_op=True)
+
+            def finish_int8():
+                w_q.wait()
+                w_s.wait()
+                deq = (q_all.to(k.dtype) * s_all.to(k.dtype).unsqueeze(-1))
+                return deq.unbind(1)
 
         return finish_int8
 
     packed = torch.stack((k, v), dim=1)
-    gathered = packed.new_empty(ws * len(k), *packed.shape[1:])
     if k.device.type == "cpu":
+        gathered = packed.new_empty(ws * len(k), *packed.shape[1:])
         dist.all_gather(list(gathered.chunk(ws)), packed)
         return lambda: gathered.unbind(1)
+    if _use_ag_via_a2a(packed):
+        send = packed.unsqueeze(0).expand(ws, -1, -1, -1, -1).contiguous()
+        recv = torch.empty_like(send)
+        work = dist.all_to_all_single(recv, send, async_op=True)
+
+        def finish_a2a():
+            work.wait()
+            return recv.view(ws * len(k), *packed.shape[1:]).unbind(1)
+
+        return finish_a2a
+    gathered = packed.new_empty(ws * len(k), *packed.shape[1:])
     work = dist.all_gather_into_tensor(gathered, packed, async_op=True)
 
     def finish():
@@ -202,6 +263,25 @@ def qkv_to_head(q, k, v):
     recv = torch.empty_like(packed, memory_format=torch.contiguous_format)
     dist.all_to_all_single(recv, packed.contiguous())
     return tuple(t.contiguous() for t in recv.view(ws * s, sum(widths), d).split(widths, dim=1))
+
+
+def qkv_to_head_async(q, k, v):
+    """Non-blocking Ulysses QKV exchange so linear_g + sigmoid overlap with HCCL."""
+    ws = world_size()
+    if ws == 1:
+        return lambda: (q, k, v)
+    parts = (q, k, v)
+    s, _, d = q.shape
+    widths = [t.shape[1] // ws for t in parts]
+    send = torch.cat([t.view(s, ws, width, d).transpose(0, 1) for t, width in zip(parts, widths)], dim=2).contiguous()
+    recv = torch.empty_like(send, memory_format=torch.contiguous_format)
+    work = dist.all_to_all_single(recv, send, async_op=True)
+
+    def finish():
+        work.wait()
+        return tuple(t.contiguous() for t in recv.view(ws * s, sum(widths), d).split(widths, dim=1))
+
+    return finish
 
 
 def _exchange(send, unpack):

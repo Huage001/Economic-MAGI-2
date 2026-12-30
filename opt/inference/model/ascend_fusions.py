@@ -37,8 +37,13 @@ def _has_mhc_mix_post_ascendc() -> bool:
         _MHC_MIX_POST_LOADED = False
         return False
     from pathlib import Path
-    lib = Path(__file__).resolve().parents[3] / "libexec/libmagi2_mhc_mix_post_910b3.so"
-    if not lib.is_file():
+    root = Path(os.environ.get("MAGI2_HOME", Path(__file__).resolve().parents[3]))
+    try:
+        chip = torch.npu.get_device_name(torch.npu.current_device())
+    except Exception:
+        chip = ""
+    lib = root / "libexec/libmagi2_mhc_mix_post_950dt.so"
+    if "950" not in chip or not lib.is_file():
         _MHC_MIX_POST_LOADED = False
         return False
     try:
@@ -169,6 +174,14 @@ def prepare_rope(rope):
                  native=backend == "native")
 
 
+def slice_rope(rope, start: int, end: int):
+    if isinstance(rope, _Rope):
+        return _Rope(rope.sin[:, start:end], rope.cos[:, start:end], rope.native)
+    if isinstance(rope, _ComplexPhase):
+        return _ComplexPhase(rope.phase[start:end])
+    return rope[start:end]
+
+
 def apply_rope(x, rope):
     if isinstance(rope, torch.Tensor):
         rope = prepare_rope(rope)
@@ -294,7 +307,7 @@ def _graph_call(res, iters, eps):
     cache = _graphs.cache
     if key not in cache:
         # Bound private graph pools even when serving different clip lengths.
-        if len(cache) >= (1 if os.environ.get("MAGI2_QUANT") == "int4" else 2):
+        if len(cache) >= 2:
             old = next(iter(cache))
             npu.synchronize(old[0])
             del cache[old]
@@ -345,7 +358,7 @@ def swiglu7_pair(gate, linear):
 
 
 def swiglu7_bf16(x):
-    """BF16-native clipped SwiGLU7 avoiding FP32 upcast temps in MoE/MLP on Ascend 910B.
+    """BF16-native clipped SwiGLU7 avoiding FP32 upcast temps in MoE/MLP on Ascend 950.
 
     Verified bitwise identical (rel_L2=0.0) to FP32 npu_clipped_swiglu(...).to(bfloat16)
     while halving temporary activation bandwidth and HBM peak.
@@ -382,10 +395,77 @@ def mhc_mix_pre(s: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     return torch.einsum("tn,tnc->tc", w.float(), s.float()).to(s.dtype)
 
 
+
+@lru_cache(maxsize=8)
+def _is_950(dev_idx: int) -> bool:
+    try:
+        return "950" in torch.npu.get_device_name(dev_idx)
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=8)
+def _alpha_ones(device):
+    return torch.ones((3,), dtype=torch.float32, device=device)
+
+
+def has_npu_mhc_pre(s: torch.Tensor) -> bool:
+    if not (_active(s) and s.dtype == torch.bfloat16 and s.ndim == 3 and s.size(1) in (4, 6, 8)):
+        return False
+    if os.getenv("MAGI2_MHC_PRE_OFFICIAL", "1") != "1":
+        return False
+    if not _is_950(s.device.index or 0):
+        return False
+    import torch_npu
+    return callable(getattr(torch_npu, "npu_mhc_pre", None))
+
+
+def has_npu_mhc_post(s: torch.Tensor) -> bool:
+    if not (_active(s) and s.dtype == torch.bfloat16 and s.ndim == 3 and s.size(1) in (4, 6, 8)):
+        return False
+    if os.getenv("MAGI2_MHC_POST_OFFICIAL", "1") != "1":
+        return False
+    if not _is_950(s.device.index or 0):
+        return False
+    import torch_npu
+    return callable(getattr(torch_npu, "npu_mhc_post", None))
+
+
+def mhc_pre_fused(s: torch.Tensor, proj, bias: torch.Tensor, sizes: list[int]):
+    """Ascend 950DT official fused RMSNorm + mHC projection + pre-mixing (HF32 Cube, 1.4-2.0x faster, rel_L2=1.5e-4)."""
+    import torch_npu
+
+    ip = int(os.getenv("MAGI2_MHC_PRE_PRECISE", "1"))
+    alpha = _alpha_ones(s.device)
+    if proj.num_modality == 1:
+        hin, hpost, hres, *_ = torch_npu.npu_mhc_pre(
+            s, proj.weight, alpha, bias, norm_eps=1e-6, hc_eps=0.0, out_flag=0, inner_precise=ip
+        )
+        return hin, hpost, hres
+    w_all = proj.weight.view(proj.num_modality, bias.numel(), s.size(1) * s.size(2))
+    hins, hposts, hress = [], [], []
+    for i, part in enumerate(s.split(sizes, dim=0)):
+        if part.size(0) == 0:
+            continue
+        hi, hp, hr, *_ = torch_npu.npu_mhc_pre(
+            part, w_all[i], alpha, bias, norm_eps=1e-6, hc_eps=0.0, out_flag=0, inner_precise=ip
+        )
+        hins.append(hi)
+        hposts.append(hp)
+        hress.append(hr)
+    if len(hins) == 1:
+        return hins[0], hposts[0], hress[0]
+    return torch.cat(hins, dim=0), torch.cat(hposts, dim=0), torch.cat(hress, dim=0)
+
+
 def mhc_mix_post(
     s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor
 ) -> torch.Tensor:
     """Fused residual mixing + branch spread: h_res @ s + h_post[:, :, None] * out[:, None, :]."""
+    if has_npu_mhc_post(s) and out.dtype == torch.bfloat16:
+        import torch_npu
+        # npu_mhc_post computes (H_res)^T @ s + out outer H_post; non-contiguous transpose view is zero-copy.
+        return torch_npu.npu_mhc_post(s, h_res.float().transpose(-1, -2), out, h_post.float())
     if (
         _active(s)
         and s.dtype == torch.bfloat16

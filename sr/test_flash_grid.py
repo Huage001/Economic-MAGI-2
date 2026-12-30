@@ -61,6 +61,20 @@ class GridTests(unittest.TestCase):
                 self.assertGreaterEqual(visits.min(),1)
         self.assertEqual(len(grid.plan(64,112)),8)
 
+    def test_x2_x4_tile_assignment(self):
+        for ws in (1, 2, 4, 8):
+            for h, w in ((32, 56), (64, 112), (90, 160)):
+                for stage in (1, 2):
+                    with self.subTest(workers=ws, height=h, width=w, stage=stage):
+                        tiles = grid.plan(h * stage, w * stage, max_area=3072, workers=ws)
+                        indices = [i for rank in range(ws) for i in range(rank, len(tiles), ws)]
+                        self.assertEqual(sorted(indices), list(range(len(tiles))))
+                        visits = np.zeros((h * stage, w * stage), dtype=np.int32)
+                        for i in indices:
+                            tile = tiles[i]
+                            visits[tile.top:tile.bottom, tile.left:tile.right] += 1
+                        self.assertGreaterEqual(visits.min(), 1)
+
     def test_shared_field_and_crops(self):
         pairs = grid.plan(31,52)
         H,W = grid._grid(pairs)

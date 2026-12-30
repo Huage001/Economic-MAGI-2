@@ -4,6 +4,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -21,6 +22,10 @@ def response(data, status=200):
 
 class GenerateTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, MAGI2_API_PORT="8088")
+        env.start()
+        os.environ.pop("MAGI2_QUANT", None)
+        self.addCleanup(env.stop)
         # No test may open a network connection or launch the shell.
         connection = patch.object(generate, "HTTPConnection")
         shell = patch.object(generate.subprocess, "run")
@@ -30,7 +35,7 @@ class GenerateTests(unittest.TestCase):
         self.addCleanup(shell.stop)
         self.client = self.connection.return_value
         self.job = Path("/local/output/with spaces/ab123")
-        self.health = {"chain_version": 1, "status": "ok"}
+        self.health = {"chain_version": 1, "status": "ok", "world_size": 8}
         self.reply = dict(status="completed", job_id=self.job.name, job_dir=str(self.job),
                           output_path=str(self.job / "sample_000.mp4"))
         self.args = ["--prompt", "  秋林里的赤狐。  "]
@@ -55,24 +60,40 @@ class GenerateTests(unittest.TestCase):
     def queue(self, *responses):
         self.client.getresponse.side_effect = list(responses)
 
-    def test_int4_requires_exact_service(self):
+    def test_int8_alias_and_custom_port(self):
+        self.queue(response({**self.health, "quant": "w8a8"}), response(self.reply))
+        with patch.dict(os.environ, MAGI2_API_PORT="18792"):
+            self.invoke("--quant", "int8")
+        self.assertEqual(self.connection.call_args.args, ("127.0.0.1", 18792))
+        self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], "w8a8")
+
+    def test_worker_count_follows_service(self):
+        for ranks in (1, 2, 4, 8):
+            self.queue(response({**self.health, "world_size": ranks}), response(self.reply))
+            self.run.return_value = Mock(returncode=0, stdout='{"ok":true}')
+            with patch.object(Path, "is_file", return_value=True), patch.object(Path, "stat", return_value=Mock(st_size=1)):
+                self.invoke("--sr")
+            cmd = self.run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--workers") + 1], str(ranks))
+
+    def test_mxfp4_requires_exact_service(self):
         for metadata in ({}, {"quant": "w8a8"}):
             self.client.reset_mock()
             self.queue(response({**self.health, **metadata}))
-            self.assertIn("Requested int4", self.invoke("--quant", "int4", rc=1))
+            self.assertIn("Requested mxfp4", self.invoke("--quant", "mxfp4", rc=1))
             self.assertEqual(self.client.request.call_count, 1)
             self.run.assert_not_called()
 
     def test_quant_forwarded(self):
-        for mode in ("int4", "w8a8"):
+        for mode in ("mxfp4", "w8a8"):
             self.queue(response({**self.health, "quant": mode}), response(self.reply))
             self.invoke("--quant", mode)
             self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], mode)
 
-    def test_int4_wan21_preview(self):
-        payload, plan = self.offline("--quant", "int4", "--sr-backend", "wan21",
+    def test_mxfp4_wan21_preview(self):
+        payload, plan = self.offline("--quant", "mxfp4", "--sr-backend", "wan21",
                                      "--sr-scale", "4", "--sr-start", "75%")
-        self.assertEqual(payload["quant"], "int4")
+        self.assertEqual(payload["quant"], "mxfp4")
         self.assertEqual(plan["base_steps"], 12)
         self.assertEqual(plan["output"], [3584, 2048])
 

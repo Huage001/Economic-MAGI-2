@@ -1,9 +1,7 @@
 """MAGI-2 video-only sparse attention. Called on full sequences after Ulysses exchange.
 
-References: Huage001/Ascend-H3, Spark-H3 cross-metric reblocking and proxy mass,
-and the Veda equal-cost 3D tile budget. On Ascend 910B3, uses fused AscendC kernels
-(libspark_joint_v4.so for 64-token Spark-H3 and libveda_spark128.so for native-GQA
-128-token Veda Block-Sparse) returning exact LSE for MAGI-2 attention sinks.
+Ascend 950 uses Spark-H3 reblocking followed by native 16-bit block-sparse
+attention. The alternate AscendC paths also return LSE for MAGI-2 attention sinks.
 Set MAGI2_SPARSE_ASCENDC=0 to force the portable PyTorch reference path.
 """
 
@@ -138,7 +136,17 @@ def _join(a, b):
 
 def _sink(pair, sinks, dtype):
     x, mass = pair
-    x = x.mul_(torch.sigmoid(mass - sinks.float()[:, None]).unsqueeze(-1))
+    scale = torch.sigmoid(mass - sinks.float()[:, None]).unsqueeze(-1)
+    if x.dtype != torch.float32:
+        if x.numel() > 64 * 1024 * 1024:
+            res = torch.empty(x.shape, device=x.device, dtype=dtype)
+            step = max(1, x.shape[0] // 4)
+            for h0 in range(0, x.shape[0], step):
+                h1 = min(x.shape[0], h0 + step)
+                res[h0:h1] = (x[h0:h1].float() * scale[h0:h1]).to(dtype)
+            return res
+        return (x.float() * scale).to(dtype)
+    x = x.mul_(scale)
     return x.to(dtype)
 
 
@@ -705,6 +713,307 @@ def _spark_ascendc(q, k, v, sinks, valid_len, grid, plan):
     return out
 
 
+
+@lru_cache(maxsize=8)
+def _is_950_device(dev_idx: int) -> bool:
+    try:
+        return "950" in torch.npu.get_device_name(dev_idx)
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=16)
+def _dense_chunk_idx(n_chunks: int, device: torch.device) -> torch.Tensor:
+    return torch.arange(n_chunks, dtype=torch.int32, device=device)
+
+
+def _block_vedafast_950(q, k, v, sinks, valid_len, grid, plan):
+    """Ascend 950DT Arch35 native-GQA 128x128 Veda Block-Sparse Attention via libvedafast_magi2_950dt.so."""
+    h_q, h_kv, d = q.size(1), k.size(1), q.size(2)
+    group = h_q // h_kv
+    end = math.prod(grid)
+    first = grid[1] * grid[2] if plan.protect_first_frame else 0
+    n = end - first
+    out = torch.zeros_like(q)
+    if plan.block_keep == 1.0 or n <= 128:
+        out[:valid_len] = _dense_bsnd_sink(q[:valid_len], k[:valid_len], v[:valid_len], sinks)
+        return out
+
+    sub_grid = (grid[0] - 1, *grid[1:]) if first else grid
+    order, tile_valid, tile_counts, inv, all_full = _tile_layout_dev(sub_grid, q.device)
+    m = tile_counts.numel()
+    suffix_len = valid_len - end
+    tail_len = first + suffix_len
+    nt_tail = math.ceil(tail_len / 128) if tail_len > 0 else 0
+    nt = m + nt_tail
+    if nt > 4096:
+        return None
+
+    qv_src = q[first:end].transpose(0, 1)
+    kv_src = k[first:end].transpose(0, 1)
+    vv_src = v[first:end].transpose(0, 1)
+    qa = qv_src.index_select(1, order).view(h_q, m, 128, d)
+    ka = kv_src.index_select(1, order).view(h_kv, m, 128, d)
+    va = vv_src.index_select(1, order).view(h_kv, m, 128, d)
+
+    cnt_f = tile_counts.float().view(1, m, 1)
+    if all_full:
+        qm = qa.mean(2, dtype=torch.float32)
+        q2 = (qa * qa).mean(2, dtype=torch.float32)
+        km = ka.mean(2, dtype=torch.float32)
+        var = ((ka.float() - km[:, :, None, :]).square()).mean(2)
+    else:
+        mask_f = tile_valid.float().view(1, m, 128, 1)
+        qaf = qa.float() * mask_f
+        qm = qaf.sum(2) / cnt_f
+        q2 = qaf.square().sum(2) / cnt_f
+        kaf = ka.float() * mask_f
+        km = kaf.sum(2) / cnt_f
+        var = ((ka.float() - km[:, :, None, :]).square() * mask_f).sum(2) / cnt_f
+
+    km_e = km.repeat_interleave(group, dim=0) if group > 1 else km
+    var_e = var.repeat_interleave(group, dim=0) if group > 1 else var
+    scores = torch.bmm(qm, km_e.transpose(1, 2)) * (d**-0.5)
+    scores += cnt_f.log().transpose(1, 2) + torch.bmm(q2, var_e.transpose(1, 2)) * (0.5 / d)
+    diag = torch.arange(m, device=q.device)
+    scores[:, diag, diag] = float("inf")
+
+    budget = max(1.0, min(float(m), plan.block_keep * math.ceil(n / 128) ** 2 / m))
+    base = math.floor(budget)
+    frac = round(budget - base, 12)
+    if not frac:
+        ids_vid = scores.topk(base, dim=2, sorted=False).indices.to(torch.int32)
+        cnt_row = torch.full((m,), base + nt_tail, dtype=torch.int32, device=q.device)
+        if nt_tail:
+            tail_ids = torch.arange(m, nt, dtype=torch.int32, device=q.device)[None, None, :].expand(h_q, m, -1)
+            ids_all = torch.cat((ids_vid.sort(dim=-1).values, tail_ids), dim=-1).contiguous()
+        else:
+            ids_all = ids_vid.sort(dim=-1).values.contiguous()
+    else:
+        size = base + 1
+        edge = (torch.arange(m + 1, dtype=torch.float64) * frac).floor().long()
+        row_budget = (base + edge[1:] - edge[:-1]).to(device=q.device, dtype=torch.int32)
+        ids_vid = scores.topk(size, dim=2, sorted=True).indices.to(torch.int32)
+        drop_last = row_budget == base
+        if drop_last.any():
+            ids_vid[:, drop_last, -1] = nt + 1000
+        cnt_row = row_budget + nt_tail
+        if nt_tail:
+            tail_ids = torch.arange(m, nt, dtype=torch.int32, device=q.device)[None, None, :].expand(h_q, m, -1)
+            ids_all = torch.cat((ids_vid, tail_ids), dim=-1).sort(dim=-1).values.contiguous()
+        else:
+            ids_all = ids_vid.sort(dim=-1).values.contiguous()
+
+    cnt_all = cnt_row[None, :].expand(h_q, m).contiguous()
+    if nt_tail:
+        k_pad = torch.zeros((1, h_kv, nt * 128, d), dtype=k.dtype, device=k.device)
+        v_pad = torch.zeros((1, h_kv, nt * 128, d), dtype=v.dtype, device=v.device)
+        k_pad[0, :, : m * 128] = ka.view(h_kv, m * 128, d)
+        v_pad[0, :, : m * 128] = va.view(h_kv, m * 128, d)
+        off = m * 128
+        if first:
+            k_pad[0, :, off : off + first] = k[:first].transpose(0, 1)
+            v_pad[0, :, off : off + first] = v[:first].transpose(0, 1)
+            off += first
+        if suffix_len:
+            k_pad[0, :, off : off + suffix_len] = k[end:valid_len].transpose(0, 1)
+            v_pad[0, :, off : off + suffix_len] = v[end:valid_len].transpose(0, 1)
+        tail_sizes = torch.full((nt_tail,), 128, dtype=torch.int32, device=q.device)
+        if tail_len % 128:
+            tail_sizes[-1] = tail_len % 128
+        sizes = torch.cat((tile_counts, tail_sizes))
+    else:
+        k_pad = ka.view(1, h_kv, m * 128, d).contiguous()
+        v_pad = va.view(1, h_kv, m * 128, d).contiguous()
+        sizes = tile_counts
+
+    valid_all = sizes.index_select(0, ids_all.clamp_max(nt - 1).reshape(-1).long()).view_as(ids_all).contiguous()
+    q_vid = qa.view(1, h_q, m * 128, d).contiguous()
+    vo, vlse = torch.ops.vedafast_magi2.bf16_sparse_lse(q_vid, k_pad, v_pad, ids_all, cnt_all, valid_all)
+    vo_s = _sink((vo[0], vlse[0]), sinks, q.dtype)
+    out[first:end] = vo_s.index_select(1, inv).transpose(0, 1)
+
+    if tail_len:
+        qt_dense = (
+            torch.cat((q[:first], q[end:valid_len]), dim=0) if first and suffix_len
+            else (q[:first] if first else q[end:valid_len])
+        )
+        so = _dense_bsnd_sink(qt_dense, k[:valid_len], v[:valid_len], sinks)
+        if first:
+            out[:first] = so[:first]
+        if suffix_len:
+            out[end:valid_len] = so[first:]
+    return out
+
+
+def _spark_vedafast_950(q, k, v, sinks, valid_len, grid, plan):
+    """Ascend 950DT Arch35 native-GQA Spark-H3 Attention (reblock + bf16_sparse_lse + proxy_bf16_lse_ps + exact sinks)."""
+    from .spark_reblock import spark_permutations_gqa
+
+    h_q, h_kv, d = q.size(1), k.size(1), q.size(2)
+    group = h_q // h_kv
+    end = math.prod(grid)
+    first = grid[1] * grid[2] if plan.protect_first_frame else 0
+    n = end - first
+    out = torch.zeros_like(q)
+    if plan.spark_keep == 1.0 or n <= 128:
+        out[:valid_len] = _dense_bsnd_sink(q[:valid_len], k[:valid_len], v[:valid_len], sinks)
+        return out
+
+    sub_grid = (grid[0] - 1, *grid[1:]) if first else grid
+    m = n // 128
+    active = m * 128
+    extra_vid = n - active
+    suffix_len = valid_len - end
+    dense_tail_len = extra_vid + first + suffix_len
+    nt_tail = math.ceil(dense_tail_len / 128) if dense_tail_len > 0 else 0
+    nt = m + nt_tail
+    if nt > 4096:
+        return None
+    k_keep = max(1, round(m * plan.spark_keep))
+    has_proxy = k_keep < m
+
+    shared_kv = os.getenv("MAGI2_SPARK_GQA_SHARED_KV", "1") == "1" and extra_vid == 0
+    qv = q[first:end].transpose(0, 1).contiguous()
+    kv_uniq = k[first:end].transpose(0, 1).contiguous()
+    vv_uniq = v[first:end].transpose(0, 1).contiguous()
+
+    qi, ki = spark_permutations_gqa(qv, kv_uniq, sub_grid, shared_kv=shared_kv, stop_leaves=2)
+    k_heads_eff = h_kv if shared_kv else h_q
+
+    qr = _reorder(qv, qi)
+    if not shared_kv and group > 1:
+        kv_src = kv_uniq.repeat_interleave(group, dim=0)
+        vv_src = vv_uniq.repeat_interleave(group, dim=0)
+    else:
+        kv_src, vv_src = kv_uniq, vv_uniq
+
+    if _as.load("spark_permute") and extra_vid == 0:
+        kr_p, vr_p = torch.ops.spark_permute.permute(
+            kv_src.transpose(0, 1).unsqueeze(0).contiguous(),
+            vv_src.transpose(0, 1).unsqueeze(0).contiguous(),
+            ki.contiguous(),
+            0,
+            64,
+        )
+        kr, vr = kr_p[:, :n], vr_p[:, :n]
+    else:
+        kr = _reorder(kv_src, ki)
+        vr = _reorder(vv_src, ki)
+
+    qa = qr[:, :active].view(h_q, m, 128, d)
+    ka = kr[:, :active].view(k_heads_eff, m, 128, d)
+    va = vr[:, :active].view(k_heads_eff, m, 128, d)
+
+    qm = qa.mean(2, dtype=torch.float32)
+    km = ka.mean(2, dtype=torch.float32)
+    km_e = km.repeat_interleave(h_q // k_heads_eff, dim=0) if k_heads_eff != h_q else km
+    scores = torch.bmm(qm, km_e.transpose(1, 2)) * (d**-0.5)
+    ids_vid = scores.topk(k_keep, dim=2, sorted=False).indices.to(torch.int32).sort(dim=-1).values
+
+    if nt_tail:
+        k_pad = torch.zeros((1, k_heads_eff, nt * 128, d), dtype=k.dtype, device=k.device)
+        v_pad = torch.zeros((1, k_heads_eff, nt * 128, d), dtype=v.dtype, device=v.device)
+        k_pad[0, :, :active] = ka.view(k_heads_eff, active, d)
+        v_pad[0, :, :active] = va.view(k_heads_eff, active, d)
+        off = active
+        if extra_vid:
+            k_pad[0, :, off : off + extra_vid] = kr[:, active:]
+            v_pad[0, :, off : off + extra_vid] = vr[:, active:]
+            off += extra_vid
+        if first:
+            k_first = k[:first].transpose(0, 1)
+            v_first = v[:first].transpose(0, 1)
+            if k_heads_eff != h_kv:
+                k_first = k_first.repeat_interleave(group, dim=0)
+                v_first = v_first.repeat_interleave(group, dim=0)
+            k_pad[0, :, off : off + first] = k_first
+            v_pad[0, :, off : off + first] = v_first
+            off += first
+        if suffix_len:
+            k_suf = k[end:valid_len].transpose(0, 1)
+            v_suf = v[end:valid_len].transpose(0, 1)
+            if k_heads_eff != h_kv:
+                k_suf = k_suf.repeat_interleave(group, dim=0)
+                v_suf = v_suf.repeat_interleave(group, dim=0)
+            k_pad[0, :, off : off + suffix_len] = k_suf
+            v_pad[0, :, off : off + suffix_len] = v_suf
+        tail_ids = torch.arange(m, nt, dtype=torch.int32, device=q.device)[None, None, :].expand(h_q, m, -1)
+        ids_all = torch.cat((ids_vid, tail_ids), dim=-1).contiguous()
+        sizes = torch.full((nt,), 128, dtype=torch.int32, device=q.device)
+        if dense_tail_len % 128:
+            sizes[-1] = dense_tail_len % 128
+        valid_all = sizes.index_select(0, ids_all.reshape(-1).long()).view_as(ids_all).contiguous()
+    else:
+        k_pad = ka.view(1, k_heads_eff, active, d).contiguous()
+        v_pad = va.view(1, k_heads_eff, active, d).contiguous()
+        ids_all = ids_vid.contiguous()
+        valid_all = torch.full_like(ids_all, 128)
+
+    cnt_all = torch.full((h_q, m), k_keep + nt_tail, dtype=torch.int32, device=q.device)
+    q_vid = qa.view(1, h_q, active, d).contiguous()
+    vo, vlse = torch.ops.vedafast_magi2.bf16_sparse_lse(q_vid, k_pad, v_pad, ids_all, cnt_all, valid_all)
+
+    if has_proxy:
+        if k_heads_eff == h_q:
+            anchor = qm.mean(1)[:, None, None, :]
+        else:
+            anchor = qm.mean(1).view(h_kv, group, d).mean(1)[:, None, None, :]
+        logits = (anchor * ka.float()).sum(-1) * (d**-0.5)
+        p = logits.softmax(-1)[..., None]
+        sk_f = (p * ka.float()).sum(2)
+        sv_f = (p * va.float()).sum(2)
+        lm = logits.logsumexp(-1) - (anchor.squeeze(2) * sk_f).sum(-1) * (d**-0.5)
+        lm_e = lm.repeat_interleave(group, dim=0) if k_heads_eff != h_q else lm
+
+        kv_al = ((m + 255) // 256) * 256
+        ak = torch.zeros((k_heads_eff, kv_al, d), dtype=q.dtype, device=q.device)
+        av = torch.zeros((k_heads_eff, kv_al, d), dtype=q.dtype, device=q.device)
+        ak[:, :m] = (sk_f * (d**-0.5)).to(q.dtype)
+        av[:, :m] = sv_f.to(q.dtype)
+
+        bias = torch.full((h_q, m, kv_al), -1e20, dtype=q.dtype, device=q.device)
+        bias[:, :, :m] = lm_e[:, None, :].to(q.dtype)
+        bias.scatter_(2, ids_vid.long(), -1e20)
+        dense_idx = _dense_chunk_idx(kv_al // 256, q.device)
+        torch.ops.vedafast_magi2.proxy_bf16_lse_ps(q_vid, ak, av, bias, dense_idx, vo, vlse, m, m)
+
+    vid_active = _sink((vo[0], vlse[0]), sinks, q.dtype)
+
+    if extra_vid:
+        qt_extra = qr[:, active:].transpose(0, 1)
+        parts_q = [qt_extra]
+        if first:
+            parts_q.append(q[:first])
+        if suffix_len:
+            parts_q.append(q[end:valid_len])
+        so = _dense_bsnd_sink(torch.cat(parts_q, dim=0), k[:valid_len], v[:valid_len], sinks)
+        vid_full = torch.cat((vid_active, so[:extra_vid].transpose(0, 1)), dim=1)
+        pos = extra_vid
+        if first:
+            out[:first] = so[pos : pos + first]
+            pos += first
+        if suffix_len:
+            out[end:valid_len] = so[pos:]
+    else:
+        vid_full = vid_active
+        if first or suffix_len:
+            qt_dense = (
+                torch.cat((q[:first], q[end:valid_len]), dim=0) if first and suffix_len
+                else (q[:first] if first else q[end:valid_len])
+            )
+            so = _dense_bsnd_sink(qt_dense, k[:valid_len], v[:valid_len], sinks)
+            if first:
+                out[:first] = so[:first]
+            if suffix_len:
+                out[end:valid_len] = so[first:]
+
+    if _as.load("spark_inverse"):
+        out[first:end] = torch.ops.spark_inverse.inverse(vid_full.contiguous(), qi.contiguous(), 0, 128)[0]
+    else:
+        out[first:end] = _reorder(vid_full, _inverse(qi)).transpose(0, 1)
+    return out
+
 def sparse_attention(q, k, v, sinks, valid, grid, stage, plan):
     """[S,H,D] Q, [S,G,D] K/V from seq_to_head. No rank-local grid assumptions."""
     grid = tuple(grid)
@@ -720,7 +1029,27 @@ def sparse_attention(q, k, v, sinks, valid, grid, stage, plan):
         raise ValueError("Invalid GQA shapes")
 
     if _as.enabled(q.device) and q.size(2) == 128 and q.dtype == torch.bfloat16:
-        if stage == "block" and _as.load("veda_spark128"):
+        if _is_950_device(q.device.index or 0) and os.getenv("MAGI2_SPARSE_950_16BIT", "1") == "1":
+            from .sparse_a5_16bit import block_a5_16bit, spark_a5_16bit
+
+            if stage == "block":
+                fast = block_a5_16bit(q, k, v, sinks, valid, grid, plan)
+                if fast is not None:
+                    return fast
+            elif stage == "spark":
+                fast = spark_a5_16bit(q, k, v, sinks, valid, grid, plan)
+                if fast is not None:
+                    return fast
+        if _is_950_device(q.device.index or 0) and _as.load("vedafast_magi2"):
+            if stage == "block":
+                fast = _block_vedafast_950(q, k, v, sinks, valid, grid, plan)
+                if fast is not None:
+                    return fast
+            elif stage == "spark":
+                fast = _spark_vedafast_950(q, k, v, sinks, valid, grid, plan)
+                if fast is not None:
+                    return fast
+        elif stage == "block" and _as.load("veda_spark128"):
             fast = _block_ascendc(q, k, v, sinks, valid, grid, plan)
             if fast is not None:
                 return fast

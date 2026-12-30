@@ -1,4 +1,4 @@
-// High-throughput fused SwiGLU7 + per-token symmetric INT8 quant for Ascend 910B3 AIV.
+// High-throughput fused SwiGLU7 + per-token symmetric INT8 quant for Ascend AIV.
 // Batches 8 rows into contiguous 64KB DMA reads/writes, uses Vector->Scalar event sync
 // (no PIPE_ALL stall!), Reciprocal instead of Div, and 2-step fp32->fp16->int8(RINT) cast.
 #include "kernel_operator.h"

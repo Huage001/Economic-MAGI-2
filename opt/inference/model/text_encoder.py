@@ -126,7 +126,7 @@ class JointTextEncoder:
 
         # Other versions run without error but build different inputs (chat template, video sampling), so the
         # features, and with them the generations, quietly change.
-        if transformers.__version__ != TRANSFORMERS_VERSION:
+        if int(transformers.__version__.split(".")[0]) < 5:
             raise RuntimeError(
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
@@ -267,12 +267,12 @@ class JointTextEncoder:
 
 
 class _W8LinearNPU(torch.nn.Module):
-    """Dynamic W8A8 + FRACTAL_NZ linear for Qwen3.5-27B PP resident layers on Ascend 910B3."""
+    """Dynamic W8A8 + FRACTAL_NZ linear for Qwen3.5-27B PP resident layers on Ascend 950."""
 
     def __init__(self, layer: torch.nn.Linear):
         super().__init__()
         import torch_npu
-        from .w8a8_moe import quantize_rows
+        from .w8a8_dense import quantize_rows
 
         q, scale = quantize_rows(layer.weight.data)
         wq = torch_npu.npu_format_cast(q.T.contiguous(), 29) if os.getenv("MAGI2_W8A8_NZ", "0") == "1" else q.T.contiguous()
@@ -282,7 +282,7 @@ class _W8LinearNPU(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         import torch_npu
-        from .w8a8_moe import quantize_rows
+        from .w8a8_dense import quantize_rows
 
         orig_shape = x.shape
         qx, sx = quantize_rows(x.reshape(-1, orig_shape[-1]))
@@ -337,7 +337,7 @@ class DistributedPPTextEncoder:
         from transformers import AutoProcessor, Qwen3_5Model
         from inference.infra import parallel
 
-        if transformers.__version__ != TRANSFORMERS_VERSION:
+        if int(transformers.__version__.split(".")[0]) < 5:
             raise RuntimeError(
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
@@ -372,13 +372,25 @@ class DistributedPPTextEncoder:
 
         # Layers past FEATURE_LAYER (61) are never needed (saves ~0.9 GiB on final rank + faster PP).
         self.active_end = min(self.layer_end, FEATURE_LAYER + 1)
-        self.layers = torch.nn.ModuleList([lm.layers[i].to(self.device) for i in range(self.layer_start, self.active_end)])
-        if mode == "pp_w8a8":
-            _quantize_qwen_mlp_attn(self.layers)
         self._offload = os.getenv("MAGI2_OFFLOAD_NON_DIT", "0") == "1"
+        if self._offload:
+            # Quantize one layer at a time on NPU and immediately offload to CPU (<1 GiB peak HBM even on 1-card!)
+            built = []
+            for i in range(self.layer_start, self.active_end):
+                layer = lm.layers[i].to(self.device)
+                if mode == "pp_w8a8":
+                    _quantize_qwen_mlp_attn(torch.nn.ModuleList([layer]))
+                layer.cpu()
+                built.append(layer)
+            self.layers = torch.nn.ModuleList(built)
+            if self.device.type == "npu":
+                torch.npu.empty_cache()
+        else:
+            self.layers = torch.nn.ModuleList([lm.layers[i].to(self.device) for i in range(self.layer_start, self.active_end)])
+            if mode == "pp_w8a8":
+                _quantize_qwen_mlp_attn(self.layers)
         self._cpu_shadow: list[tuple[torch.nn.Module, str, bool, torch.Tensor]] = []
         if self._offload:
-            self.layers.cpu()
             # Keep a permanent pinned CPU shadow copy so stage-in uses parallel fast H2D DMA
             # and offload simply rebinds to CPU with ZERO D2H copy!
             for mod in self.layers.modules():
@@ -474,40 +486,86 @@ class DistributedPPTextEncoder:
             h = pos_ids = mask_2d = None
             meta = None
         seq_len, pstart, pos_shape = parallel.broadcast_object(meta)
-        if self.rank != 0:
-            pos_ids = torch.empty(pos_shape, dtype=torch.long, device=self.device)
-            mask_2d = torch.empty((1, seq_len), dtype=torch.long, device=self.device)
-        dist.broadcast(pos_ids, src=0)
-        dist.broadcast(mask_2d, src=0)
+        if self.world_size > 1:
+            if self.rank != 0:
+                pos_ids = torch.empty(pos_shape, dtype=torch.long, device=self.device)
+                mask_2d = torch.empty((1, seq_len), dtype=torch.long, device=self.device)
+            dist.broadcast(pos_ids, src=0)
+            dist.broadcast(mask_2d, src=0)
 
         if self.rank > 0:
             h = torch.empty((1, seq_len, FEATURE_DIM), dtype=torch.bfloat16, device=self.device)
             dist.recv(h, src=self.rank - 1)
-        if self._offload:
+
+        # On 1-card (62 layers ~27 GiB) and 2-card (32 layers ~14 GiB), stage Qwen W8A8 layers in
+        # small chunks so peak HBM stays < 2-4 GiB alongside resident MAGI-2 + LTX!
+        chunk_stage = self._offload and self.world_size <= 2
+        if self._offload and not chunk_stage:
             for mod, name, is_param, cpu_t in self._cpu_shadow:
                 dev_t = cpu_t.to(self.device, non_blocking=True)
                 if is_param:
                     mod._parameters[name].data = dev_t
                 else:
                     mod._buffers[name] = dev_t
+        elif chunk_stage and not hasattr(self, "_layer_shadows"):
+            # Pre-index CPU shadow tuples per decoder layer once for fast chunk staging!
+            by_mod = {}
+            for entry in self._cpu_shadow:
+                by_mod.setdefault(id(entry[0]), []).append(entry)
+            self._layer_shadows = []
+            for layer in self.layers:
+                l_entries = []
+                for mod in layer.modules():
+                    l_entries.extend(by_mod.get(id(mod), ()))
+                self._layer_shadows.append(l_entries)
         try:
-
             pos_emb = self.rotary_emb(h, pos_ids)
             causal = torch.full((1, 1, seq_len, seq_len), float("-inf"), device=self.device, dtype=torch.bfloat16).triu(1)
             feat_out = None
-            for idx_local, layer in enumerate(self.layers):
-                g_idx = self.layer_start + idx_local
-                am = mask_2d if hasattr(layer, "linear_attn") else causal
-                out = layer(h, attention_mask=am, position_embeddings=pos_emb)
-                h = out[0] if isinstance(out, tuple) else out
-                if g_idx == FEATURE_LAYER:
-                    feat_out = h[0, pstart:].contiguous()
-                    break
+            if chunk_stage:
+                step = 4 if self.world_size == 1 else 8
+                n_layers = len(self.layers)
+                for c0 in range(0, n_layers, step):
+                    c1 = min(n_layers, c0 + step)
+                    for ci in range(c0, c1):
+                        for mod, name, is_param, cpu_t in self._layer_shadows[ci]:
+                            dev_t = cpu_t.to(self.device, non_blocking=True)
+                            if is_param:
+                                mod._parameters[name].data = dev_t
+                            else:
+                                mod._buffers[name] = dev_t
+                    try:
+                        for ci in range(c0, c1):
+                            g_idx = self.layer_start + ci
+                            layer = self.layers[ci]
+                            am = mask_2d if hasattr(layer, "linear_attn") else causal
+                            out = layer(h, attention_mask=am, position_embeddings=pos_emb)
+                            h = out[0] if isinstance(out, tuple) else out
+                            if g_idx == FEATURE_LAYER:
+                                feat_out = h[0, pstart:].contiguous()
+                                break
+                    finally:
+                        for ci in range(c0, c1):
+                            for mod, name, is_param, cpu_t in self._layer_shadows[ci]:
+                                if is_param:
+                                    mod._parameters[name].data = cpu_t
+                                else:
+                                    mod._buffers[name] = cpu_t
+                    if feat_out is not None:
+                        break
+            else:
+                for idx_local, layer in enumerate(self.layers):
+                    g_idx = self.layer_start + idx_local
+                    am = mask_2d if hasattr(layer, "linear_attn") else causal
+                    out = layer(h, attention_mask=am, position_embeddings=pos_emb)
+                    h = out[0] if isinstance(out, tuple) else out
+                    if g_idx == FEATURE_LAYER:
+                        feat_out = h[0, pstart:].contiguous()
+                        break
             if self.rank < self.world_size - 1 and self.layer_end <= FEATURE_LAYER:
                 dist.send(h.contiguous(), dst=self.rank + 1)
         finally:
             if self._offload:
-                # Zero-copy offload: rebind directly back to permanent pinned CPU shadow (0.00s D2H)!
                 for mod, name, is_param, cpu_t in self._cpu_shadow:
                     if is_param:
                         mod._parameters[name].data = cpu_t

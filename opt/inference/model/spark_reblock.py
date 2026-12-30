@@ -1,4 +1,4 @@
-"""Content-sensitive Spark-H3 reblocking for MAGI-2, accelerated on Ascend 910B3.
+"""Content-sensitive Spark-H3 reblocking for MAGI-2, accelerated on Ascend 950.
 
 Algorithm reference: Huage001/Ascend-H3, c1572731d188174cd22155acd30b0ded403608be,
 src/h3_ascend/_vendor/spark/backend.py and spark_official/. Only geometry and
@@ -80,7 +80,7 @@ def _gram_factor_npu(gram: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor
 
     Since G^{1/2} @ (G^{1/2})^T == G == L @ L^T, pairwise Mahalanobis inner products
     and norms are mathematically invariant (an orthogonal rotation of Cholesky L), while
-    avoiding D2H/H2D transfers and CPU Cholesky sync (~4x faster on 910B3).
+    avoiding D2H/H2D transfers and CPU Cholesky sync.
     """
     d = gram.shape[-1]
     eye = _eye_cache(d, gram.device)
@@ -143,15 +143,9 @@ def _directions(points: torch.Tensor, levels: list[tuple[int, ...]], use_ascendc
     b, m, d = points.shape
     device = points.device
     normalized = F.normalize(points.float(), dim=-1)
-    # AscendC on-chip direction kernels for terminal (2-leaf) and 4-way splits (BF16, d=128, m=32)
+    # AscendC on-chip direction kernels for 4-way splits (BF16, d=128, m=32)
     if use_ascendc and d == 128 and m == _LANDMARKS and points.dtype == torch.bfloat16:
         final_caps = levels[-1]
-        if len(final_caps) == 2 and final_caps == (1, 1) and _as.load("spark_proxy_onchip"):
-            dist_mat = (1.0 - torch.bmm(normalized, normalized.mT)).contiguous()
-            dirs, _ = torch.ops.spark_proxy_onchip_v8.directions(
-                points.contiguous(), dist_mat, _as.upper_bitmask32(device), False, 0
-            )
-            return dirs
         if len(final_caps) == 4 and (sum(final_caps) * _BLOCK) % 32 == 0 and _as.load("spark_proxy_four"):
             dist_mat = (1.0 - torch.bmm(normalized, normalized.mT)).contiguous()
             c0, c1, c2, c3 = (v * _BLOCK for v in final_caps)
@@ -221,11 +215,12 @@ def _cluster(
     rows: torch.Tensor,
     *,
     use_ascendc: bool = False,
+    stop_leaves: int = 1,
 ) -> torch.Tensor:
     """Process like-sized nodes from all heads together. rows holds absolute feature indices."""
     batch, n = rows.shape
     leaves = n // _BLOCK
-    if leaves <= 1:
+    if leaves <= stop_leaves:
         return rows
     fanout = int(os.getenv("MAGI2_SPARK_FANOUT", "4")) if use_ascendc else _MAX_FANOUT
     levels = _capacities(leaves, fanout)
@@ -293,17 +288,17 @@ def _cluster(
         children = list(rows.gather(1, pos).split([v * _BLOCK for v in levels[-1]], dim=1))
 
     for size in sorted(set(levels[-1])):
-        if size == 1:
+        if size <= stop_leaves:
             continue
         which = [i for i, s in enumerate(levels[-1]) if size == s]
         group = torch.cat([children[i] for i in which], dim=0)
-        refined = _cluster(features, unit_all, group, use_ascendc=use_ascendc).split(batch, dim=0)
+        refined = _cluster(features, unit_all, group, use_ascendc=use_ascendc, stop_leaves=stop_leaves).split(batch, dim=0)
         for i, part in zip(which, refined):
             children[i] = part
     return torch.cat(children, dim=1)
 
 
-def _order_eager(transformed: torch.Tensor, *, use_ascendc: bool = False) -> torch.Tensor:
+def _order_eager(transformed: torch.Tensor, *, use_ascendc: bool = False, stop_leaves: int = 1) -> torch.Tensor:
     heads, n, d = transformed.shape
     valid = n // _BLOCK * _BLOCK
     ids = _arange_cache(n, torch.long, transformed.device).expand(heads, n)
@@ -314,7 +309,7 @@ def _order_eager(transformed: torch.Tensor, *, use_ascendc: bool = False) -> tor
     flat = transformed.reshape(-1, d)
     unit_all = F.normalize(flat.float(), dim=-1)
     base = _arange_cache(heads, torch.long, ids.device)[:, None] * n
-    arranged = _cluster(flat, unit_all, ids + base, use_ascendc=use_ascendc) - base
+    arranged = _cluster(flat, unit_all, ids + base, use_ascendc=use_ascendc, stop_leaves=stop_leaves) - base
     return torch.cat((arranged, tail), dim=1) if valid < n else arranged
 
 
@@ -343,7 +338,7 @@ class _TreeGraph:
 _tree_graphs = local()
 
 
-def _order(transformed: torch.Tensor) -> torch.Tensor:
+def _order(transformed: torch.Tensor, *, stop_leaves: int = 1) -> torch.Tensor:
     heads, n, d = transformed.shape
     use_ac = _as.enabled(transformed.device) and d == 128 and transformed.dtype == torch.bfloat16
     if (
@@ -368,18 +363,18 @@ def _order(transformed: torch.Tensor) -> torch.Tensor:
             _tree_graphs.cache = OrderedDict()
         cache: OrderedDict = _tree_graphs.cache
         if key not in cache:
-            if len(cache) >= (1 if os.environ.get("MAGI2_QUANT") == "int4" else 2):
+            if len(cache) >= 2:
                 old = next(iter(cache))
                 torch.npu.synchronize(old[0])
                 del cache[old]
             cache[key] = _TreeGraph(transformed, use_ascendc=True)
         cache.move_to_end(key)
         return cache[key](transformed)
-    return _order_eager(transformed, use_ascendc=use_ac)
+    return _order_eager(transformed, use_ascendc=use_ac, stop_leaves=stop_leaves)
 
 
 @torch.no_grad()
-def spark_permutations(q: torch.Tensor, k: torch.Tensor, grid: tuple[int, int, int]):
+def spark_permutations(q: torch.Tensor, k: torch.Tensor, grid: tuple[int, int, int], *, stop_leaves: int = 1):
     """Return per-head Q and K/V gather indices for target video rows [heads, T*H*W, dim]."""
     grid = tuple(int(axis) for axis in grid)
     if q.ndim != 3 or q.shape != k.shape or q.device != k.device or q.dtype != k.dtype:
@@ -392,17 +387,17 @@ def spark_permutations(q: torch.Tensor, k: torch.Tensor, grid: tuple[int, int, i
         return ids, ids.clone()
     sample = _metric_rows(grid, q.device)
     lq, lk = _factors(q, k, sample)
-    cap = max(1, (64 * 1024**2) // (n * d))
+    cap = max(1, (int(os.getenv("MAGI2_SPARK_CAP_MIB", "512")) * 1024**2) // (n * d))
     if 2 * heads <= cap:
         qk = torch.cat((torch.bmm(q, lk), torch.bmm(k, lq)), dim=0).contiguous()
-        perms = _order(qk)
+        perms = _order(qk, stop_leaves=stop_leaves)
         return perms[:heads], perms[heads:]
 
     def reorder(rows, metric):
         result = []
         for start in range(0, heads, cap):
             batch = slice(start, start + cap)
-            result.append(_order(torch.bmm(rows[batch], metric[batch])))
+            result.append(_order(torch.bmm(rows[batch], metric[batch]), stop_leaves=stop_leaves))
         return torch.cat(result, dim=0)
 
     return reorder(q, lk), reorder(k, lq)
@@ -415,6 +410,7 @@ def spark_permutations_gqa(
     grid: tuple[int, int, int],
     *,
     shared_kv: bool = False,
+    stop_leaves: int = 1,
 ):
     """GQA-aware Spark permutations avoiding redundant K Gram/Cholesky across repeated KV heads.
 
@@ -446,30 +442,30 @@ def spark_permutations_gqa(
             factors = torch.linalg.cholesky(gram.cpu()).to(device=q.device, dtype=q.dtype)
         lq_grp, lk_uniq = factors[:h_kv], factors[h_kv:]
         lk = lk_uniq.repeat_interleave(group, dim=0)
-        cap = max(1, (64 * 1024**2) // (n * d))
+        cap = max(1, (int(os.getenv("MAGI2_SPARK_CAP_MIB", "512")) * 1024**2) // (n * d))
         if h_q + h_kv <= cap:
             qk = torch.cat((torch.bmm(q, lk), torch.bmm(k_uniq, lq_grp)), dim=0).contiguous()
-            perms = _order(qk)
+            perms = _order(qk, stop_leaves=stop_leaves)
             return perms[:h_q], perms[h_q:]
-        qi_parts = [_order(torch.bmm(q[s0 : s0 + cap], lk[s0 : s0 + cap])) for s0 in range(0, h_q, cap)]
-        ki_parts = [_order(torch.bmm(k_uniq[s0 : s0 + cap], lq_grp[s0 : s0 + cap])) for s0 in range(0, h_kv, cap)]
+        qi_parts = [_order(torch.bmm(q[s0 : s0 + cap], lk[s0 : s0 + cap]), stop_leaves=stop_leaves) for s0 in range(0, h_q, cap)]
+        ki_parts = [_order(torch.bmm(k_uniq[s0 : s0 + cap], lq_grp[s0 : s0 + cap]), stop_leaves=stop_leaves) for s0 in range(0, h_kv, cap)]
         return torch.cat(qi_parts, dim=0), torch.cat(ki_parts, dim=0)
     # Exact per-Q-head K metric, but K Gram/Cholesky computed only once per unique KV head!
     factors = _gram_cholesky(x_samp, sample.numel(), q.dtype)
     lq, lk_uniq = factors[:h_q], factors[h_q:]
     lk = lk_uniq.repeat_interleave(group, dim=0)
     k_exp = k_uniq.repeat_interleave(group, dim=0)
-    cap = max(1, (64 * 1024**2) // (n * d))
+    cap = max(1, (int(os.getenv("MAGI2_SPARK_CAP_MIB", "512")) * 1024**2) // (n * d))
     if 2 * h_q <= cap:
         qk = torch.cat((torch.bmm(q, lk), torch.bmm(k_exp, lq)), dim=0).contiguous()
-        perms = _order(qk)
+        perms = _order(qk, stop_leaves=stop_leaves)
         return perms[:h_q], perms[h_q:]
 
     def reorder(rows, metric):
         result = []
         for start in range(0, h_q, cap):
             batch = slice(start, start + cap)
-            result.append(_order(torch.bmm(rows[batch], metric[batch])))
+            result.append(_order(torch.bmm(rows[batch], metric[batch]), stop_leaves=stop_leaves))
         return torch.cat(result, dim=0)
 
     return reorder(q, lk), reorder(k_exp, lq)

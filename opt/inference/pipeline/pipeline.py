@@ -20,6 +20,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -29,7 +30,7 @@ from PIL import Image
 
 from inference.common.magi2_config import Magi2Config
 from inference.infra import parallel
-from inference.infra.checkpoint import load_model
+from inference.infra.checkpoint import canonical_quant, load_model
 from inference.model.ear_vae import AudioVAE
 from inference.model.magi2 import Magi2Transformer
 from inference.model.teacache import TeaCache
@@ -240,7 +241,8 @@ def denoise(
 
 
 class Magi2Pipeline:
-    def __init__(self, config: Magi2Config, device: torch.device) -> None:
+    def __init__(self, config: Magi2Config, device: torch.device, *, calibration: bool = False) -> None:
+        self.calibration = calibration
         ec = config.evaluation_config
         self.config, self.ec, self.device = config, ec, device
         self.sr_export = os.environ.get("MAGI2_SR_EXPORT") == "1"
@@ -252,24 +254,28 @@ class Magi2Pipeline:
             warmup(device)
             print_rank_0("[magi2] kernel and collective warmup complete")
         print_rank_0("[magi2] loading the transformer")
-        loader = load_model
-        if os.environ.get("MAGI2_QUANT") == "int4":
-            from ascend_rr.loader import load_model as loader
-            from magi2_int4.convert import AUDIO
-            from pathlib import Path
-
-            root = Path(os.environ["MAGI2_RR_DIR"]).resolve(strict=True)
-            ec.model_path = str(root)
-            ec.audio_latent_stats_path = str(root / AUDIO)
+        self.quant = canonical_quant(os.getenv("MAGI2_QUANT", "mxfp4"))
+        if self.quant == "w8a8":
+            root = Path(os.getenv("MAGI2_BF16_DIR", ec.model_path)).resolve(strict=True)
+        else:
+            ckpt_root = Path(os.getenv("MAGI2_CKPT_ROOT", Path(__file__).resolve().parents[3] / "ckpt"))
+            root = Path(os.getenv("MAGI2_MXFP4_DIR", ckpt_root / "mxfp4")).resolve(strict=True)
+        ec.model_path = str(root)
+        stats = root / "audio_latent_stats.safetensors"
+        if not stats.is_file() and self.quant == "mxfp4" and os.getenv("MAGI2_BF16_DIR"):
+            stats = Path(os.environ["MAGI2_BF16_DIR"]) / "audio_latent_stats.safetensors"
+        if stats.is_file():
+            ec.audio_latent_stats_path = str(stats)
+        if os.getenv("MAGI2_TEXT_MODE", "").strip().lower() == "stream":
             ec.offload_text_encoder = True
-        self.model = loader(config.arch_config, ec.model_path, device)
+        self.model = load_model(config.arch_config, ec.model_path, device)
         print_mem_info_rank_0("[magi2] after DiT load")
         self.last_timings: dict = {}
 
-        # Select Text Encoder mode: PP4/PP8 NPU resident (46x faster!) when world_size in (4, 8) on NPU.
+        # Select Text Encoder mode: use a resident encoder on 1, 2, 4 or 8 NPUs unless streaming is selected.
         default_text_mode = (
             "pp_w8a8"
-            if (device.type == "npu" and parallel.world_size() in (4, 8))
+            if (device.type == "npu" and parallel.world_size() in (1, 2, 4, 8))
             else ("stream" if device.type == "npu" else "cpu")
         )
         text_mode = os.getenv("MAGI2_TEXT_MODE", default_text_mode).strip().lower()
@@ -284,7 +290,7 @@ class Magi2Pipeline:
 
         # Preload TurboVAED on every rank when parallel VAE is active so first request pays zero load latency.
         if (
-            not self.sr_export
+            not calibration and not self.sr_export
             and ec.video_decoder == "turbo"
             and parallel.world_size() > 1
             and os.getenv("MAGI2_PARALLEL_VAE", "0") == "1"
@@ -311,13 +317,13 @@ class Magi2Pipeline:
                 print_rank_0(
                     f"[magi2] Qwen={enc_desc}, video VAE on {self.video_device}, audio VAE on {self.audio_device}"
                 )
-                if self.sr_export:
-                    self.turbo_vae = None
-                elif ec.video_decoder == "turbo":
-                    self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, self.video_device, self.turbo_dtype)
-                else:
-                    self._wan_vae()
-                self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, self.audio_device)
+                if not calibration:
+                    if not self.sr_export:
+                        if ec.video_decoder == "turbo":
+                            self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, self.video_device, self.turbo_dtype)
+                        else:
+                            self._wan_vae()
+                    self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, self.audio_device)
         self._offload_non_dit = os.getenv("MAGI2_OFFLOAD_NON_DIT", "0") == "1" and device.type == "npu"
         if self._offload_non_dit:
             if self.turbo_vae is not None:
@@ -510,9 +516,8 @@ class Magi2Pipeline:
         valid_tokens = seq.valid
         del seq
         print_mem_info_rank_0("[magi2] denoising done")
-        pool = getattr(self.model, "_expert_pool", None)
-        if hasattr(pool, "release_workspace"):
-            pool.release_workspace()
+        if getattr(self, "calibration", False):
+            return None
 
         if dev.type == "npu":
             torch.npu.empty_cache()
@@ -595,9 +600,9 @@ class Magi2Pipeline:
             self.last_timings["mux_s"] = round(t_mux, 3)
             self.last_timings["total_s"] = round(time.perf_counter() - t_run0, 3)
             print_rank_0(
-                f"[magi2] saved {output_path} | timings: text={self.last_timings["text_encode_s"]}s "
-                f"denoise={self.last_timings["denoise_s"]}s vvae={self.last_timings["video_vae_s"]}s "
-                f"avae={self.last_timings["audio_vae_s"]}s mux={self.last_timings["mux_s"]}s "
-                f"total={self.last_timings["total_s"]}s"
+                f"[magi2] saved {output_path} | timings: text={self.last_timings['text_encode_s']}s "
+                f"denoise={self.last_timings['denoise_s']}s vvae={self.last_timings['video_vae_s']}s "
+                f"avae={self.last_timings['audio_vae_s']}s mux={self.last_timings['mux_s']}s "
+                f"total={self.last_timings['total_s']}s"
             )
         parallel.barrier()

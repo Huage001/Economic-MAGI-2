@@ -1,11 +1,12 @@
 """Ascend implementation of the FlashAttention calls in MAGI-2. BSND input."""
 import torch
-import torch_npu
 
 
 def flash_attn_func(q, k, v, softmax_scale=None, return_attn_probs=False):
     if q.device.type != "npu":
         raise ValueError("The diffusion transformer requires Ascend NPU tensors")
+    import torch_npu
+
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     out, m, s, *_ = torch_npu.npu_fusion_attention(
         q.contiguous(),
@@ -24,13 +25,15 @@ def flash_attn_func(q, k, v, softmax_scale=None, return_attn_probs=False):
 
 
 def flash_attn_with_sink(q, k, v, sinks, softmax_scale=None):
-    """Fused CANN 9.0.1 FlashAttention with native per-head attention sinks.
+    """Fused CANN FlashAttention with native per-head attention sinks.
 
     Avoids the post-FA log/sigmoid/FP32 rescaling pass and matches the FP32 exact
     reference slightly more closely than manual LSE rescaling.
     """
     if q.device.type != "npu":
         raise ValueError("The diffusion transformer requires Ascend NPU tensors")
+    import torch_npu
+
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     out, *_ = torch_npu.npu_fusion_attention(
         q.contiguous(),
@@ -47,6 +50,8 @@ def flash_attn_with_sink(q, k, v, sinks, softmax_scale=None):
 
 
 if __name__ == "__main__":
+    import torch_npu  # noqa: F401
+
     torch.npu.set_device(0)
     for S in (253, 1025):
         torch.manual_seed(S)

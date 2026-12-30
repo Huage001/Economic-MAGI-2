@@ -90,8 +90,9 @@ def arguments():
     p.add_argument(
         "--workers",
         type=int,
+        choices=(1, 2, 4, 8),
         default=int(os.getenv("SR_WORKERS", "1")),
-        help="Number of NPUs for parallel map/refine (1=single --npu, 4 or 8=distributed HCCL SP)",
+        help="Number of NPUs for parallel map/refine (1=single --npu, 2, 4 or 8=distributed HCCL)",
     )
     p.add_argument("--backend", choices=("ltx", "wan21"), default="ltx")
     p.add_argument("--scale", choices=(2, 4), type=int, default=2)
@@ -113,9 +114,8 @@ def arguments():
 def preflight(phases, context):
     failed = []
     if "magi" in phases:
-        check = ["-m", "ascend_rr.check"] if os.getenv("MAGI2_QUANT") == "int4" else ["fetch.py", "--check"]
-        result = subprocess.run([sys.executable, *check], cwd=ROOT)
-        if result.returncode:
+        # Use the same MXFP4 / BF16-to-INT8 inventory as the base launcher.
+        if subprocess.run([sys.executable, "fetch.py", "--check"], cwd=ROOT).returncode:
             failed.append("MAGI-2 checkpoint")
     files = []
     if "map" in phases:
@@ -147,7 +147,7 @@ def preflight(phases, context):
 def reserve_card(card):
     locks = []
     try:
-        for d in (Path("/cache/songhua/device_locks"), Path("/cache/lr_sr_device_leases_30207"), Path("/cache/lr_sr_device_leases_30533")):
+        for d in map(Path, filter(None, os.getenv("MAGI2_DEVICE_LOCK_DIRS", "").split(os.pathsep))):
             path = d / f"npu{card}.lock"
             if path.is_file():
                 handle = path.open("rb")
@@ -300,9 +300,25 @@ def mux(job, frames, pcm, geo, *, streaming=False, output_name=OUTPUT):
             proc.stdin.close()
             if proc.wait():
                 raise RuntimeError("FFmpeg failed")
-        probe = json.loads(
-            subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(mp4)])
-        )
+        import shutil
+        if shutil.which("ffprobe"):
+            probe = json.loads(
+                subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(mp4)])
+            )
+        else:
+            import av
+            with av.open(str(mp4)) as container:
+                streams = []
+                for s in container.streams:
+                    if s.type == "video":
+                        r = s.average_rate or s.base_rate
+                        streams.append({"codec_type": "video", "width": s.width, "height": s.height,
+                                        "nb_frames": str(s.frames or 0), "avg_frame_rate": f"{r.numerator}/{r.denominator}"})
+                    elif s.type == "audio":
+                        dur = float(s.duration * s.time_base) if s.duration and s.time_base else (samples / RATE)
+                        streams.append({"codec_type": "audio", "sample_rate": str(s.sample_rate),
+                                        "channels": s.channels, "duration": str(dur)})
+                probe = {"streams": streams}
         v, a = (next(s for s in probe["streams"] if s["codec_type"] == kind) for kind in ("video", "audio"))
         if (int(v["nb_frames"]), v["width"], v["height"], Fraction(v["avg_frame_rate"])) != (
             n,
@@ -331,7 +347,7 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
     enable_eager_compat()
     from ltx_core import devices
 
-    # On 910B rotary positions and scheduler calculations should use FP32.
+    # On Ascend rotary positions and scheduler calculations should use FP32.
     original = devices.supports_float64
     devices.supports_float64 = lambda dev: (
         False if devices.resolve_device(dev).type == "npu" else original(dev)
@@ -413,7 +429,7 @@ def main():
                    ltx_noise=args.ltx_noise, ltx_steps=args.ltx_steps)
             return
     if args.backend == "wan21":
-        raise SystemExit("Wan2.1 requires the integrated eight-rank MAGI service")
+        raise SystemExit("Wan2.1 requires the integrated MAGI service")
     preflight(phases, args.context)
     if task == "check":
         return

@@ -9,19 +9,31 @@ ROOT = BASE.parent
 LTX = json.loads((BASE / "ltx_manifest.json").read_text())
 
 
+def assets():
+    return Path(os.environ.get("MAGI2_ASSETS", ROOT)).expanduser()
+
+
+def magi_weights():
+    return Path(os.environ.get("MAGI2_CKPT_ROOT", assets() / "ckpt")).expanduser()
+
+
+def sr_weights():
+    return Path(os.environ.get("MAGI2_SR_CKPT_ROOT", assets() / "sr/ckpt")).expanduser()
+
+
 def locate(name):
     return Path(
         os.environ.get(
-            "LTX_" + name.upper(), Path(os.environ.get("LTX_ROOT", BASE / "ckpt/LTX-2.5")) / LTX[name]["path"]
+            "LTX_" + name.upper(), Path(os.environ.get("LTX_ROOT", sr_weights() / "LTX-2.5")) / LTX[name]["path"]
         )
     ).expanduser()
 
 
 def uni_args():
     return dict(
-        weights=Path(os.environ.get("UNI_ROOT", BASE / "ckpt/UniLatent")),
-        wan_vae=Path(os.environ.get("WAN22_VAE", ROOT / "ckpt/vae/Wan2.2_VAE.pth")),
-        anchor_vae=Path(os.environ.get("WAN21_VAE", BASE / "ckpt/vae/Wan2.1_VAE.pth")),
+        weights=Path(os.environ.get("UNI_ROOT", sr_weights() / "UniLatent")).expanduser(),
+        wan_vae=Path(os.environ.get("WAN22_VAE", magi_weights() / "vae/Wan2.2_VAE.pth")).expanduser(),
+        anchor_vae=Path(os.environ.get("WAN21_VAE", sr_weights() / "vae/Wan2.1_VAE.pth")).expanduser(),
         ltx_vae=locate("video_vae"),
         repo=BASE / "vendor/uni",
     )
@@ -33,7 +45,7 @@ def locate_temporal_upscaler():
     env_p = os.environ.get("LTX_TEMPORAL_UPSCALER")
     if env_p:
         return str(Path(env_p).expanduser())
-    root = Path(os.environ.get("LTX_ROOT", BASE / "ckpt/LTX-2.5")).expanduser()
+    root = Path(os.environ.get("LTX_ROOT", sr_weights() / "LTX-2.5")).expanduser()
     for rel in (
         "latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
         "latent_upscale_models/ltx-2.3-temporal-upscaler-x2-1.0.safetensors",

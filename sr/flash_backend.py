@@ -1,4 +1,4 @@
-"""Run the Wan2.1 grid in the eight existing MAGI workers, one replica per rank."""
+"""Run the Wan2.1 grid in the existing MAGI workers, one replica per rank."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -15,11 +15,11 @@ import torch.distributed as dist
 
 from flash_grid import compute_tile, iter_rgb, plan, stitch_latent
 from inference.pipeline.sr_bundle import read
-from models import BASE, ROOT
+from models import BASE, sr_weights
 from run_sr import SOURCE, mux, wan_outputs
 from wan21_map import map_wan21
 
-WEIGHTS = Path(os.getenv("WAN21_FLASH_WEIGHTS", Path(os.getenv("MAGI2_ASSETS", ROOT)) / "sr/ckpt/FlashVSR/weights"))
+WEIGHTS = Path(os.getenv("WAN21_FLASH_WEIGHTS", sr_weights() / "FlashVSR/weights")).expanduser()
 MANIFEST = BASE / "vendor/flash/weights.sha256"
 
 

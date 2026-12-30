@@ -8,7 +8,7 @@ import torch
 
 
 def group_slices(counts: torch.Tensor, nrows: int, limit: int = 128):
-    """Yield aligned expert and row slices for 910B grouped matmul.
+    """Yield aligned expert and row slices for 950 grouped matmul.
 
     The GMMs need concrete tensor shapes. For MAGI-2's 256 experts the only
     device value read by Python is the row boundary between the two groups.

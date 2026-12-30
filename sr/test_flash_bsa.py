@@ -6,6 +6,7 @@ import math
 import os
 from types import SimpleNamespace
 import unittest
+import warnings
 from unittest.mock import Mock, patch
 
 import torch
@@ -58,16 +59,17 @@ class RoutingTests(unittest.TestCase):
         mask[0, 1, :, 2] = True
         original = mask.clone()
 
-        def op(qb, kb, vb, allowed, sizes, blocks, _a, _b, layout, heads, scale, *rest):
-            self.assertEqual((layout, heads, scale, blocks), ("BNSD", 2, 0.125, [128, 128]))
-            self.assertEqual(sizes.tolist(), [128] * 4)
-            self.assertEqual(sizes.dtype, torch.int32)
+        def op(qb, kb, vb, allowed, blocks, **options):
+            self.assertEqual(blocks, [128, 128])
+            self.assertEqual(options, dict(q_input_layout="BNSD", kv_input_layout="BNSD",
+                                           num_key_value_heads=2, scale_value=0.125,
+                                           inner_precise=4, softmax_lse_flag=0))
             self.assertEqual(allowed.dtype, torch.int8)
             self.assertEqual(allowed[0, 0].tolist(), [[1, 0, 0, 0], [0, 0, 0, 1]])
             for packed, src in zip((qb, kb, vb), (q, k, v)):
                 self.assertTrue(packed.is_contiguous())
                 torch.testing.assert_close(packed[0], src.transpose(0, 1))
-            return torch.ones_like(qb), None, None
+            return torch.ones_like(qb), None
 
         with patch.object(wan, "_backend", return_value=op):
             out = wan.masked_attention(q, k, v, None, None, None, None, mask,
@@ -77,12 +79,16 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(out[128:].eq(1).all() and out[:, 1].eq(1).all())
 
     def test_preflight_and_strict_mode(self):
-        q = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, size=lambda _: 128)
+        q = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.bfloat16, size=lambda _: 128)
         too_long = SimpleNamespace(size=lambda _: 4097 * BLOCK)
         with patch.dict(os.environ, FLASHVSR_ATTN="auto"), patch.object(wan, "_load_bsa") as load:
             wan._warn_once.cache_clear()
-            with self.assertWarnsRegex(RuntimeWarning, "4096 KV blocks"):
+            # assertWarns scans lazy modules and can import optional vision backends.
+            with warnings.catch_warnings(record=True) as emitted:
+                warnings.simplefilter("always", RuntimeWarning)
                 self.assertIsNone(wan._backend(q, too_long))
+            self.assertTrue(any(w.category is RuntimeWarning and "4096 KV blocks" in str(w.message)
+                                for w in emitted))
             load.assert_not_called()
         with patch.dict(os.environ, FLASHVSR_ATTN="bsa"):
             with self.assertRaisesRegex(RuntimeError, "4096 KV blocks"):

@@ -1,8 +1,7 @@
-"""Veda 3D-tile 128x128 Block-Sparse Attention for LTX-2.5 video self-attention (attn1).
+"""3D-tile 128x128 Block-Sparse Attention for LTX-2.5 video self-attention.
 
-Uses the prebuilt Ascend 910B3 AscendC kernel (`$MAGI2_HOME/libexec/libveda_spark128.so`)
-with default 20% keep rate (`LTX_BLOCK_SPARSE=1`, `LTX_BLOCK_KEEP=0.20`), supporting
-both 1-NPU (32 heads) and 8-NPU HCCL Sequence Parallel (4 local heads per rank).
+Use torch_npu on Ascend 950 with a 20% default keep rate. A custom Veda
+extension must be built for the target and explicitly enabled.
 """
 
 from __future__ import annotations
@@ -29,9 +28,19 @@ def keep_from_env() -> float:
     return keep
 
 
+@lru_cache(maxsize=8)
+def _npu_bsa(device: torch.device):
+    if device.type != "npu" or os.getenv("LTX_BLOCK_SPARSE_A5", "1") != "1":
+        return None
+    import torch_npu
+    if "950" in torch.npu.get_device_name(device.index or 0):
+        return getattr(torch_npu, "npu_block_sparse_attention", None)
+    return None
+
+
 def _load_veda(device: torch.device) -> bool:
     global _VEDA_LOADED
-    if device.type != "npu" or os.getenv("LTX_BLOCK_SPARSE_ASCENDC", "1") == "0":
+    if device.type != "npu" or os.getenv("LTX_BLOCK_SPARSE_ASCENDC", "0") == "0":
         return False
     if _VEDA_LOADED is not None:
         return _VEDA_LOADED
@@ -41,7 +50,6 @@ def _load_veda(device: torch.device) -> bool:
         _VEDA_LOADED = False
         return False
     try:
-        # Re-registering an op from a second copy of the Wan BSA library can abort.
         if not hasattr(torch.ops.veda_spark128_ext, "forward"):
             torch.ops.load_library(str(lib))
         _VEDA_LOADED = True
@@ -206,6 +214,38 @@ class LtxBlockSparseAttention:
         else:
             route[0].scatter_(2, ids, ks.expand(heads, -1, -1))
 
+        native = _npu_bsa(device)
+        if native is not None:
+            all_full = plan["all_full"]
+            if not all_full:
+                mask_bf = plan["tile_valid"].to(k_t.dtype).view(1, m, 128, 1)
+                k_in_b = (k_t.view(heads, m, 128, 128) * mask_bf).view(1, heads, m * 128, 128).contiguous()
+                v_in_b = (v_t.view(heads, m, 128, 128) * mask_bf).view(1, heads, m * 128, 128).contiguous()
+            else:
+                k_in_b = k_t.unsqueeze(0)
+                v_in_b = v_t.unsqueeze(0)
+            vo, vlse = native(
+                q_t.unsqueeze(0),
+                k_in_b,
+                v_in_b,
+                route,
+                [128, 128],
+                q_input_layout="BNSD",
+                kv_input_layout="BNSD",
+                num_key_value_heads=heads,
+                scale_value=128**-0.5,
+                inner_precise=4,
+                softmax_lse_flag=int(not all_full),
+            )
+            if not all_full:
+                pad_vec = (128 - plan["tile_counts"]).float()
+                pad_per_tile = torch.matmul(route[0].float(), pad_vec.unsqueeze(-1)).squeeze(-1)
+                pad_per_tok = pad_per_tile.repeat_interleave(128, dim=-1)
+                real_frac = (1.0 - pad_per_tok * torch.exp(-vlse[0, :, :, 0])).clamp_min_(1e-6)
+                vo_out = (vo[0].float().div_(real_frac.unsqueeze(-1))).to(q_n.dtype)
+            else:
+                vo_out = vo[0]
+            return vo_out.index_select(1, inv).transpose(0, 1).contiguous().view(n, heads * 128)
         if _load_veda(device) and m <= 4096:
             vo, _, _ = torch.ops.veda_spark128_ext.forward(
                 q_t.unsqueeze(0),
@@ -228,8 +268,6 @@ class LtxBlockSparseAttention:
 
         # Portable exact reference fallback (CPU / non-AscendC)
         q_f = qa.float().reshape(heads, m * 128, 128)
-        k_f = ka.float().reshape(heads, m * 128, 128)
-        v_f = v_t.float()
         tv = plan["tile_valid"]
         out_f = torch.empty_like(q_f)
         for bi in range(m):
@@ -317,10 +355,15 @@ def create_block_sparse_video_attn_op(grid: tuple[int, int, int], keep: float | 
         rank = dist.get_rank() if (dist.is_available() and dist.is_initialized()) else 0
         if rank == 0:
             dev = next(module.parameters()).device if any(True for _ in module.parameters()) else torch.device("cpu")
-            ascendc = _load_veda(dev)
+            if dev.type == "meta":
+                backend = "selected on first forward"
+            elif _npu_bsa(dev) is not None:
+                backend = "npu_block_sparse_attention"
+            else:
+                backend = "AscendC" if _load_veda(dev) else "reference"
             print(
                 f"[LTX] video attn1 Veda block-sparse active: {patched} blocks, "
-                f"grid={tuple(grid)} (N={math.prod(grid)}), keep={keep_ratio:.0%}, ascendc={ascendc}",
+                f"grid={tuple(grid)} (N={math.prod(grid)}), keep={keep_ratio:.0%}, backend={backend}",
                 flush=True,
             )
         return module

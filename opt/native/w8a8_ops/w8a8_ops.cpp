@@ -1,4 +1,4 @@
-// Fused Ascend 910B3 AIV kernels for MAGI-2 W8A8:
+// Fused Ascend AIV kernels for MAGI-2 W8A8:
 //   1. magi2_swiglu7_quant: fuses SwiGLU7(limit=7, alpha=1.702, bias=1) + per-token symmetric INT8 quant
 //      completely in on-chip UB (eliminating the 3.71 GB BF16 intermediate HBM roundtrip in MoE FFN!).
 //   2. magi2_mhc_mix_post: fuses 4-stream mHC residual mixing + branch spread directly on [T, 4, C] + [T, C]

@@ -32,52 +32,13 @@ def _rotation(size, device, dtype):
     return (h / size**0.5).to(device=device, dtype=dtype)
 
 
-_CONVROT_QUANT_OP = None
-
-
-def _get_convrot_quant_op():
-    """Lazily load the Ascend C fused ConvRot-256 + DynamicRowQuant op."""
-    global _CONVROT_QUANT_OP
-    if _CONVROT_QUANT_OP is not None:
-        return _CONVROT_QUANT_OP
-    lib = Path(__file__).resolve().parent.parent / "libexec" / "libltx_convrot256_quant_910b3.so"
-    if not lib.is_file():
-        _CONVROT_QUANT_OP = False
-        return False
-    try:
-        torch.ops.load_library(str(lib))
-        op = getattr(getattr(torch.ops, "magi2_ltx", None), "convrot256_quant", None)
-        _CONVROT_QUANT_OP = op if op is not None else False
-    except Exception:
-        _CONVROT_QUANT_OP = False
-    return _CONVROT_QUANT_OP
-
-
-def _fused_convrot256_quant(x, group_size, in_features):
-    """Run fused Ascend C MIX ConvRot-256 + DynamicRowQuant when eligible, else None."""
-    if (
-        group_size != 256
-        or in_features > 16384
-        or in_features % 256
-        or x.device.type != "npu"
-        or x.dtype not in (torch.bfloat16, torch.float16)
-        or os.getenv("LTX_CONVROT_FUSED", "1") != "1"
-    ):
-        return None
-    op = _get_convrot_quant_op()
-    if not op:
-        return None
-    return op(x.contiguous())
-
-
 # Per-Attention-forward cache so to_v / to_q / to_k / to_gate_logits sharing the
 # exact same input tensor reuse a single ConvRot-256 + DynamicRowQuant result.
 _QUANT_CACHE_STACK: list[dict] = []
 
 
 def _enter_quant_cache(module, args):
-    if os.getenv("LTX_SHARED_QUANT", "1") == "1":
-        _QUANT_CACHE_STACK.append({})
+    _QUANT_CACHE_STACK.append({})
 
 
 def _exit_quant_cache(module, args, output):
@@ -147,9 +108,6 @@ class Int8ConvRotLinear(nn.Module):
     def _quantize_npu(self, x):
         import torch_npu
 
-        fused = _fused_convrot256_quant(x, self.group_size, self.in_features)
-        if fused is not None:
-            return fused
         if self.group_size:
             h = _rotation(self.group_size, x.device, x.dtype)
             x = (x.reshape(-1, self.group_size) @ h).reshape(-1, self.in_features)
@@ -335,7 +293,8 @@ class ConvRotBuilder(SimpleBuilder):
                 del value
             if self.tensor_parallel:
                 size = sum(v.numel() * v.element_size() for v in state.values())
-                print(f"[LTX-TP rank={dist.get_rank()}] tensors sharded={len(slices)} "
+                rank = dist.get_rank() if dist.is_initialized() else 0
+                print(f"[LTX-TP rank={rank}] tensors sharded={len(slices)} "
                       f"local_weights={size/2**30:.4f} GiB", flush=True)
         assign_state_dict(model, state)
         del state  # Let prepack release the unpacked weights one linear at a time.
@@ -348,15 +307,13 @@ class ConvRotBuilder(SimpleBuilder):
                 if isinstance(mod, Int8ConvRotLinear):
                     mod.pack_npu_(use_nz=use_nz)
             torch.npu.empty_cache()
-        shared_attn = _attach_attention_quant_cache(model) if device.type == "npu" else 0
-        fused_convrot = (
-            device.type == "npu"
-            and os.getenv("LTX_CONVROT_FUSED", "1") == "1"
-            and bool(_get_convrot_quant_op())
-        )
+        # Optional input reuse, with the same A5 torch_npu quantization path.
+        shared_attn = 0
+        if device.type == "npu" and os.getenv("LTX_SHARED_QUANT", "0") == "1":
+            shared_attn = _attach_attention_quant_cache(model)
         print(
             f"[LTX] {type(model).__name__} on {device}, {count} W8A8 linears, {rotated} ConvRot"
-            f" (prepack={prepack}, nz={use_nz}, fused_convrot={fused_convrot}, shared_attn={shared_attn})",
+            f" (prepack={prepack}, nz={use_nz}, shared_attn={shared_attn})",
             flush=True,
         )
         return model.eval()

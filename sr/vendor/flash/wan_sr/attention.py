@@ -1,18 +1,14 @@
-"""FlashVSR v1.1 masks with native Ascend 910B3 BSA or the tiled reference."""
+"""FlashVSR v1.1 masks with native Ascend 950 BSA or the tiled reference."""
 from collections import Counter
 from functools import lru_cache
 import math
 import os
-from pathlib import Path
 import warnings
 
 import torch
 import torch.nn.functional as F
 
 
-# Use the same shared object as MAGI and LTX in the resident worker.
-_ROOT = Path(os.getenv("MAGI2_HOME") or Path(__file__).resolve().parents[4])
-_LIB = _ROOT / "libexec" / "libveda_spark128.so"
 _BLOCK = 128
 _calls = Counter()
 
@@ -22,17 +18,16 @@ def attention_counts():
     return dict(_calls)
 
 
-@lru_cache(maxsize=1)
-def _load_bsa(path):
-    # A co-located MAGI process may have registered the same operator already.
-    # Registering a second copy of the shared library can abort PyTorch.
+@lru_cache(maxsize=8)
+def _load_bsa(device_index):
     try:
-        import torch_npu  # noqa: F401
-        if not hasattr(torch.ops.veda_spark128_ext, "forward"):
-            torch.ops.load_library(str(path))
-        return torch.ops.veda_spark128_ext.forward, None
+        import torch_npu
+        device = torch.npu.get_device_name(device_index)
+        if "950" not in device:
+            return None, f"Expected an Ascend 950, found {device}"
+        return torch_npu.npu_block_sparse_attention, None
     except (OSError, ImportError, AttributeError, RuntimeError) as exc:
-        return None, f"Cannot register Ascend BSA from {path}: {exc}"
+        return None, f"Ascend 950 npu_block_sparse_attention is unavailable: {exc}"
 
 
 @lru_cache(maxsize=16)
@@ -51,7 +46,7 @@ def _backend(q, k):
     elif k.size(0) // _BLOCK > 4096:
         reason = "FlashVSR BSA supports at most 4096 KV blocks, use smaller spatial tiles"
     else:
-        op, reason = _load_bsa(os.getenv("FLASHVSR_BSA_LIB") or _LIB)
+        op, reason = _load_bsa(q.device.index or 0)
         if op is not None:
             return op
     if mode == "bsa":
@@ -63,11 +58,10 @@ def _backend(q, k):
 def _native(op, q, k, v, allowed, scale):
     # FlashVSR already ordered each 2x8x8 window contiguously. Its cached KV
     # sequence can be longer than Q. All KV blocks include 128 valid tokens.
-    sizes = torch.full((k.size(0) // _BLOCK,), _BLOCK, dtype=torch.int32, device=q.device)
     qb, kb, vb = (x.transpose(0, 1).unsqueeze(0).contiguous() for x in (q, k, v))
-    out, _, _ = op(qb, kb, vb, allowed.to(torch.int8).contiguous(), sizes,
-                   [_BLOCK, _BLOCK], None, None, "BNSD", k.size(1),
-                   scale, 0, True, 128, 4)
+    out, _ = op(qb, kb, vb, allowed.to(torch.int8).contiguous(), [_BLOCK, _BLOCK],
+                q_input_layout="BNSD", kv_input_layout="BNSD", num_key_value_heads=k.size(1),
+                scale_value=scale, inner_precise=4, softmax_lse_flag=0)
     return out[0].transpose(0, 1).contiguous()
 
 

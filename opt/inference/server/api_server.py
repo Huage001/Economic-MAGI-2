@@ -1,9 +1,6 @@
-"""MAGI-2 Persistent Multi-Rank API Server for Ascend 910B (4-card SP4/EP4 or 8-card SP8/EP8).
+"""MAGI-2 Persistent Multi-Rank API Server for Ascend 950 (1/2/4/8 ranks).
 
-Architecture (inspired by SGLang-Diffusion & MindIE-SD):
-- Persistent torchrun HCCL worker pool keeps DiT (W8A8+FRACTAL_NZ Dense + Pinned Async ExpertPool),
-  PP4/PP8 resident Qwen3.5-27B (W8A8+NZ + LRU prompt cache), Parallel TurboVAED, and NPU AudioVAE
-  permanently warm across requests (zero cold-start reload overhead).
+- Keep the MXFP4-H32 or W8A8 transformer and optional resident SR models warm between requests.
 - Rank 0 runs an async aiohttp HTTP server with a serialized GPU job queue, broadcasting each job
   descriptor to peer ranks via HCCL broadcast_object.
 - Supports both synchronous and asynchronous (/v1/videos/generations -> /v1/jobs/{id}/video) calls,
@@ -23,7 +20,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -33,6 +30,7 @@ from aiohttp import web
 
 from inference.common.magi2_config import load_config
 from inference.infra import parallel
+from inference.infra.checkpoint import canonical_quant
 from inference.pipeline.pipeline import (
     ASPECT_RATIOS,
     FRAME_RATES,
@@ -40,7 +38,6 @@ from inference.pipeline.pipeline import (
     Magi2Pipeline,
     Request,
     latent_lengths,
-    tail_frames,
 )
 from inference.pipeline.sr_bundle import LTX_MAX_STEPS, ltx_schedule, resolve_size, sr_fraction
 from inference.utils import print_rank_0
@@ -169,64 +166,11 @@ def _prepare_large_request(pipeline, req):
     width, height = resolve_size(req.resolution, req.aspect_ratio)
     stride = pipeline.ec.vae_stride[0]
     latent_t, _ = latent_lengths(req.seconds, req.fps, stride)
-    frames = 1 + stride * (latent_t - 1) + tail_frames(req.fps)
     scale = width * height * latent_t / (1280 * 720 * 32)
     sr = getattr(pipeline, "resident_sr", None)
-    if getattr(sr, "int4", None) is not None:
-        # Make a single residency decision to avoid restoring and immediately parking the same experts.
-        sr.before_generate(max(sr.min_generate, 12.5 * scale))
-        return
-    if scale < 0.75:
-        return
-    from inference.model.expert_pool import ExpertPool
-
-    device = pipeline.device
-    model = pipeline.model
-    if device.type != "npu" or not isinstance(model._expert_pool, ExpertPool):
-        return
-
-    def min_free():
-        torch.npu.synchronize(device)
-        torch.npu.empty_cache()
-        free = torch.npu.mem_get_info(device)[0] / 2**30
-        value = torch.tensor([free], dtype=torch.float32, device=device)
-        if parallel.world_size() > 1:
-            dist.all_reduce(value, op=dist.ReduceOp.MIN)
-        return value.item()
-
-    # Use real device free space. Runtime workspaces are not all visible to the
-    # PyTorch allocator and cannot be subtracted as if they were cached blocks.
-    free = min_free()
-    # A 115k-token forward can use over 11 GiB on an individual rank,
-    # particularly after switching between different input geometries.
-    # Keep extra room for the runtime and incremental activation growth.
-    floor = float(os.getenv("MAGI2_LARGE_MIN_FREE_GIB", "15.5")) + 10.5 * max(0.0, scale-1)
-    print_rank_0(f"[magi2-api] large request min free HBM {free:.2f} GiB")
-    if free >= floor:
-        return
-    sr = getattr(pipeline, "resident_sr", None)
     if sr is not None:
-        # Relinquish only the resident copies needed for activations. No
-        # re-creation of the model or host transfer pool between requests.
-        pool = model._expert_pool
-        sr.lend_experts(floor)
-        n = pool.demote_parked(model, sr.parked)
-        sr.parked.clear()
-        free = min_free()
-        print_rank_0(f"[magi2-api] retained DMA pool, switched {n} heads to streaming, "
-                     f"min free HBM {free:.2f} GiB, target {floor:.2f} GiB")
-        if free + 1e-3 < floor:
-            raise RuntimeError(f"Insufficient HBM before forward ({free:.2f} GiB available, {floor:.2f} GiB requested)")
-        return
-    model._expert_pool.close()
-    model._expert_pool = None
-    gc.collect()
-    torch.npu.empty_cache()
-    model._expert_pool = ExpertPool.for_model(model, device)
-    free = min_free()
-    print_rank_0(f"[magi2-api] recalculated expert residency, min free HBM {free:.2f} GiB")
-    if free < floor:
-        raise RuntimeError(f"Insufficient free HBM for large request ({free:.2f} GiB after re-budgeting)")
+        tok_scale = scale * (4.0 / max(1, parallel.world_size()))
+        sr.before_generate(max(sr.min_generate, 10.5 + 8.5 * tok_scale))
 
 
 def _execute_task(pipeline: Magi2Pipeline, task: dict[str, Any]) -> dict[str, Any]:
@@ -257,17 +201,13 @@ def _execute_task(pipeline: Magi2Pipeline, task: dict[str, Any]) -> dict[str, An
     )
     overrides = _build_env_overrides(p)
     with _temp_env(overrides):
-        sr = getattr(pipeline, "resident_sr", None)
-        if sr is not None and getattr(sr, "int4", None) is None:
-            sr.before_generate()
         _prepare_large_request(pipeline, req)
         pipeline.run(req, out_path)
         pool = getattr(pipeline.model, "_expert_pool", None)
-        if hasattr(pool, "wait_stats"):
+        if pool:
             waits = pool.wait_stats()
             if waits and parallel.is_main():
                 pipeline.last_timings["moe_transfer_wait"] = waits
-                print(f"[magi2-api] H2D wait {waits}", flush=True)
     if parallel.is_main() and p.get("enable_sr"):
         video = Path(out_path)
         for artifact in (video, video.with_suffix(".wan.safetensors")):
@@ -491,13 +431,7 @@ async def _resident_socket(dispatcher: MasterDispatcher):
 def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec: float) -> web.Application:
     app = web.Application(client_max_size=16 * 1024 * 1024)
 
-    quant = ("int4" if (hasattr(pipeline.model, "_rr_resident_heads")
-                        or getattr(pipeline.model, "_is_rust_rr", False)
-                        or getattr(pipeline.model, "_is_rr_fp16_nz", False)
-                        or getattr(pipeline.model._expert_pool, "is_rr_pool", False)
-                        or getattr(pipeline.model._expert_pool, "is_rust_rr_engine", False)) else
-             "w4a8" if hasattr(pipeline.model._expert_pool, "hbm_count") else
-             "w8a8" if os.getenv("MAGI2_W8A8", "1") == "1" else "bf16")
+    quant = canonical_quant(getattr(pipeline, "quant", "mxfp4"))
 
     def sr_backends():
         sr = getattr(pipeline, "resident_sr", None)
@@ -513,46 +447,38 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         alloc = torch.npu.memory_allocated(pipeline.device) / 2**30
         free, total = torch.npu.mem_get_info(pipeline.device)
         layer_info = getattr(pipeline.model, "_loaded_layer_info", {"total_layers": 40, "real_layers": 40, "partial": False})
-        pool = getattr(pipeline.model, "_expert_pool", None)
-        if pool is None or (pool is False and not hasattr(pipeline.model, "_rr_resident_heads")):
-            pool_info = None
-        elif pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
-            count = pipeline.model._rr_resident_heads
-            total_heads = sum(len(m.rr_heads) for m in pipeline.model.modules() if hasattr(m, "rr_heads"))
-            pool_info = dict(type="RedRomanW4A16", resident_heads=count,
-                             streamed_heads=total_heads-count, total_local_heads=total_heads)
-        elif getattr(pool, "is_rr_pool", False) or getattr(pool, "is_rust_rr_engine", False):
-            pool_info = {
-                "type": type(pool).__name__,
-                "numa_node": getattr(pool, "numa_node", -1),
-                "hbm_resident_heads": pool.hbm_count,
-                "host_overflow_heads": pool.host_count,
-                "total_local_heads": pool.total_heads,
-                "unique_hbm_gib": round(getattr(pool, "unique_hbm_gib", 0.0), 2),
-                "max_chunk_m": getattr(pool, "max_chunk_m", 0),
-                "unpack_slots": len(getattr(pool, "slots", ())),
-            }
-        elif hasattr(pool, "hbm_count"):
-            pool_info = {
-                "type": "W4A8MoEPool",
-                "hbm_resident_heads": pool.hbm_count,
-                "host_overflow_heads": pool.host_count,
-                "total_local_heads": len(pool.items),
-                "unique_hbm_gib": round(getattr(pool, "unique_hbm_gib", 0.0), 2),
-                "unpack_slots": len(pool.slots),
-            }
+        rust_mx = getattr(pipeline.model, "_rust_mxfp4_pool", None)
+        if quant == "w8a8":
+            pool = getattr(pipeline.model, "_expert_pool", None)
+            if pool:
+                resident, streamed = len(pool.resident), len(pool.items)
+            else:
+                resident = 0
+                streamed = sum(getattr(m, "local_heads", 0) for m in pipeline.model.modules())
+            pool_info = dict(
+                type="ExpertPool", resident_heads=resident, streamed_heads=streamed,
+                total_local_heads=resident + streamed, slots=len(pool.slots) if pool else 0,
+            )
+        elif rust_mx is not None:
+            pool_info = {"type": "RustMXFP4Pool", **rust_mx.residency_stats()}
         else:
+            heads = [bank[0].device.type for m in pipeline.model.modules() for bank in getattr(m, "_mx_gu", ())]
             pool_info = {
-                "type": "ExpertPool",
-                "resident_heads": len(pool.resident),
-                "streamed_heads": len(pool.items),
-                "slots": len(pool.slots),
+                "type": "PythonMXFP4",
+                "resident_heads": heads.count("npu"),
+                "streamed_heads": heads.count("cpu"),
+                "total_local_heads": len(heads),
             }
         return web.json_response(
             {
                 "status": "restart_required" if dispatcher.needs_restart else "ok",
                 "chain_version": 1,
                 "quant": quant,
+                "sparse_backend": (
+                    "950_16bit (4 Spark R=0 + 12 BSA)"
+                    if os.getenv("MAGI2_SPARSE_950_16BIT", "1") == "1"
+                    else "vedafast_magi2"
+                ),
                 "sr_start": True,
                 "sr_backends": sr_backends(),
                 "ltx_controls": ltx_controls(),
@@ -651,8 +577,13 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         if enable_sr and not -(2**63) <= seed < 2**64:
             return web.json_response({"error": "Invalid Wan seed"}, status=400)
 
-        if "quant" in body and body["quant"] != quant:
-            return web.json_response({"error": f"Running model is {quant}. Select MAGI2_QUANT at startup."}, status=409)
+        if "quant" in body:
+            try:
+                requested = canonical_quant(body["quant"])
+            except ValueError:
+                requested = None
+            if requested != quant:
+                return web.json_response({"error": f"Running model is {quant}. Select MAGI2_QUANT at startup."}, status=409)
         params = {
             "prompt": prompt,
             "resolution": resolution,
@@ -741,8 +672,8 @@ def main():
 
     device = parallel.init_distributed()
     resident = os.getenv("MAGI2_RESIDENT_SR") == "1"
-    if resident and parallel.world_size() != 8:
-        raise RuntimeError("MAGI2_RESIDENT_SR=1 requires eight ranks")
+    if resident and parallel.world_size() not in (1, 2, 4, 8):
+        raise RuntimeError("MAGI2_RESIDENT_SR=1 requires 1, 2, 4, or 8 ranks")
     t0 = time.perf_counter()
     config = load_config(args.config)
     pipeline = Magi2Pipeline(config, device)
@@ -750,15 +681,8 @@ def main():
         from integrated_sr import IntegratedSR
 
         pipeline.resident_sr = IntegratedSR(pipeline)
-    # Initialize ExpertPool eagerly at startup so first API request pays zero residency staging latency!
-    from inference.model.expert_pool import ExpertPool
-    from inference.model.w4a8_convrot import W4A8MoEPool
-
-    if pipeline.model._expert_pool is None:
-        pipeline.model._expert_pool = (
-            W4A8MoEPool.for_model(pipeline.model, device)
-            or ExpertPool.for_model(pipeline.model, device)
-        )
+    # Let SR reserve its persistent buffers before setting the W8A8 expert budget.
+    pipeline.model.init_expert_pool(device)
     parallel.barrier()
     load_sec = time.perf_counter() - t0
     print_rank_0(f"[magi2-api] READY on {parallel.world_size()} NPUs ({os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}) in {load_sec:.1f}s -> http://{args.host}:{args.port}")
@@ -791,6 +715,9 @@ def main():
     finally:
         if resident and hasattr(pipeline.resident_sr, "close"):
             pipeline.resident_sr.close()
+        rust_mx = getattr(pipeline.model, "_rust_mxfp4_pool", None)
+        if rust_mx is not None:
+            rust_mx.close()
         pool = getattr(pipeline.model, "_expert_pool", None)
         if pool:
             pool.close()

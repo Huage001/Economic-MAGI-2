@@ -1,4 +1,4 @@
-"""MAGI-2 mHC normalization on Ascend. Resolve libraries once per process."""
+"""MAGI-2 mHC Sinkhorn normalization on Ascend. Resolve libraries once per process."""
 
 import os
 from functools import lru_cache
@@ -7,9 +7,12 @@ from pathlib import Path
 import torch
 
 
-def library():
+def library(chip: str = ""):
+    env_lib = os.environ.get("MAGI2_MHC_LIB")
+    if env_lib:
+        return Path(env_lib)
     root = Path(os.environ.get("MAGI2_HOME", Path(__file__).resolve().parents[3]))
-    return Path(os.environ.get("MAGI2_MHC_LIB", root / "libexec" / "libmagi2_mhc_910b3.so"))
+    return root / "libexec" / "libmagi2_mhc_950dt.so"
 
 
 @lru_cache(maxsize=8)
@@ -17,14 +20,16 @@ def resolve(device, requested):
     import torch_npu
 
     chip = torch.npu.get_device_name(device)
+    lib_path = library(chip)
     official = callable(getattr(torch_npu, "npu_mhc_sinkhorn", None)) and "950" in chip
-    local = "910B3" in chip and library().is_file()
+    local = "950" in chip and lib_path.is_file()
     if requested == "auto":
-        requested = "official" if official else ("ascendc" if local else "graph")
+        # Custom AscendC Sinkhorn finishes on row-norm directly (3-5x faster than official 950DT + extra row-norm).
+        requested = "ascendc" if local else ("official" if official else "graph")
     if requested == "ascendc":
         if not local:
-            raise RuntimeError(f"Need a 910B3 and a matching {library()}. Run bash opt/native/mhc/build.sh")
-        torch.ops.load_library(str(library()))
+            raise RuntimeError(f"Need a matching {lib_path}. Run bash opt/native/mhc/build.sh")
+        torch.ops.load_library(str(lib_path))
     elif requested == "official":
         if not official:
             raise RuntimeError(f"torch_npu.npu_mhc_sinkhorn unavailable for {chip} on this torch_npu")
@@ -40,7 +45,7 @@ def selected(device):
 
 def apply(backend, res, iters, eps):
     if backend == "ascendc":
-        if res.stride() not in ((24,4,1),(16,4,1)):
+        if res.stride() not in ((24, 4, 1), (16, 4, 1)):
             res = res.clone(memory_format=torch.contiguous_format)
         return torch.ops.magi2_ascend.npu_mhc_sinkhorn(res, eps, iters)
     if backend == "official":

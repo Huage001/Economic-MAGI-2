@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Single-process-group generation. Choose the model before allocating NPUs.
 set -eo pipefail
 cd "$(dirname "$0")"
 if [[ "${1:-}" == --quant ]]; then
-    case "${2:-}" in
-        int4|w8a8) export MAGI2_QUANT="$2"; shift 2 ;;
-        *) echo "Usage: bash run.sh --quant {int4|w8a8} [--check|--plan|--prompt ...]" >&2; exit 64 ;;
-    esac
+    [[ -n "${2:-}" ]] || { echo 'Expected --quant mxfp4|int8|w8a8.' >&2; exit 64; }
+    export MAGI2_QUANT="$2"
+    shift 2
 fi
 exec bash opt/run_fast.sh "$@"

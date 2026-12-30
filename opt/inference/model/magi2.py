@@ -34,15 +34,14 @@ from inference.common.magi2_config import ModelConfig, MoEConfig
 from inference.infra import parallel
 from inference.model.hybrid_attention import AttentionPlan, sparse_attention
 from inference.model.teacache import TeaCache
-from inference.model.w8a8_dense import dense_forward
-from inference.model.w8a8_moe import Weight, stage_head, w8a8_ffn, w8a8_ffn_quantized
-from inference.model.w4a8_convrot import W4A8MoEPool, rotate_convrot256, unpack_to_int8_kn, w4a8_dense_forward
-from inference.model.moe_route import dispatch, dispatch_quant, combine, group_slices
-
-_DEFAULT_FLASH_ATTN = flash_attn_func
+from inference.model.w8a8_dense import dense_forward, dense_forward_q, quantize_rows
+from inference.model.mxfp4_moe import mxfp4_run_chunk
+from inference.model.moe_route import dispatch, dispatch_quant, combine
+from inference.model.w8a8_moe import stage_head, w8a8_ffn, w8a8_ffn_quantized
 from inference.model.expert_pool import ExpertPool
 from inference.model import ascend_fusions as af
 
+_DEFAULT_FLASH_ATTN = flash_attn_func
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
 
@@ -67,6 +66,7 @@ class ForwardContext:
         # Small integer metadata. Avoid device-side stable sort and dynamic bincount.
         tags = modality.cpu().long()
         perm = torch.argsort(tags, stable=True)
+        self.is_identity = bool(torch.equal(perm, torch.arange(len(tags), dtype=perm.dtype)))
         self.perm = perm.to(modality.device)
         self.inv_perm = torch.argsort(perm).to(modality.device)
         self.sizes = torch.bincount(tags, minlength=NUM_MODALITY).tolist()
@@ -100,8 +100,6 @@ class GroupedLinear(nn.Module):
         self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
 
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
-        if hasattr(self, "w4a8_weight"):
-            return w4a8_dense_forward(self, x, sizes)
         if hasattr(self, "output_scale"):
             return dense_forward(self, x, sizes)
         if self.num_modality == 1:
@@ -183,16 +181,55 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
+    def _q_norm_rope(self, q_flat: torch.Tensor, rope, ctx: ForwardContext) -> torch.Tensor:
+        rows, H, D = q_flat.shape[0], self.num_heads_q, self.head_dim
+        q3 = q_flat.reshape(rows, H, D)
+        if ctx.is_identity and q3.device.type == "npu" and rows > 16384:
+            # Chunk FP32 Q-Norm + RoPE into <=16384-row tiles: bit-exact FP32, avoids 8x npu_rms_norm tiling cliff and saves 1.4 GiB peak HBM at 720p.
+            q_out = torch.empty((rows, H, D), device=q3.device, dtype=q3.dtype)
+            chunk = 16384
+            # Precompute modality slice lengths per chunk
+            cum = [0]
+            for sz in ctx.sizes:
+                cum.append(cum[-1] + sz)
+            for s0 in range(0, rows, chunk):
+                s1 = min(rows, s0 + chunk)
+                sub_sizes = [max(0, min(s1, cum[i + 1]) - max(s0, cum[i])) for i in range(len(ctx.sizes))]
+                qn = self.q_norm(q3[s0:s1], sub_sizes)
+                q_out[s0:s1] = apply_rope(qn, af.slice_rope(rope, s0, s1))
+            return q_out
+        qn = self.q_norm(q3, ctx.sizes)
+        if not ctx.is_identity:
+            qn = qn[ctx.inv_perm]
+        return apply_rope(qn, rope)
+
+    def _gate_proj(self, x: torch.Tensor, sizes: list[int]) -> torch.Tensor:
+        if x.device.type == "npu" and x.dtype == torch.bfloat16 and os.getenv("MAGI2_FAST_ATTN_GATE", "1") == "1":
+            w_bf = getattr(self, "_linear_g_bf16", None)
+            if w_bf is None or w_bf.device != x.device:
+                w_bf = self.linear_g.weight.to(torch.bfloat16).contiguous()
+                self._linear_g_bf16 = w_bf
+            if self.linear_g.num_modality == 1:
+                return F.linear(x, w_bf).float()
+            weight = w_bf.view(self.linear_g.num_modality, self.linear_g.out_features, self.linear_g.in_features)
+            out = x.new_empty(x.shape[0], self.linear_g.out_features)
+            for i, (rows, out_rows) in enumerate(zip(x.split(sizes), out.split(sizes))):
+                if rows.shape[0]:
+                    torch.mm(rows, weight[i].t(), out=out_rows)
+            return out.float()
+        return self.linear_g(x.float(), sizes)
+
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         rows, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
         q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
         # LightX2V's Ascend path normalizes FP32 Q/K before the half rotation.
         # Undo modality grouping first so rotation tables always follow sequence order.
+        kn = self.k_norm(k.reshape(rows, G, D), ctx.sizes)
+        k = apply_rope(kn if ctx.is_identity else kn[ctx.inv_perm], rope)
+        v = v.reshape(rows, G, D) if ctx.is_identity else v.reshape(rows, G, D)[ctx.inv_perm]
         if parallel.attention_sp(ctx.stage) == "kv":
             # Launch KV All-Gather early and hide it behind Q-Norm, Q-RoPE, and output-gate projection.
-            k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
-            v = v.reshape(rows, G, D)[ctx.inv_perm]
             use_async = (
                 k.device.type == "npu"
                 and parallel.overlap_enabled()
@@ -200,22 +237,25 @@ class Attention(nn.Module):
             )
             if use_async:
                 finish_kv = parallel.gather_kv_async(k, v)
-                g = self.linear_g(x.float(), ctx.sizes)
-                q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
+                g = self._gate_proj(x, ctx.sizes)
+                q = self._q_norm_rope(q, rope, ctx)
                 k, v = finish_kv()
             else:
-                g = self.linear_g(x.float(), ctx.sizes)
-                q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
+                g = self._gate_proj(x, ctx.sizes)
+                q = self._q_norm_rope(q, rope, ctx)
                 k, v = parallel.gather_kv(k, v)
             out = attention_with_sinks(q, k, v, self.sinks, ctx.valid, q_start=parallel.rank() * rows)
         else:
-            g = self.linear_g(x.float(), ctx.sizes)
-            q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
-            k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
-            v = v.reshape(rows, G, D)[ctx.inv_perm]
-            if parallel.overlap_enabled():
+            q = self._q_norm_rope(q, rope, ctx)
+            if parallel.overlap_enabled() and parallel.world_size() > 1 and q.device.type == "npu":
+                finish_qkv = parallel.qkv_to_head_async(q, k, v)
+                g = self._gate_proj(x, ctx.sizes)
+                q, k, v = finish_qkv()
+            elif parallel.overlap_enabled():
+                g = self._gate_proj(x, ctx.sizes)
                 q, k, v = parallel.qkv_to_head(q, k, v)
             else:
+                g = self._gate_proj(x, ctx.sizes)
                 q, k, v = parallel.seq_to_head(q), parallel.seq_to_head(k), parallel.seq_to_head(v)
             sinks = self.sinks.chunk(parallel.world_size(), dim=-1)[parallel.rank()]
             if ctx.stage == "full":
@@ -225,7 +265,11 @@ class Attention(nn.Module):
             out = parallel.head_to_seq(out)
 
         gate = torch.sigmoid(g).view(rows, H)
-        out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
+        out_p = out if ctx.is_identity else out[ctx.perm]
+        if out_p.device.type == "npu" and out_p.dtype == torch.bfloat16 and os.getenv("MAGI2_FAST_ATTN_GATE", "1") == "1":
+            out = (out_p * gate.to(torch.bfloat16)[..., None]).flatten(1)
+        else:
+            out = (out_p.float() * gate.float()[..., None]).flatten(1).bfloat16()
         return self.linear_proj(out, ctx.sizes)
 
 
@@ -275,135 +319,102 @@ class MultiHeadMoE(nn.Module):
         self.W_down = nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
         self._chunk_env = os.getenv("MAGI2_MOE_CHUNK", "auto").strip().lower()
         self.chunk = 0 if self._chunk_env == "auto" else max(1, int(self._chunk_env))
-        self.grouped = os.getenv("MAGI2_ASCEND_GMM", "1") == "1"
 
-    def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _route(self, x: torch.Tensor, x_h: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """x [S, lH, d] -> per local head the top-k (probs, expert ids), each [lH, S, top_k]."""
         lH, E = self.local_heads, self.num_experts
         rows = slice(self.head_start * E, (self.head_start + lH) * E)
-        gate = self.router.weight[rows].view(lH, E, self.d_head).float()
-        scores = torch.sigmoid(torch.bmm(x.transpose(0, 1).float(), gate.transpose(1, 2)))
+        gate_t = getattr(self, "_router_gate_t", None)
+        if gate_t is None or gate_t.device != x.device:
+            gate_t = self.router.weight[rows].view(lH, E, self.d_head).float().transpose(1, 2).contiguous()
+            self._router_gate_t = gate_t
+        if x.device.type == "npu" and x.dtype == torch.bfloat16 and os.getenv("MAGI2_FAST_ROUTE", "1") == "1":
+            gate_bf = getattr(self, "_router_gate_bf16_t", None)
+            if gate_bf is None or gate_bf.device != x.device:
+                gate_bf = gate_t.to(torch.bfloat16).contiguous()
+                self._router_gate_bf16_t = gate_bf
+            xb = x_h if x_h is not None else x.transpose(0, 1).contiguous()
+            scores = torch.sigmoid(torch.bmm(xb, gate_bf).float())
+        else:
+            # Make [lH, S, d] contiguous in BF16 BEFORE casting to FP32 (6.3x faster, bit-exact FP32!).
+            xf = (x_h if x_h is not None else x.transpose(0, 1).contiguous()).float()
+            scores = torch.sigmoid(torch.bmm(xf, gate_t))
         biased = scores + self.router.expert_bias[rows].view(lH, 1, E)
         ids = biased.topk(self.top_k, dim=-1).indices
         probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12) * self.route_scale
         return probs, ids
 
-    def _grouped_ffn(self, inputs, counts, gate_up, down):
-        if self.grouped and inputs.device.type == "npu":
-            import torch_npu
-
-            limit = max(1, int(os.getenv("MAGI2_GMM_MAX_GROUPS", "256")))
-            if counts.numel() > limit:
-                outputs = torch.empty_like(inputs)
-                for group, rows in group_slices(counts, inputs.size(0), limit=limit):
-                    outputs[rows] = self._grouped_ffn(inputs[rows], counts[group], gate_up[group], down[group])
-                return outputs
-
-            # One contiguous set of rows per expert. Zero-sized groups keep their slot.
-            ends = counts.cumsum(0).to(inputs.device)
-
-            def gmm(rows, weight):
-                return torch_npu.npu_grouped_matmul(
-                    [rows], [weight.transpose(1, 2)], group_list=ends, split_item=3, group_type=0
-                )[0]
-
-            hidden = af.swiglu7_bf16(gmm(inputs, gate_up))
-            return gmm(hidden, down)
-
-        # Portable fallback, also useful for checking the fused path.
-        outputs = torch.empty_like(inputs)
-        start = 0
-        for e, n in enumerate(counts.tolist()):
-            if n:
-                rows = inputs[start : start + n]
-                hidden = swiglu7(F.linear(rows, gate_up[e])).to(inputs.dtype)
-                outputs[start : start + n] = F.linear(hidden, down[e])
-                start += n
-        return outputs
-
-    def _run_head(self, x, probs, ids, h, pool=None):
-        # One head at a time (1.5 GiB BF16 / 0.75 GiB W8A8 / 0.424 GiB packed W4A8).
-        span = slice(h * self.num_experts, (h + 1) * self.num_experts)
-        is_w4a8 = getattr(self, "_is_w4a8", False)
-        quantized = is_w4a8 or (hasattr(self, "W_gate_up") and self.W_gate_up.dtype == torch.int8)
-        if is_w4a8:
-            if pool is not None:
-                gate_up, down = pool.take(self, h)
-            else:
-                gu_all, dn_all = self.W_gate_up_w4a8, self.W_down_w4a8
-                gate_up = Weight(
-                    unpack_to_int8_kn(
-                        gu_all.q[span].to(x.device), gu_all.s_rel[span].to(x.device),
-                        gu_all.codebook.to(x.device), gu_all.pair_lut.to(x.device),
-                    ),
-                    gu_all.s_channel[span].to(x.device),
-                )
-                down = Weight(
-                    unpack_to_int8_kn(
-                        dn_all.q[span].to(x.device), dn_all.s_rel[span].to(x.device),
-                        dn_all.codebook.to(x.device), dn_all.pair_lut.to(x.device),
-                    ),
-                    dn_all.s_channel[span].to(x.device),
-                )
-        elif quantized:
-            gate_up, down = stage_head(self, span, x.device) if pool is None else pool.take(self, h)
-        else:
-            gate_up = self.W_gate_up[span].to(x.device)
-            down = self.W_down[span].to(x.device)
+    def _run_head(self, x, probs, ids, h):
+        # A parked head stays on the host. Stage it once for all token chunks.
+        bank = (*self._mx_gu[h], *self._mx_dn[h])
+        if bank[0].device != x.device:
+            bank = tuple(t.to(x.device, non_blocking=True) if t is not None else None for t in bank)
+        gu_qw, gu_sw, gu_inv, dn_qw, dn_sw, _ = bank
         out = torch.empty_like(x)
-        fused_quant = (
-            quantized
-            and x.device.type == "npu"
+        n_tok = x.shape[0]
+        step_chunk = self.chunk or n_tok
+        if not self.chunk and n_tok > 60000:
+            n_chunks = math.ceil(n_tok / 40960)
+            step_chunk = math.ceil(n_tok / n_chunks)
+        for start in range(0, n_tok, max(1, step_chunk)):
+            part = slice(start, start + step_chunk)
+            out[part] = mxfp4_run_chunk(
+                x[part], probs[part], ids[part], self.num_experts,
+                gu_qw, gu_sw, gu_inv, dn_qw, dn_sw,
+            )
+        return out
+
+    def _run_w8a8_head(self, x, probs, ids, h, pool):
+        span = slice(h * self.num_experts, (h + 1) * self.num_experts)
+        gate_up, down = pool.take(self, h) if pool else stage_head(self, span, x.device)
+        out = torch.empty_like(x)
+        fused = (
+            x.device.type == "npu"
             and os.getenv("MAGI2_MOE_FUSED_QUANT", "1") == "1"
             and os.getenv("MAGI2_MOE_ROUTE", "auto") in ("auto", "init")
         )
-        pre_down = rotate_convrot256 if is_w4a8 else None
-        if self.chunk > 0:
-            step_chunk = self.chunk
-        else:
-            n_tok = x.shape[0]
-            n_chunks = max(1, (n_tok + 24575) // 24576)
-            step_chunk = (n_tok + n_chunks - 1) // n_chunks
-        for start in range(0, x.shape[0], max(1, step_chunk)):
-            part = slice(start, start + step_chunk)
-            x_part = rotate_convrot256(x[part]) if is_w4a8 else x[part]
-            if fused_quant:
-                q_inputs, sx_inputs, counts, inverse = dispatch_quant(x_part, ids[part], self.num_experts)
-                results = w8a8_ffn_quantized(
-                    q_inputs,
-                    sx_inputs,
-                    counts,
-                    gate_up,
-                    down,
-                    af.swiglu7_bf16,
-                    grouped=self.grouped,
-                    out_dtype=x.dtype,
-                    pre_down_transform=pre_down,
+        grouped = os.getenv("MAGI2_ASCEND_GMM", "1") == "1"
+        n_tok = x.shape[0]
+        chunk = self.chunk or n_tok
+        if not self.chunk and n_tok > 60000:
+            chunk = math.ceil(n_tok / math.ceil(n_tok / 40960))
+        for start in range(0, n_tok, max(1, chunk)):
+            part = slice(start, start + chunk)
+            if fused:
+                q, scales, counts, inverse = dispatch_quant(x[part], ids[part], self.num_experts)
+                routed = w8a8_ffn_quantized(
+                    q, scales, counts, gate_up, down, af.swiglu7_bf16, grouped=grouped, out_dtype=x.dtype,
                 )
             else:
-                inputs, counts, inverse = dispatch(x_part, ids[part], self.num_experts)
-                if quantized:
-                    results = w8a8_ffn(
-                        inputs, counts, gate_up, down, af.swiglu7_bf16,
-                        grouped=self.grouped, pre_down_transform=pre_down,
-                    )
-                else:
-                    results = self._grouped_ffn(inputs, counts, gate_up, down)
-            out[part] = combine(results, probs[part], inverse)
-        if pool is not None and quantized:
+                inputs, counts, inverse = dispatch(x[part], ids[part], self.num_experts)
+                routed = w8a8_ffn(inputs, counts, gate_up, down, af.swiglu7_bf16, grouped=grouped)
+            out[part] = combine(routed, probs[part], inverse)
+        if pool:
             pool.release(self, h)
         return out
 
-    def _experts(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor, pool=None) -> torch.Tensor:
-        if x.device.type == "npu" and os.getenv("MAGI2_MOE_ROUTE", "auto") == "cpu":
-            ids = ids.cpu().long()
-        heads = []
-        for h in range(self.local_heads):
-            if self.head_start + h >= self.num_heads:
-                heads.append(torch.zeros_like(x[:, h]))
-            else:
-                heads.append(self._run_head(x[:, h].contiguous(), probs[h], ids[h], h, pool))
-        return torch.stack(heads, dim=1)
+    def _experts(self, heads: torch.Tensor, pool=None) -> torch.Tensor:
+        rust_pool = getattr(self, "_rust_mxfp4_pool", None)
+        if rust_pool is not None:
+            heads_h = heads.transpose(0, 1).contiguous()
+            probs, ids = self._route(heads, x_h=heads_h)
+            return rust_pool.exec_layer_h(self._layer_idx, heads_h, probs, ids)
+        probs, ids = self._route(heads)
+        if not getattr(self, "_is_mxfp4", False):
+            # Keep streamed heads in prefetch queue order while resident heads compute first.
+            order = list(range(self.local_heads))
+            if pool:
+                order.sort(key=lambda h: not pool.is_resident(self, h))
+            if heads.device.type == "npu" and os.getenv("MAGI2_MOE_ROUTE") == "cpu":
+                ids = ids.cpu().long()
+            result = [None] * self.local_heads
+            for h in order:
+                result[h] = self._run_w8a8_head(heads[:, h].contiguous(), probs[h], ids[h], h, pool)
+            return torch.stack(result, dim=1)
+        return torch.stack([
+            self._run_head(heads[:, h].contiguous(), probs[h], ids[h], h)
+            for h in range(self.local_heads)
+        ], dim=1)
 
     def _split_heads(self, x):
         s = x.shape[0]
@@ -414,7 +425,7 @@ class MultiHeadMoE(nn.Module):
 
     def forward(self, x: torch.Tensor, pool=None) -> torch.Tensor:
         heads = parallel.seq_to_head(self._split_heads(x))
-        out = self._experts(heads, *self._route(heads), pool=pool)
+        out = self._experts(heads, pool)
         return parallel.head_to_seq(out)[:, : self.num_heads].reshape(x.size(0), -1)
 
 
@@ -439,41 +450,35 @@ class MoELayer(nn.Module):
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
         moe, pool = self.moe_mlp, getattr(ctx, "expert_pool", None)
-        # The INT4 expert path keeps the dense projections in W8A8. All three
-        # projections consume the same normalized rows, including during EP overlap.
-        use_shared_q = (
-            os.environ.get("MAGI2_QUANT") == "int4"
-            and x.shape[0] > 0
-            and hasattr(self.split_linear, "output_scale")
+        # Share one bit-exact dynamic INT8 quantization of x across split, shared_gate_up, and modality_gate_up.
+        shared_q = (
+            hasattr(self.split_linear, "output_scale")
             and hasattr(self.shared_gate_up_proj, "output_scale")
             and hasattr(self.modality_gate_up_proj, "output_scale")
         )
-        if use_shared_q:
-            from .w8a8_dense import dense_forward_quantized
-            from .w8a8_moe import quantize_rows
-
+        if shared_q:
             qx, sx = quantize_rows(x)
-
-        def project(layer, sizes=None):
-            if use_shared_q:
-                return dense_forward_quantized(layer, qx, sx, sizes, out_dtype=x.dtype)
-            return layer(x) if sizes is None else layer(x, sizes)
-
-        split = project(self.split_linear)
+            split = dense_forward_q(self.split_linear, qx, sx, None, out_dtype=x.dtype)
+        else:
+            split = self.split_linear(x)
         if parallel.overlap_enabled() and parallel.world_size() > 1:
             # Overlap the two EP exchanges with independent shared FFNs.
             receive_heads = parallel.seq_to_head_async(moe._split_heads(split))
-            shared = self.shared_down_proj(af.swiglu7_bf16(project(self.shared_gate_up_proj)))
+            sh_gu = dense_forward_q(self.shared_gate_up_proj, qx, sx, None, out_dtype=x.dtype) if shared_q else self.shared_gate_up_proj(x)
+            shared = self.shared_down_proj(af.swiglu7_bf16(sh_gu))
             heads = receive_heads()
-            routed = moe._experts(heads, *moe._route(heads), pool=pool)
+            routed = moe._experts(heads, pool)
             receive_rows = parallel.head_to_seq_async(routed)
-            specific = af.swiglu7_bf16(project(self.modality_gate_up_proj, ctx.sizes))
+            sp_gu = dense_forward_q(self.modality_gate_up_proj, qx, sx, ctx.sizes, out_dtype=x.dtype) if shared_q else self.modality_gate_up_proj(x, ctx.sizes)
+            specific = af.swiglu7_bf16(sp_gu)
             specific = self.modality_down_proj(specific, ctx.sizes)
             routed = self.merge_linear(receive_rows()[:, :moe.num_heads].reshape(x.size(0), -1))
         else:
             routed = self.merge_linear(moe(split, pool=pool))
-            shared = self.shared_down_proj(af.swiglu7_bf16(project(self.shared_gate_up_proj)))
-            specific = af.swiglu7_bf16(project(self.modality_gate_up_proj, ctx.sizes))
+            sh_gu = dense_forward_q(self.shared_gate_up_proj, qx, sx, None, out_dtype=x.dtype) if shared_q else self.shared_gate_up_proj(x)
+            shared = self.shared_down_proj(af.swiglu7_bf16(sh_gu))
+            sp_gu = dense_forward_q(self.modality_gate_up_proj, qx, sx, ctx.sizes, out_dtype=x.dtype) if shared_q else self.modality_gate_up_proj(x, ctx.sizes)
+            specific = af.swiglu7_bf16(sp_gu)
             specific = self.modality_down_proj(specific, ctx.sizes)
         return routed + (shared + specific)
 
@@ -499,12 +504,18 @@ class HyperConnection(nn.Module):
 
     def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Streams s [T, n, c] -> (h_post [T, n], h_res [T, n, n], branch input [T, c]), all in s's dtype."""
+        if af.has_npu_mhc_pre(s):
+            mixed, h_post, h_res_raw = af.mhc_pre_fused(s, self.proj, self.bias, ctx.sizes)
+            m = af.sinkhorn(h_res_raw, self.SINKHORN_ITERS, self.EPS)
+            if af.has_npu_mhc_post(s) or af._has_mhc_mix_post_ascendc():
+                return h_post, m, mixed
+            return h_post.to(s.dtype), m.to(s.dtype), mixed
         n = self.n
         h = af.mhc_projection(s, self.proj, self.bias, ctx.sizes)
         pre, post, res = h.split([n, n, n * n], dim=-1)
         m = af.sinkhorn(res.view(-1, n, n), self.SINKHORN_ITERS, self.EPS)
         mixed = af.mhc_mix_pre(s, pre)
-        if af._active(s) and af._has_mhc_mix_post_ascendc():
+        if af._active(s) and (af.has_npu_mhc_post(s) or af._has_mhc_mix_post_ascendc()):
             return 2 * torch.sigmoid(post), m, mixed
         return (2 * torch.sigmoid(post)).to(s.dtype), m.to(s.dtype), mixed
 
@@ -678,47 +689,32 @@ class Magi2Transformer(nn.Module):
         ctx = ForwardContext(modality, valid, grid=grid, step=step, plan=plan)
 
         def run_blocks(rows):
-            rows = rows[ctx.perm]
-            if self._expert_pool is None and rows.device.type == "npu":
-                rr_pool = None
-                if getattr(self, "_is_rust_rr", False) or getattr(self, "_is_rr_fp16_nz", False):
-                    from ascend_rr.rust_pool import RedRomanFP16NZPool, RustRedRomanW4A16Pool
-                    rr_pool = RustRedRomanW4A16Pool.for_model(self, rows.device) or RedRomanFP16NZPool.for_model(self, rows.device)
-                self._expert_pool = (
-                    rr_pool
-                    or W4A8MoEPool.for_model(self, rows.device)
-                    or ExpertPool.for_model(self, rows.device)
-                )
-            ctx.expert_pool = pool = self._expert_pool or None
+            if not ctx.is_identity:
+                rows = rows[ctx.perm]
+            ctx.expert_pool = pool = self.init_expert_pool(rows.device)
             try:
                 if pool:
                     pool.begin()
-                # Bound outstanding block-sparse workspaces on long INT4 clips.
-                pace = (
-                    os.environ.get("MAGI2_QUANT") == "int4"
-                    and rows.device.type == "npu"
-                    and valid > 65536
-                    and ctx.stage == "block"
-                    and not getattr(pool, "is_rust_engine", False)
-                    and os.getenv("MAGI2_NO_PACE", "0") != "1"
-                )
                 for layer in self.block.layers:
                     rows = layer(rows, rope, ctx)
-                    if pace:
-                        torch.npu.synchronize()
             except BaseException:
                 if pool:
                     pool.end(aborted=True)
                 raise
             if pool:
                 pool.end()
-            return rows[ctx.inv_perm]
+            return rows if ctx.is_identity else rows[ctx.inv_perm]
 
         if tea is not None and tea.enabled:
             hidden = tea.apply(hidden, step=step, row_start=start, stage=ctx.stage, compute=run_blocks)
         else:
             hidden = run_blocks(hidden)
         return parallel.gather_rows(self.post_adapter(hidden, modality))
+
+    def init_expert_pool(self, device):
+        if self._expert_pool is None and device.type == "npu":
+            self._expert_pool = ExpertPool.for_model(self, device)
+        return self._expert_pool
 
     def reset_buffers(self) -> None:
         """Recompute the non-persistent buffers (after building on the meta device)."""

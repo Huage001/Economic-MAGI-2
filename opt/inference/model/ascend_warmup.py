@@ -5,9 +5,7 @@ import os
 import torch
 from inference.infra import parallel
 from . import ascend_fusions as af
-from .magi2 import attention_with_sinks, rms_norm, swiglu7
-from .moe_route import dispatch, combine
-from .w8a8_moe import Weight, w8a8_ffn
+from .magi2 import attention_with_sinks, rms_norm
 
 
 @torch.no_grad()
@@ -30,23 +28,6 @@ def warmup(device):
         sink = torch.zeros(2, device=device, dtype=torch.float32)
         y = parallel.head_to_seq(attention_with_sinks(q, k, v, sink, q.shape[0]))
     heads = parallel.seq_to_head_async(x)()
-    part = heads[:, 0].contiguous()
-    if os.getenv("MAGI2_W8A8", "0") == "1":
-        # Two equally weighted experts per token. Exercise both dynamic
-        # quantizations and the same post-routing kernel as a full head.
-        ids = torch.arange(2, dtype=torch.int32, device=device).repeat(len(part), 1)
-        sorted_rows, counts, inv = dispatch(part, ids, 2)
-        probs = torch.full(ids.shape, 0.5, dtype=torch.float32, device=device)
-
-        def pack(n):
-            return Weight(
-                torch.ones((2, width, n), dtype=torch.int8, device=device),
-                torch.full((2, n), 1.0 / width, dtype=torch.bfloat16, device=device),
-            )
-
-        routed = w8a8_ffn(sorted_rows, counts, pack(width * 2), pack(width), swiglu7,
-                          grouped=os.getenv("MAGI2_ASCEND_GMM", "1") == "1")
-        heads = combine(routed, probs, inv).unsqueeze(1)
     back = parallel.head_to_seq_async(heads)()
     if not (torch.isfinite(back).all() & torch.isfinite(y).all()).item():
         raise RuntimeError("Nonfinite output during MAGI-2 kernel warmup")

@@ -1,4 +1,4 @@
-// Ascend 910B AIV. Each vector lane owns one independent FP32 4x4 matrix.
+// Ascend AIV. Each vector lane owns one independent FP32 4x4 matrix.
 // Matrix elements stay on chip across the initial softmax and every iteration.
 #include "kernel_operator.h"
 using namespace AscendC;

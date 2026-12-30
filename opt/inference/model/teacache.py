@@ -137,11 +137,11 @@ class TeaCache:
         if hidden.ndim != 2 or hidden.shape[1] <= self.time_channels or row_start < 0:
             raise ValueError("expected a [local_rows, time_channels + content_channels] input")
 
-        # The two cache tensors compete with resident INT4 experts at high resolution.
+        # The two cache tensors compete with resident MXFP4 experts at high resolution.
         offload_cpu = (
-            os.environ.get("MAGI2_QUANT") == "int4"
-            and hidden.device.type == "npu"
+            hidden.device.type == "npu"
             and hidden.nbytes >= 256 * 1024**2
+            and (torch.npu.mem_get_info(hidden.device)[0] < 6 * 1024**3)
         )
         # All ranks always evaluate steps 1..4, the first sparse step (5), and
         # the final denoise. Never reuse across attention schedules or requests.

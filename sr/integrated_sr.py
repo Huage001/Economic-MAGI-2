@@ -1,9 +1,8 @@
-"""One eight-rank HCCL pool. Keep LTX packed and lend MAGI expert memory to SR."""
+"""One shared 1/2/4/8-rank HCCL pool. Keep LTX packed and lend MAGI expert memory to SR."""
 from __future__ import annotations
 
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
-import math
 import os
 from pathlib import Path
 import tempfile
@@ -13,7 +12,8 @@ import torch
 import torch.distributed as dist
 
 from fixed_sr import CONTEXT, TAG, validate
-from inference.model.expert_pool import ExpertPool
+from mxfp4_residency import MXFP4Residency
+from w8a8_residency import W8A8Residency
 from inference.pipeline.sr_bundle import geometry, read, write, RATE
 from ltx_hot import HotModels
 from ltx_sp_cli import prepare_runtime, run_job
@@ -30,25 +30,19 @@ class IntegratedSR:
         self.device = pipeline.device
         self.rank = dist.get_rank()
         self.ws = dist.get_world_size()
-        if self.ws != 8 or os.environ.get("LTX_PARALLEL") != "tp":
-            raise RuntimeError("Integrated SR requires TP8")
+        if self.ws not in (1, 2, 4, 8) or os.environ.get("LTX_PARALLEL") != "tp":
+            raise RuntimeError("Integrated SR requires TP1, TP2, TP4, or TP8")
         preflight(("map", "refine"), validate(CONTEXT))
         if not locate_temporal_upscaler():
             raise RuntimeError("A temporal x2 upscaler is required")
-        self.int4 = None
-        if pipeline.model._expert_pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
-            from int4_residency import Int4Residency
-            self.int4 = Int4Residency(pipeline.model, self.device)
-        elif getattr(pipeline.model, "_is_rr_fp16_nz", False):
-            from ascend_rr.rust_pool import RedRomanFP16NZPool
-            from int4_residency import Int4Residency
-            if pipeline.model._expert_pool is None:
-                pipeline.model._expert_pool = RedRomanFP16NZPool.for_model(pipeline.model, self.device)
-            self.int4 = Int4Residency(pipeline.model, self.device)
-        elif pipeline.model._expert_pool is not None:
-            raise RuntimeError("Preload SR before creating the MAGI expert pool")
-        self.parked = self.int4.parked if self.int4 is not None else []
-        self._int4_restore_pending = False
+        model = pipeline.model
+        if getattr(model, "_is_mxfp4_model", False) or getattr(model, "_rust_mxfp4_pool", None) is not None:
+            self.quant = "mxfp4"
+            self.residency = MXFP4Residency(model, self.device)
+        else:
+            self.quant = "w8a8"
+            self.residency = W8A8Residency(model)
+        self._restore_pending = False
         self.mode = "loading"
         self.last = None
         self.restore_stats = {}
@@ -61,12 +55,14 @@ class IntegratedSR:
         self.flash_calls = 0
         self.hot = HotModels()
         start = time.perf_counter()
-        if self.int4 is not None:
-            # The RedRoman loader has already populated the device. Keep the
-            # usual 33 GiB cold-start target, including SR weights and warmup.
+        # W8A8 allocates its pool from the free HBM left after loading LTX.
+        # MXFP4 is already resident and lends that space before the warmup.
+        preloaded = self.quant == "mxfp4" or model._expert_pool is not None
+        if preloaded:
             bundle = os.environ.get("MAGI2_SR_WARM_JOB")
             workspace = workspace_gib(read(Path(bundle) / SOURCE, "wan")[2]) if bundle else 12
-            self._int4_workspace(max(33, workspace), required=workspace)
+            cold_target = {8: 24, 4: 36, 2: 44, 1: 54}[self.ws]
+            self._workspace(max(cold_target, workspace), required=workspace)
         old_threads = torch.get_num_threads()
         try:
             prepare_runtime()
@@ -92,13 +88,13 @@ class IntegratedSR:
                 os.environ.pop("LTX_SAVE_CHECK_LATENT", None)
         finally:
             torch.set_num_threads(old_threads)
-        if self.int4 is not None:
+        if preloaded:
             self.before_generate()
         self.mode = "ready"
         self.startup = round(time.perf_counter()-start, 3)
         self.release_cache()
         if not self.rank:
-            print(f"[SR8] resident in {self.startup}s: {self.hot.stats()}", flush=True)
+            print(f"[SR{self.ws}] resident in {self.startup}s: {self.hot.stats()}", flush=True)
 
     @staticmethod
     def synthetic_warmup(job):
@@ -120,17 +116,15 @@ class IntegratedSR:
         return ["ltx", "wan21"] if available() else ["ltx"]
 
     def status(self):
-        status = dict(mode="tp", tp_ranks=self.ws, status=self.mode,
+        placement = self.residency.stats()
+        return dict(mode="tp", tp_ranks=self.ws, status=self.mode,
                     wan21=dict(mode="grid", loads=self.flash_loads, calls=self.flash_calls),
-                    devices=list(range(self.ws)), parked_heads=len(self.parked),
+                    devices=list(range(self.ws)), parked_heads=placement.get("parked_heads", placement["streamed_heads"]),
+                    **{self.quant: placement},
                     fixed_prompt_sha256=TAG, hot=self.hot.stats(), startup_s=self.startup, last=self.last,
                     row=os.getenv("LTX_TP_ROW","reduce"), norm=os.getenv("LTX_TP_NORM","reduce"))
 
-        if self.int4 is not None:
-            status["int4"] = self.int4.stats()
-        return status
-
-    def _int4_workspace(self, target, *, required=None):
+    def _workspace(self, target, *, required=None):
         """Synchronize local offload failures before any rank enters the next stage."""
         try:
             free = self.lend_experts(target)
@@ -142,80 +136,36 @@ class IntegratedSR:
             dist.all_gather_object(reports, (free, error), group=self.ctrl)
         errors = [err for _, err in reports if err]
         if errors:
-            raise RuntimeError("RedRoman workspace transfer failed: " + " | ".join(errors))
+            raise RuntimeError("MAGI workspace transfer failed: " + " | ".join(errors))
         minimum = min(gib for gib, _ in reports)
-        # As in the W8A8 path, allow the existing 4 GiB estimate margin.
+        # Allow 4 GiB of tolerance for workspace estimates.
         # The optional cold-start headroom is a target, not a hard minimum.
         required = target if required is None else required
         if minimum < required - 4:
-            raise RuntimeError(f"Insufficient SR workspace after INT4 offload: {minimum:.2f} GiB for {required:g} GiB")
+            raise RuntimeError(f"Insufficient SR workspace after MAGI offload: {minimum:.2f} GiB for {required:g} GiB")
         return minimum
 
     def lend_experts(self, target):
-        if self.int4 is not None:
-            self._int4_restore_pending = self.mode == "running"
-            free = self.int4.lend(target, self.release_cache)
-            self.offloaded = len(self.parked)
-            if not self.rank:
-                print(f"[SR8] INT4 heads on CPU={self.offloaded} free={free:.2f} GiB", flush=True)
-            return free
-        pool = self.pipeline.model._expert_pool
-        if not isinstance(pool, ExpertPool) or pool.pending:
-            raise RuntimeError("Expected an idle MAGI W8A8 expert pool")
-        modules = {id(b.mlp.moe_mlp): b.mlp.moe_mlp for b in self.pipeline.model.block.layers
-                   if hasattr(b.mlp, "moe_mlp")}
-        free = self.release_cache()
-        before = free
-        # Keep the host weights, pinned pages, prefetch streams and transfer slots.
-        # Restage only the heads actually released for the requested resolution.
-        while pool.resident and free < target:
-            for _ in range(min(len(pool.resident), max(1, math.ceil((target-free)/0.745)))):
-                key = next(reversed(pool.resident))
-                layer = modules[key[0]]
-                h = key[1]
-                span = slice(h*layer.num_experts, (h+1)*layer.num_experts)
-                self.parked.append((key, layer, span))
-                del pool.resident[key]
-            free = self.release_cache()
+        self._restore_pending = self.mode == "running"
+        free = self.residency.lend(target, self.release_cache)
+        st = self.residency.stats()
+        self.offloaded = st.get("parked_heads", st["streamed_heads"])
         if not self.rank:
-            print(f"[SR8] MAGI heads offloaded={len(self.parked)} free={before:.2f}->{free:.2f} GiB", flush=True)
-        self.offloaded = len(self.parked)
+            print(f"[SR{self.ws}] {self.quant.upper()} resident={st.get('resident_heads')} streamed={st['streamed_heads']} free={free:.2f} GiB", flush=True)
         return free
 
     def before_generate(self, floor=None):
-        if self.int4 is not None:
-            # A larger generation can ask for its final floor up front, avoiding
-            # an unnecessary host-to-device copy followed by another eviction.
-            target = self.min_generate if floor is None else max(float(floor), self.min_generate)
-            start = time.perf_counter()
-            restored = self.int4.restore(target, self.release_cache)
-            self._int4_restore_pending = False
-            if not self.rank:
-                print(f"[SR8] INT4 restored {restored} heads in {time.perf_counter()-start:.3f}s, "
-                      f"resident={len(self.int4.resident)}, streaming={len(self.parked)}", flush=True)
-            return restored
-        if not self.parked:
-            return 0
-        pool = self.pipeline.model._expert_pool
+        # A larger generation can ask for its final floor up front, avoiding
+        # an unnecessary host-to-device copy followed by another eviction.
+        target = self.min_generate if floor is None else max(float(floor), self.min_generate)
         start = time.perf_counter()
-        free = self.release_cache()
-        count = len(self.parked)
-        # The CPU copy is retained for every head. Keep pinned prefetch queues
-        # alive even if the runtime has grown since the last MAGI request.
-        can_restore = min(count, max(0, int((free-self.min_generate)/0.755)))
-        for _ in range(can_restore):
-            key, layer, span = self.parked[-1]
-            pool.restore_resident(key, layer, span)
-            self.parked.pop()
-        if self.parked:
-            pool.demote_parked(self.pipeline.model, self.parked)
-            self.parked.clear()
-        torch.npu.synchronize(self.device)
-        elapsed = time.perf_counter() - start
+        restored = self.residency.restore(target, self.release_cache)
+        self._restore_pending = False
         if not self.rank:
-            print(f"[SR8] MAGI restored {can_restore} heads in {elapsed:.3f}s, "
-                  f"stream additional={count-can_restore}", flush=True)
-        return can_restore
+            st = self.residency.stats()
+            print(f"[SR{self.ws}] {self.quant.upper()} restored {restored} heads in {time.perf_counter()-start:.3f}s, "
+                  f"resident={st.get('resident_heads')}, streaming={st.get('streamed_heads')}", flush=True)
+        return restored
 
     def overlap_mux(self, encode, *, completed_mux_s=0.0):
         # All NPU operations stay on this rank's original worker thread. RGB
@@ -254,7 +204,7 @@ class IntegratedSR:
                                       restore_by_rank_s=[round(r[1],3) for r in reports],
                                       mux_and_restore_s=round(elapsed,3),
                                       after_mux_s=round(max(0.0,elapsed-mux_s),3))
-            print(f"[SR8] overlap {self.restore_stats}", flush=True)
+            print(f"[SR{self.ws}] overlap {self.restore_stats}", flush=True)
         return mux_s
 
     def render(self, job, *, ltx_noise=None, ltx_steps=None):
@@ -287,26 +237,18 @@ class IntegratedSR:
             validate(CONTEXT)
             geo = read(job / SOURCE, "wan")[2]
             # Additional workspace beyond the already-resident models and runtime.
-            target = workspace_gib(geo)
-            if self.int4 is not None:
-                minimum = self._int4_workspace(target)
-            else:
-                free = self.lend_experts(target)
-                minima = [None] * self.ws
-                dist.all_gather_object(minima, free, group=self.ctrl)
-                minimum = min(minima)
-                if minimum < target - 4:
-                    raise RuntimeError(f"Insufficient SR workspace after offload: {minimum:.2f} GiB")
+            extra = {8: 0, 4: 4, 2: 8, 1: 14}[self.ws]
+            target = workspace_gib(geo) + extra
+            minimum = self._workspace(target)
             t0, t1, result = self.render(job, ltx_noise=ltx_noise, ltx_steps=ltx_steps)
-            if self._int4_restore_pending:
+            if self._restore_pending:
                 # Overlap can be explicitly disabled. Run the same cross-rank
                 # error reporting after FFmpeg without encoding a second time.
                 self.overlap_mux(None, completed_mux_s=result["mux_s"] if not self.rank else 0.0)
             self.release_cache()
             local = dict(rank=self.rank, peak_mib=round(torch.npu.max_memory_allocated(self.device)/2**20),
                          parked=self.offloaded, **self.hot.stats())
-            if self.int4 is not None:
-                local["int4"] = self.int4.stats()
+            local[self.quant] = self.residency.stats()
             metrics = [None]*self.ws
             dist.all_gather_object(metrics, local, group=self.ctrl)
             if any(s["loads"]["dit"] != 1 for s in metrics):
@@ -319,17 +261,17 @@ class IntegratedSR:
                                  handoff_s=round(t0-start,3), map_s=round(t1-t0,3),
                                  refine_s=result["total_refine_s"], mux_s=result["mux_s"],
                                  min_free_gib=round(minimum,2), max_peak_mib=max(s["peak_mib"] for s in metrics))
-                print(f"[SR8] {self.last}",flush=True)
+                print(f"[SR{self.ws}] {self.last}",flush=True)
                 return dict(**self.last, hbm=metrics)
             return {}
         finally:
             # A failed mapper, workspace check or decoder may have skipped mux.
             # Restore locally, without entering a collective in an error path.
-            if self._int4_restore_pending:
+            if self._restore_pending:
                 try:
                     self.before_generate()
                 except Exception as exc:
-                    print(f"[SR8] rank {self.rank} INT4 restore deferred: {exc}", flush=True)
+                    print(f"[SR{self.ws}] rank {self.rank} MAGI restore deferred: {exc}", flush=True)
             self.mode = "ready"
             torch.set_num_threads(threads)
 

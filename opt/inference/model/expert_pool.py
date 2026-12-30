@@ -1,6 +1,6 @@
 """Bounded W8A8 expert residency and high-bandwidth pinned async host-to-NPU staging.
 
-Extreme Ascend 910B3 W8A8 optimizations (inspired by SGLang & MindIE-SD):
+Extreme Ascend 950 W8A8 optimizations (inspired by SGLang & MindIE-SD):
 - Uniformly Interleaved Residency (MAGI2_EXPERT_RESIDENT_LAYOUT=interleave):
   Spreads resident MoE heads evenly across all 36 MoE layers (head h=0 of every layer first,
   then h=1 uniformly) so every layer computes resident head 0 + Attention + shared MLP while
@@ -32,7 +32,7 @@ def limits(n, per_head, free, resident, reserve, prefetch, max_slots=None):
     if usable >= n and target == n:
         return n, 0
     if max_slots is None:
-        max_slots = max(2, int(os.getenv("MAGI2_PREFETCH_SLOTS", "2")))
+        max_slots = max(2, int(os.getenv("MAGI2_PREFETCH_SLOTS", "3" if ("950" in (torch.npu.get_device_name(0) if hasattr(torch, "npu") and torch.npu.is_available() else "")) else "2")))
     slots = min(max_slots, n) if prefetch and usable >= 2 else 0
     if slots and usable < slots:
         slots = usable
@@ -102,7 +102,7 @@ class ExpertPool:
         if res_env in ("0", "0.0", "") and not prefetch:
             return False
         modules = [layer.mlp.moe_mlp for layer in model.block.layers if hasattr(layer.mlp, "moe_mlp")]
-        if not modules or any(not hasattr(m, "W_gate_up") or m.W_gate_up.dtype != torch.int8 for m in modules):
+        if not modules or any(getattr(m, "W_gate_up", None) is None or m.W_gate_up.dtype != torch.int8 for m in modules):
             return False
         default_res = "11" if modules[0].local_heads <= 2 else "18"
         reserve = float(os.getenv("MAGI2_HBM_RESERVE_GIB", default_res))
@@ -143,6 +143,11 @@ class ExpertPool:
 
         free, _ = torch.npu.mem_get_info(device)
         keep, count = limits(len(self.items), size or 1, free, resident, reserve, prefetch)
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            # Align resident head count across all ranks so interleaved layer schedules stay in lockstep at HCCL.
+            kc = torch.tensor([keep, count], dtype=torch.int64, device=device)
+            torch.distributed.all_reduce(kc, op=torch.distributed.ReduceOp.MIN)
+            keep, count = int(kc[0].item()), int(kc[1].item())
         layout = os.getenv("MAGI2_EXPERT_RESIDENT_LAYOUT", "interleave").strip().lower()
         chosen = _select_resident_indices(self.items, keep, layout)
 
@@ -174,7 +179,9 @@ class ExpertPool:
 
         pin_env = os.getenv("MAGI2_PIN_EXPERTS", "auto").strip().lower()
         if pin_env == "auto":
-            pin_mode = "all" if len(self.items) <= 48 else "staging"
+            # On 950DT (2.2 TiB RAM, 48.6 GB/s pinned DMA), pin all streamed heads directly.
+            is_950 = device.type == "npu" and "950" in torch.npu.get_device_name(device)
+            pin_mode = "all" if (len(self.items) <= 48 or is_950) else "staging"
         else:
             pin_mode = pin_env
 
@@ -259,7 +266,7 @@ class ExpertPool:
         if parts is None:
             self.resident[key] = stage_head(module, span, self.device, nz=True)
             return
-        use_nz = self.device.type == "npu" and os.getenv("MAGI2_MOE_RESIDENT_NZ", "1") == "1"
+        use_nz = self.device.type == "npu" and os.getenv("MAGI2_MOE_RESIDENT_NZ", "0" if "950" in torch.npu.get_device_name(self.device) else "1") == "1"
         weights = []
         for part in parts:
             q = part.q.to(device=self.device, non_blocking=True)
@@ -354,6 +361,9 @@ class ExpertPool:
         self.step += 1
         for i in range(len(self.slots)):
             self._enqueue(i)
+
+    def is_resident(self, m, head) -> bool:
+        return (id(m), head) in self.resident
 
     def take(self, m, head):
         key = id(m), head

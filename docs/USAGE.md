@@ -1,134 +1,74 @@
-# 生成、提前交接与超分
+# A5 推理指南
 
-## 用一条命令生成并超分
+在仓库根目录运行 Bash，按 [权重说明](WEIGHTS.md) 准备路径并执行 `source env.sh`。首选 `generate.py` 驱动常驻服务，客户端会按 `/health` 中的 `world_size` 把后处理交给同一组进程。每个代码目录管理一个服务，默认日志在 `logs/magi2_api.log`，任务在 `output/api_videos/<job_id>/`。客户端和服务要能访问相同的任务目录与本地套接字。
 
-服务已启动时，可从仓库根目录直接调用本机 8088 服务。通过 `--dry-run` 先核对尺寸和帧数，跳过模型调用。
+## 分卡与模型
 
 ```bash
-python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
-  --resolution 512p --fps 12.5 --seconds 10 --seed 42 \
-  --sparse --teacache --sr
+export MAGI2_DEVICES=0,1,2,3       # 也可设为 0、0,1 或 0,1,2,3,4,5,6,7
+export MAGI2_API_PORT=8088
+export MAGI2_QUANT=mxfp4           # 或 int8
+export MAGI2_RESIDENT_SR=1          # 仅生成原片时可以设为 0
+bash opt/serve_magi2.sh start
+curl -fsS "http://127.0.0.1:$MAGI2_API_PORT/health"
 ```
 
-返回 JSON 的 `output_path` 指向最终视频，`wall_s` 包括两个阶段及中间切换。使用超分时，`generation.output_path` 是原片，`post` 是超分计时和载入记录。服务任务的默认落盘目录为 `output/api_videos`。
+`start` 在后台准备权重、检查模型并启动 torchrun。`logs` 查看进度，`status` 查看状态，`stop` 和 `restart` 会检查是否有排队或运行中的任务。更改卡数或量化模式需要重启。`generate.py --quant` 只校验当前模型。单次运行基础模型也可以用以下命令，先确保选中的卡空闲。
 
-| 选项 | 功能 |
+```bash
+MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
+  --resolution 448x256 --fps 12.5 --seconds 2 --seed 42
+```
+
+`run.sh --plan` 只读参数，`--check` 核对已有模型与运行依赖。正常运行支持 `--prompt-file`、`--image`、`--reference-groups` 和 `--samples`，详见 `bash run.sh --help`。服务与一次性推理共用 [A5 参数](../opt/a5_env.sh)。
+
+| 卡数 | Qwen 流水并行 | 每卡每个 MoE 层负责的头数 | Rust 分块上限 | 常驻 LTX |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 16 | 20480 | TP1 |
+| 2 | 2 | 8 | 24576 | TP2 |
+| 4 | 4 | 4 | 24576 | TP4 |
+| 8 | 8 | 2 | 39000 | TP8 |
+
+MAGI 采用序列并行。全注意力默认本地 Q、合并的 KV All-Gather，保留 GQA 和多模态边界，可传 `attn_sp=ulysses` 对照。稀疏注意力按头做 Ulysses 交换。MoE 独立按头分区，每头 256 个专家。显存不足时按头从主机流式读入。超分按需暂时卸载 MAGI 专家，再按预算恢复。
+
+## 请求参数
+
+```bash
+p="A red fox walks through fresh snow among pine trees."
+python generate.py --prompt "$p" --resolution 512p --fps 12.5 --seconds 10 \
+  --seed 42 --sparse --teacache --sr-backend ltx --sr-start 75%
+python generate.py --prompt "$p" --resolution 448x256 --fps 25 --seconds 2 \
+  --no-sparse --no-teacache --sr-backend ltx --ltx-noise 0.4 --ltx-steps 1
+python generate.py --prompt "$p" --resolution 256p --fps 12.5 --seconds 10 \
+  --sr-backend wan21 --sr-scale 4 --sr-start 100% --dry-run
+```
+
+| 参数 | 行为 |
 | --- | --- |
-| `--quant int4` / `--quant w8a8` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。INT4 需要[八卡服务](INT4.md)。切换量化方式需重启。 |
-| `--resolution` | 256p 为 448×256，默认 512p 或别名 540p 为 896×512，720p 为 1280×720。也可直接传宽×高，例如 `656x368` 或 `368x656`。宽高均为 16 的倍数，使用超分时每边至少 128。 |
-| `--fps 12.5` | 默认。LTX 同时做时间和空间 ×2。10 秒输入 125 帧，在帧间插帧后输出 249 帧，25 fps，视频轨 9.96 秒、音频 10 秒。 |
-| `--fps 25` | 开启超分时仅放大空间，维持 25 fps。10 秒输出 250 帧，其中最后一帧沿用原片的尾帧规则。 |
-| `--sparse` / `--no-sparse` | 只控制 MAGI。打开时前 4 步 Spark，从第 5 步起用 Block-Sparse，提前交接时只执行到约定步。关闭时全注意力。省略时沿用按 token 数自动选择的策略。 |
-| `--teacache` / `--no-teacache` | 控制 MAGI 去噪跳步。客户端默认开，阈值 0.25，最多连续复用 1 步。实际跳步见 `generation.timings.skipped_steps`。 |
-| `--sr` / `--no-sr` | 默认关。开启时自动导出 Wan latent、执行映射和超分、封装音视频。关闭时只保存原片，保持输入帧率。 |
-| `--sr-backend ltx` / `--sr-backend wan21` | 选择后自动启用超分。单独写 `--sr` 保持 LTX 默认行为。Wan 2.1 只做空间放大，保持源帧数、帧率及音轨。 |
-| `--sr-scale 2` / `--sr-scale 4` | 默认两倍。四倍仅用于 Wan 2.1，第一遍的高分辨率 latent 直接作为第二遍输入，只做一次最终 RGB 解码。 |
-| `--ltx-noise 0.6` | LTX 视频加噪强度，范围 0 到 1，默认 0.909375。数值越大，加入的噪声比例越高。 |
-| `--ltx-steps 2` | LTX 去噪步数，默认 3。常驻接口接受 0 到 2048 的整数。 |
-| `--sr-start 75%` | 默认 100%。也可写 `0.75` 或 `75`。取值 > 0，裸数 1 表示跑满，1% 需带百分号。小于 100% 要开启超分，执行步数按比例向上取整。 |
-| `--seconds` / `--seed` | 默认 10 秒、42。接口接受 0.5 到 20 秒。帧数受 VAE 时间步长约束，可用预览命令确认。 |
+| `--resolution` | `256p` 为 448×256，`512p` 与 `540p` 均为 896×512，`720p` 为 1280×720。自定义 `宽x高` 的两边须为 16 的倍数，超分每边至少 128 像素。 |
+| `--fps`、`--seconds` | 12.5 或 25 fps，时长 0.5 至 20 秒。按 VAE 时间步取整。用 `--dry-run` 预览帧数和尺寸，不分配显存。长视频和大尺寸仍可能超出显存。 |
+| `--sparse`、`--no-sparse` | 强制混合稀疏或全注意力。省略时，少于 14337 个视频 token 用全注意力，其他用前 4 步 Spark-H3（R=0）和后 12 步 BSA。两段默认均保留 10%。 |
+| `--teacache`、`--no-teacache` | 默认开启，阈值 0.25，最多连续跳 1 次。只作用于基础阶段。 |
+| `--sr-start` | 默认 100%。`75%`、`75` 或 `0.75` 对应 16 步中的 12 步，按向上取整计算。提前结束时使用最后一步 velocity 预测干净样本 x₀ 再交接，需开启超分。 |
+| `--no-sr`、`--sr` | 默认只生成原片。`--sr` 等价于选择 `--sr-backend ltx`。 |
+| `--sr-backend ltx` | 空间 ×2。12.5 fps 输入再做时间 ×2，25 fps 输入保持帧数。复用固定文本条件和常驻 INT8 LTX，视频块稀疏默认保留 20%。音频参与细化前向，不加噪，复用原音轨。 |
+| `--ltx-noise`、`--ltx-steps` | 默认 0.909375 和 3，噪声范围 [0,1]。任一设为 0 时只执行上采样并解码。 |
+| `--sr-backend wan21 --sr-scale 2` | Wan 2.1 FlashVSR 可选 ×2 或 ×4，保留原帧率、帧数和音轨。启动前设置 `FLASHVSR_ATTN=auto`、`bsa` 或 `dense`。默认自动选择 950 的 128×128 原生 BSA，严格模式不支持时会报错。 |
+
+12.5 fps、10 秒原片为 125 帧，LTX 生成 249 帧。客户端 JSON 的 `output_path` 指向最终成片，`generation.output_path` 指向原片，`wall_s` 包含请求与后处理耗时。服务会在 `sr_backends` 中列出可用模型。Wan 复用常驻超分服务，需在 LTX 一套权重之外准备额外 5 个文件。
+
+## HTTP 分阶段调用
+
+`enable_sr` 让服务额外导出 `sample_000.wan.safetensors`。原片接口不会自动执行第二阶段。以下示例假设 4 卡服务，其他卡数把 `--workers` 改成实际 rank 数。
 
 ```bash
-# 自定义尺寸，25 fps，基础阶段全注意力和关闭跳步，空间放大两倍
-python3 generate.py --prompt "A kingfisher crossing a quiet lake." \
-  --resolution 656x368 --fps 25 --seconds 2 --no-sparse --no-teacache --sr
-
-# 仅生成原片
-python3 generate.py --prompt "Clouds above a meadow." \
-  --resolution 256p --fps 12.5 --seconds 2 --no-sparse --teacache --no-sr
-```
-
-## 选择超分模型和参数
-
-下面的命令共用同一个基础配置，每次独立生成。加上 `--dry-run` 可离线查看输出尺寸、帧数和 LTX 的 `ltx_sigmas`。两类参数可以和 `--sr-start 75%` 搭配使用。`--sr-start` 只控制 MAGI 的交接步，`--ltx-steps` 只控制交接后的 LTX 去噪。
-
-```bash
-base=(--prompt "A fox in autumn woods." --resolution 256p --seconds 2 --fps 12.5)
-python3 generate.py "${base[@]}" --sr-backend wan21 --sr-scale 2
-python3 generate.py "${base[@]}" --sr-backend wan21 --sr-scale 4
-python3 generate.py "${base[@]}" --sr-backend ltx --ltx-noise 0.6 --ltx-steps 2
-python3 generate.py "${base[@]}" --sr --ltx-steps 0
-```
-
-LTX 的加噪强度等于首个 sigma。混合公式为 `(1 - sigma) * 上采样结果 + sigma * 高斯噪声`。默认时间表是 `0.909375 → 0.725 → 0.421875 → 0`。只改强度时整条时间表按比例缩放，只改步数时在原曲线上按步序线性插值，两者也可同时设置。自定义时间表未经过蒸馏训练校准，增大步数不保证提升画质。强度为 1 时初始视频完全由噪声替代。
-
-单独写 `--ltx-noise 0` 或 `--ltx-steps 0` 都会保留时空上采样、解码和原声封装，跳过加噪和 DiT。此时没有音频前向。零值不能和显式正值搭配。其余设置下，音频保持干净并参与每次联合前向。实际值可在 `post` 和任务目录的 `result.json` 中查看。参数按请求生效，无需重启。Wan 使用原帧率，不接受 LTX 的加噪或步数参数。
-
-## 提前预测干净样本
-
-`--sr-start 75%` 走原来 16 步中的前 12 步。第 12 步使用原时间表上的输入状态和当步模型新算的 velocity。两种模态按各自偏移后的噪声时间计算 `x0 = x_t - t * v`，保留图生视频的首帧约束。TeaCache 仍可复用中间步，交接步强制计算。导出的原片、音频与超分输入均来自同一次预测。`generation.timings` 会记录 `base_steps`、`scheduled_steps`、`x0_predicted`、`last_video_t` 和 `last_audio_t`。100% 保留原始更新。提前交接有可能损失细节、影响运动或音质。减少的步数不直接等于端到端加速比例。
-
-```bash
-python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
-  --resolution 256p --fps 12.5 --seconds 2 --seed 42 \
-  --teacache --sr-backend wan21 --sr-scale 2 --sr-start 75%
-```
-
-上例输出 896×512、25 帧、12.5 fps。切换成 `--sr-scale 4` 则输出 1792×1024。同样的基础设置配 `--sr-backend ltx --sr-start 75%` 会输出 896×512、49 帧、25 fps。
-
-任意尺寸都受实际 HBM、时长和模型能力限制。`--dry-run` 只验证形状和时序。超出原始档位、大时长或高帧率的组合可能显存不足。LTX 会向右和向下补齐到 32 像素网格。Wan 2.1 对称扩边，以便对齐分块。两条路径都裁回指定倍率的输出尺寸。
-
-## HTTP 接口与服务
-
-`GET /health` 返回 `chain_version=1`、可用的 `sr_backends`、提前交接能力 `sr_start`、LTX 默认参数与范围 `ltx_controls`、队列、显存和常驻模型状态。原始 HTTP 接口保持分阶段行为，`enable_sr` 控制中间文件导出。直接用 HTTP 时，在任务完成后以返回的 `job_dir` 运行第二步。需要自动执行两步时，使用上面的客户端。
-
-```bash
-curl -fsS http://127.0.0.1:8088/health
-curl -fsS http://127.0.0.1:8088/v1/videos/generations \
+result=$(curl -fsS "http://127.0.0.1:${MAGI2_API_PORT:-8088}/v1/videos/generations" \
   -H 'Content-Type: application/json' \
-  -d '{"prompt":"A fox in autumn woods.","resolution":"464x272","fps":25,"seconds":2,"seed":42,"sparse_attention":true,"teacache":false,"enable_sr":true,"sr_start":0.75}'
-# 将 job_dir 设为上一步响应中的任务目录
-bash sr/run_sr.sh post --job "$job_dir" --workers 8
-# 如要自定义 LTX，将上一行替换为下面这条。同一任务目录只写一份 LTX 成片。
-# bash sr/run_sr.sh post --job "$job_dir" --workers 8 --backend ltx --ltx-noise 0.6 --ltx-steps 2
-# 可单独选择下方任一路径，也能在同一份导出上分别运行
-bash sr/run_sr.sh post --job "$job_dir" --workers 8 --backend wan21 --scale 2
-bash sr/run_sr.sh post --job "$job_dir" --workers 8 --backend wan21 --scale 4
+  -d '{"prompt":"A fox in autumn woods.","resolution":"512p","fps":12.5,"seconds":10,"seed":42,"enable_sr":true,"sr_start":0.75,"sparse_attention":true,"teacache":true}')
+job=$(python -c 'import json,sys; print(json.load(sys.stdin)["job_dir"])' <<<"$result")
+bash sr/run_sr.sh post --job "$job" --workers 4 --backend ltx --ltx-noise 0.6 --ltx-steps 2
+# 使用同一份导出走 Wan，需先备齐 FlashVSR 权重
+bash sr/run_sr.sh post --job "$job" --workers 4 --backend wan21 --scale 2
 ```
 
-LTX 输出 `sample_000.x2.mp4`，Wan 2.1 输出 `sample_000.wan21.x2.mp4` 或 `sample_000.wan21.x4.mp4`，分别保存计时。相同目录和相同模式不覆盖已有结果。`sr_start` 在生成时生效，已有导出的去噪步数无法在 post 时更改。
-
-## Wan FlashVSR 自注意力
-
-[自注意力适配器](../sr/vendor/flash/wan_sr/attention.py) 采用 `wan_flashvsr_after_mapper_bsa_20261229` 的 2 × 8 × 8 窗口掩码。服务默认使用昇腾原生 `veda_spark128_ext.forward`，保留 FlashVSR 的逐头动态 Top-K、局部窗口和流式 KV 缓存。全空查询行在计算后清零。MAGI 的 `--sparse`、`--no-sparse` 和 LTX 的 20% 保留率均不影响 Wan。固定文本交叉注意力和音轨处理沿用原流程。
-
-在**启动服务时**设置 `FLASHVSR_ATTN`。切换已运行的服务需重启，只给 `generate.py` 或 `post` 设置环境变量不会改变常驻进程。沿用已有的量化、设备与资产目录配置。
-
-```bash
-FLASHVSR_ATTN=bsa bash opt/serve_magi2.sh start
-# 等待 /health 就绪后提交请求，--sr-scale 也可设为 4
-python generate.py --prompt "A fox in autumn woods." --resolution 256p \
-  --seconds 2 --fps 12.5 --sr-backend wan21 --sr-scale 2
-```
-
-| 模式 | 行为 |
-| --- | --- |
-| `bsa`（服务默认） | 直接执行块稀疏算子，预检不通过时报错。910B3 上使用 BF16、BNSD 布局、头维 128，单次最多 4096 个 KV 块。 |
-| `dense` | 使用原有的分块 `npu_fusion_attention` 展开相同的掩码做对照，`MASK_Q_BLOCKS` 控制一次处理的查询块数，默认 12。 |
-| `auto` | 优先 BSA，设备、形状或库加载预检不通过时可回退。算子执行失败或显存不足时直接报错。 |
-
-查看任务目录的 `result.wan21.x2.json` 或 `result.wan21.x4.json`。`stages[].attention_calls` 按阶段汇总所有卡成功调用 `bsa` 和 `dense` 的次数。×4 先生成 ×2 latent，再放大一次并解码，两个阶段独立计数。对照时请固定输入、种子和分块网格，并用不同输出目录。
-
-使用仓库现有的 [libveda_spark128.so](../libexec/libveda_spark128.so) 和[原五份权重](WEIGHTS.md#6-可选的-wan-21--flashvsr)。同一进程中 MAGI、Wan 和 LTX 复用已注册的算子。首次加载由 Wan 发起时，可用 `FLASHVSR_BSA_LIB` 指向 ABI 匹配的构建。超出 KV 块数上限时，可调低 `WAN21_TILE_AREA`（默认 3072）。更改分块网格可能改变输出纹理。
-
-在一张空闲 NPU 上运行 `ASCEND_RT_VISIBLE_DEVICES=0 python -B sr/test_flash_bsa.py` 可比较 BSA、原算子与抽样 FP32 参考值，覆盖等长序列、KV 缓存、掩码空行和自定义缩放。检查日志中四项 `TestBSA` 均执行通过，未安装 torch_npu 或没有可用 NPU 时会跳过这组测试。
-
-**单卡对照**
-
-在 910B3 上使用已映射的 432 × 240 样例，25 帧、12.5 fps、seed 0。两次放大分别用 32 × 56 和 64 × 112 的单块网格，`WAN21_TILE_AREA=8192`。每档先用 BSA 预热，再分别跑 dense 和 BSA 各一次。计时取仓库 `run_flash` 的各阶段 `elapsed_s` 之和，包含分块读写和中间 latent 拼接，排除 MAGI、Mapper、模型激活与最终音视频封装。端到端耗时和多卡收益会随负载变化。
-
-| 空间倍率 | dense | bsa | 阶段加速 | 编码前 RGB 平均绝对差（0–255） |
-| --- | ---: | ---: | ---: | ---: |
-| ×2 | 1.753 秒 | 1.053 秒 | 1.66× | 0.96 |
-| 级联 ×4 | 18.163 秒 | 5.456 秒 | 3.33× | 2.31 |
-
-BF16 舍入会影响后续动态选块，级联时差异可能累积。上表的 RGB 差值衡量两条路径的接近程度。
-
-## 运行资源与计时
-
-- 八卡 MAGI 使用 SP8 和 MoE 分片，默认 W8A8，可选 RedRoman W4A16。LTX-2.5 使用 W8A8 TP8、20% 块稀疏注意力和默认三步联合细化。12.5 fps 的时间放大使用 LTX-2.3 模块。音频不加噪、参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
-- Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与原始脚本的固定网格有差别。
-- Wan 2.1 需要八卡常驻服务。大尺寸、长视频和四倍放大会增加临时磁盘占用。
-- 默认 W8A8 常驻模式在启动阶段准备专家恢复所需的锁页内存，额外占用主机内存，按卡的常驻专家头数决定。可在启动前设置 `MAGI2_PREPIN_RESTORE=0` 回退。专家恢复与封装并行，`post.restore_max_s` 已包含在 `post.wall_s` 中。`post.after_mux_s` 包括等待与跨卡收尾。`generation.timings.moe_transfer_wait` 仅统计主卡计算流等待专家传输的事件。
-
-INT4 使用[完整专家头卸载与恢复](INT4.md)。默认 W8A8 的大请求会检查所有卡的最小可用显存。以 1280×720、10 秒、12.5 fps 为例，生成前目标为 15.5 GiB，超过此序列长度时再按视频 token 数增加。余量不足时，部分专家切到已有的流式预取队列，保留已准备的主机缓冲区。若仍达不到目标，请求会提前返回错误。此保护不能保证所有组合都能运行。
+默认监听本机。服务没有内置鉴权，跨机器使用可通过 SSH 转发本地端口，后处理仍需在服务所在机器运行。

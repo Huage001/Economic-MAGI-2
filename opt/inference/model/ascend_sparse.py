@@ -1,4 +1,4 @@
-"""Optional Ascend 910B3 AscendC kernels for MAGI-2 Spark-H3 and Veda Block-Sparse attention.
+"""Optional Ascend 950 AscendC kernels for MAGI-2 Spark-H3 and Veda Block-Sparse attention.
 
 Loads prebuilt shared libraries from $MAGI2_HOME/libexec (built against the active
 PyTorch + CANN ABI). Set MAGI2_SPARSE_ASCENDC=0 to force the portable PyTorch path.
@@ -23,8 +23,8 @@ _LIB_FILES = {
     "spark_inverse": "libspark_inverse.so",
     "spark_terminal": "libspark_terminal.so",
     "spark_small_split": "libspark_small_split.so",
-    "spark_proxy_onchip": "libspark_proxy_onchip.so",
     "spark_proxy_four": "libspark_proxy_four.so",
+    "vedafast_magi2": "libvedafast_magi2_950dt.so",
 }
 
 
@@ -58,9 +58,7 @@ def load(name: str) -> bool:
         _LOADED[name] = False
         return False
     try:
-        # Wan may already have registered this op from another ABI-compatible build.
-        if name != "veda_spark128" or not hasattr(torch.ops.veda_spark128_ext, "forward"):
-            torch.ops.load_library(str(path))
+        torch.ops.load_library(str(path))
         _LOADED[name] = True
     except Exception:
         _LOADED[name] = False
