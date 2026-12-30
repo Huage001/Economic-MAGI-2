@@ -7,10 +7,6 @@ edition = "2021"
 name = "magi2_rust_engine"
 crate-type = ["rlib", "cdylib"]
 
-[[bin]]
-name = "magi2-bench"
-path = "src/bin/magi2_bench.rs"
-
 [profile.release]
 opt-level = 3
 lto = "thin"

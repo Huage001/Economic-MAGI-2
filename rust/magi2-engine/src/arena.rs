@@ -1,6 +1,7 @@
-//! Deterministic Static HBM Arena & Contiguous Packed-Head / Direct-NZ Slot Layouts.
-//! Eliminates all runtime HBM fragmentation and packs each MoE head into a SINGLE contiguous
-//! 436.5 MiB DMA slab so PCIe Gen4 x16 transfers run in 1 SDMA op instead of 6!
+//! Deterministic Static HBM Arena & Contiguous Packed-Head / Direct FP16-NZ Slot Layouts
+//! for RedRoman W4A16 (magi2-int4.s4-g64-v1) on Ascend 910B3.
+//! Eliminates runtime HBM fragmentation and packs each MoE head into a SINGLE contiguous
+//! 408.0 MiB DMA slab so PCIe Gen4 x16 transfers run in 1 SDMA op instead of 4.
 
 use crate::acl::HbmBuf;
 
@@ -18,33 +19,23 @@ pub const GU_K: usize = 512;
 pub const DN_N: usize = 512;
 pub const DN_K: usize = 2048;
 
-pub const GU_Q_BYTES: usize = NUM_EXPERTS * GU_N * (GU_K / 2);     // 268,435,456 (256 MiB)
-pub const GU_SREL_BYTES: usize = NUM_EXPERTS * GU_N * (GU_K / 16); //  33,554,432 ( 32 MiB)
-pub const GU_SCH_BYTES: usize = NUM_EXPERTS * GU_N * 2;            //   4,194,304 (  4 MiB, f32)
-pub const DN_Q_BYTES: usize = NUM_EXPERTS * DN_N * (DN_K / 2);     // 134,217,728 (128 MiB)
-pub const DN_SREL_BYTES: usize = NUM_EXPERTS * DN_N * (DN_K / 16); //  16,777,216 ( 16 MiB)
-pub const DN_SCH_BYTES: usize = NUM_EXPERTS * DN_N * 2;            //     524,288 (0.5 MiB, f32)
-pub const CB_BYTES: usize = 16 * 4;                                //          64 B (16 f32)
+// RedRoman W4A16 (magi2-int4.s4-g64-v1) contiguous 408 MiB head slab layout (ZERO CPU repack!)
+pub const RR_GU_Q_BYTES: usize = NUM_EXPERTS * (GU_K / 64) * GU_N * 32;   // 268,435,456 (256 MiB)
+pub const RR_GU_S_BYTES: usize = NUM_EXPERTS * (GU_K / 64) * GU_N * 2;    //  16,777,216 ( 16 MiB, fp16)
+pub const RR_DN_Q_BYTES: usize = NUM_EXPERTS * (DN_K / 64) * DN_N * 32;   // 134,217,728 (128 MiB)
+pub const RR_DN_S_BYTES: usize = NUM_EXPERTS * (DN_K / 64) * DN_N * 2;    //   8,388,608 (  8 MiB, fp16)
+pub const RR_OFF_GU_Q: usize = 0;
+pub const RR_OFF_GU_S: usize = RR_OFF_GU_Q + RR_GU_Q_BYTES;
+pub const RR_OFF_DN_Q: usize = RR_OFF_GU_S + RR_GU_S_BYTES;
+pub const RR_OFF_DN_S: usize = RR_OFF_DN_Q + RR_DN_Q_BYTES;
+pub const RR_HEAD_SLAB_BYTES: usize = align_up(RR_OFF_DN_S + RR_DN_S_BYTES, ALIGN); // 427,819,008 B (408.0 MiB)
 
-// Contiguous 512B-aligned packed W4A8 head slab layout (single 436.501 MiB DMA!)
-pub const OFF_GU_Q: usize = 0;
-pub const OFF_GU_SREL: usize = OFF_GU_Q + GU_Q_BYTES;
-pub const OFF_GU_SCH: usize = OFF_GU_SREL + GU_SREL_BYTES;
-pub const OFF_DN_Q: usize = OFF_GU_SCH + GU_SCH_BYTES;
-pub const OFF_DN_SREL: usize = OFF_DN_Q + DN_Q_BYTES;
-pub const OFF_DN_SCH: usize = OFF_DN_SREL + DN_SREL_BYTES;
-pub const OFF_GU_CB: usize = OFF_DN_SCH + DN_SCH_BYTES;
-pub const OFF_DN_CB: usize = OFF_GU_CB + ALIGN;
-pub const HEAD_SLAB_BYTES: usize = align_up(OFF_DN_CB + ALIGN, ALIGN); // 457,704,448 B (~436.501 MiB)
-
-// Unpacked FRACTAL_NZ INT8 slot layout (~772.5 MiB)
-pub const GU_NZ_BYTES: usize = NUM_EXPERTS * GU_K * GU_N;          // 536,870,912 (512 MiB)
-pub const DN_NZ_BYTES: usize = NUM_EXPERTS * DN_K * DN_N;          // 268,435,456 (256 MiB)
-pub const NZ_OFF_GU_W: usize = 0;
-pub const NZ_OFF_GU_S: usize = NZ_OFF_GU_W + GU_NZ_BYTES;
-pub const NZ_OFF_DN_W: usize = NZ_OFF_GU_S + GU_SCH_BYTES;
-pub const NZ_OFF_DN_S: usize = NZ_OFF_DN_W + DN_NZ_BYTES;
-pub const NZ_SLOT_BYTES: usize = align_up(NZ_OFF_DN_S + DN_SCH_BYTES, ALIGN); // 810,024,960 B (~772.5 MiB)
+// RedRoman unpacked FP16 FRACTAL_NZ slot layout (1.50 GiB per slot)
+pub const RR_GU_NZ_F16_BYTES: usize = NUM_EXPERTS * GU_K * GU_N * 2;      // 1,073,741,824 (1.00 GiB)
+pub const RR_DN_NZ_F16_BYTES: usize = NUM_EXPERTS * DN_K * DN_N * 2;      //   536,870,912 (0.50 GiB)
+pub const RR_NZ_OFF_GU_W: usize = 0;
+pub const RR_NZ_OFF_DN_W: usize = RR_NZ_OFF_GU_W + RR_GU_NZ_F16_BYTES;
+pub const RR_NZ_SLOT_BYTES: usize = align_up(RR_NZ_OFF_DN_W + RR_DN_NZ_F16_BYTES, ALIGN); // 1.50 GiB
 
 #[derive(Clone, Copy)]
 pub struct ArenaSlice {

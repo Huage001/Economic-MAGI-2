@@ -59,56 +59,40 @@ extern "C" {
 
     // Pure-C++ Ascend C + aclnn C-ABI bridge (libmagi2_ascendc_c.so)
     pub fn magi2_c_get_aiv_cores() -> i32;
-    pub fn magi2_c_unpack_nz(
+    pub fn magi2_c_rr_unpack_fp16_nz(
         stream: *mut c_void,
         grid: u32,
         q: *mut c_void,
-        s_rel: *mut c_void,
-        codebook: *mut c_void,
-        fp8_lut: *mut c_void,
-        out: *mut c_void,
+        scale_f16: *mut c_void,
+        out_nz_f16: *mut c_void,
         e: u32,
         n: u32,
         k: u32,
-        mode: u32,
     ) -> i32;
-    pub fn magi2_c_fused_swiglu_convrot_quant(
-        stream: *mut c_void,
-        grid: u32,
-        x: *mut c_void,
-        q_out: *mut c_void,
-        s_out: *mut c_void,
-        m: u32,
-        d: u32,
-        mode: u32,
-    ) -> i32;
-    pub fn magi2_c_aclnn_dynamic_quant(
+    pub fn magi2_c_aclnn_gmm_fp16_nz(
         stream: *mut c_void,
         workspace: *mut c_void,
         workspace_cap: u64,
         req_workspace: *mut u64,
-        x_bf16: *mut c_void,
-        q_int8: *mut c_void,
-        s_f32: *mut c_void,
-        m: i64,
-        k: i64,
-    ) -> i32;
-    pub fn magi2_c_aclnn_gmm_weight_nz(
-        stream: *mut c_void,
-        workspace: *mut c_void,
-        workspace_cap: u64,
-        req_workspace: *mut u64,
-        x_int8: *mut c_void,
-        w_nz_int8: *mut c_void,
-        w_scale_f32: *mut c_void,
-        x_scale_f32: *mut c_void,
-        group_ends_i64: *mut c_void,
-        out_bf16: *mut c_void,
+        x_f16: *mut c_void,
+        w_nz_f16: *mut c_void,
+        group_list_i64: *mut c_void,
+        out_f16: *mut c_void,
         m: i64,
         e: i64,
         k: i64,
         n: i64,
         group_list_type: i64,
+    ) -> i32;
+    pub fn magi2_c_aclnn_clipped_swiglu_f16(
+        stream: *mut c_void,
+        workspace: *mut c_void,
+        workspace_cap: u64,
+        req_workspace: *mut u64,
+        gu_f16: *mut c_void,
+        out_f16: *mut c_void,
+        m: i64,
+        d: i64,
     ) -> i32;
 }
 
