@@ -43,6 +43,8 @@ bash example.sh --dry-run
 
 只需另备 32 份辅助文件，约 55.34 GiB。成品目录应包含清单、稠密权重、专家分片和音频统计。已有权重时将 `MAGI2_RR_DIR` 指向清单所在目录。
 
+这 55.34 GiB 是磁盘文件总量。Qwen3.5-27B 文本编码器占 51.77 GiB（24 份），Wan 2.2 VAE 占 2.63 GiB（1 份），EAR 音频 VAE 占 0.55 GiB（1 份），TurboVAED 视频解码器占 0.40 GiB（6 份）。各项独立四舍五入。Wan 2.2 VAE 与超分共用，估算总容量时只计一次。
+
 ```bash
 python prepare_base.py --aux --workers 8
 export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"

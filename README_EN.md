@@ -41,6 +41,8 @@ The [base manifest](manifest.json) pins [MAGI-2](https://huggingface.co/sand-ai/
 
 **Prequantized models** need 32 auxiliary files (about 55.34 GiB). A finished checkpoint includes its manifest, dense weights, experts and audio statistics.
 
+The 55.34 GiB is disk space. Qwen3.5-27B takes 51.77 GiB (24 files), the Wan 2.2 VAE takes 2.63 GiB (1 file), the EAR audio VAE takes 0.55 GiB (1 file) and the TurboVAED video decoder takes 0.40 GiB (6 files). Sizes are rounded independently. Count the shared Wan 2.2 VAE once when budgeting for SR.
+
 ```bash
 python prepare_base.py --aux --workers 8
 export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
