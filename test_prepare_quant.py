@@ -250,6 +250,56 @@ class Prepare(unittest.TestCase):
             prep.prepare("mxfp4")
         self.assertFalse(list(self.ckpt.rglob(".origin.json")))
 
+    def test_catalog_is_pinned_and_read_once_across_resumes(self):
+        for quant, folder in prep.HUB_FOLDERS.items():
+            with self.subTest(quant=quant):
+                rev = "b" * 40
+                manifest = prep.FORMATS[quant][2]
+                names = [f"{folder}/{n}" for n in (manifest, prep.INDEX, "SHA256.json", prep.AUDIO)]
+                info = SimpleNamespace(sha=rev, siblings=[SimpleNamespace(rfilename=n)
+                                                         for n in ["config.json", *names]])
+                config = self.root / "config.json"
+                entry = dict(folder=folder, manifest=manifest, format=prep.SCHEMES[quant])
+                config.write_text(json.dumps({"checkpoints": {quant: entry}}))
+                requests = []
+
+                def fetch(filename, **opts):
+                    self.assertEqual(opts["repo_id"], prep.HUB_MODEL)
+                    self.assertEqual(opts["revision"], rev)
+                    requests.append(filename)
+                    if filename == "config.json":
+                        self.assertNotIn("local_dir", opts)
+                        return config
+                    raise OSError("interrupted")
+
+                api = SimpleNamespace(model_info=lambda *a, **kw: info)
+                hub = SimpleNamespace(HfApi=lambda: api, hf_hub_download=fetch, snapshot_download=None)
+                with patch.dict(sys.modules, {"huggingface_hub": hub}):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(OSError, "interrupted"):
+                            prep.prepare(quant)
+                self.assertEqual(requests, ["config.json", names[0], names[0]])
+
+    def test_incompatible_catalog_fails_before_pinning_or_fetching_shards(self):
+        entry = dict(folder="NVFP4", manifest="nvfp4_manifest.json", format=prep.SCHEMES["nvfp4"])
+        config = self.root / "config.json"
+        names = ["config.json", "NVFP4/nvfp4_manifest.json", "NVFP4/" + prep.INDEX,
+                 "NVFP4/SHA256.json", "NVFP4/" + prep.AUDIO]
+        info = SimpleNamespace(sha="c"*40, siblings=[SimpleNamespace(rfilename=n) for n in names])
+        api = SimpleNamespace(model_info=lambda *a, **kw: info)
+
+        def fetch(filename, **opts):
+            self.assertEqual(filename, "config.json")
+            return config
+
+        hub = SimpleNamespace(HfApi=lambda: api, hf_hub_download=fetch, snapshot_download=None)
+        with patch.dict(sys.modules, {"huggingface_hub": hub}):
+            for invalid in (None, {}, *({**entry, k: "incorrect"} for k in entry)):
+                config.write_text(json.dumps({"checkpoints": {"nvfp4": invalid}}))
+                with self.assertRaisesRegex(ValueError, "config.json"):
+                    prep.prepare("nvfp4")
+                self.assertFalse(list(self.ckpt.rglob(".origin.json")))
+
     def test_combined_hub_never_requests_the_other_precision(self):
         for quant, folder in (("int4", "INT4-G64"), ("mxfp4", "MXFP4"), ("nvfp4", "NVFP4")):
             desc, index = metadata(quant)
@@ -267,7 +317,10 @@ class Prepare(unittest.TestCase):
                 self.assertEqual(sum(name.endswith(".safetensors") for name in patterns), 1194)
                 self.assertFalse(any(name.endswith(".py") for name in patterns))
                 # Simulate a missing file. An incomplete snapshot must not be published.
-            api = SimpleNamespace(model_info=lambda *a, **kw: SimpleNamespace(sha="a"*40))
+            # A pinned legacy revision has a file listing but no root config.json.
+            legacy = [f"{folder}/{n}" for n in (prep.FORMATS[quant][2], prep.INDEX, "SHA256.json", prep.AUDIO)]
+            info = SimpleNamespace(sha="a"*40, siblings=[SimpleNamespace(rfilename=n) for n in legacy])
+            api = SimpleNamespace(model_info=lambda *a, **kw: info)
             hub = SimpleNamespace(HfApi=lambda: api, hf_hub_download=fetch, snapshot_download=snapshot)
             with patch.dict(sys.modules, {"huggingface_hub": hub}), self.assertRaisesRegex(ValueError, "Missing"):
                 prep.prepare(quant, url="Huage001/Economic-MAGI-2" if quant == "mxfp4" else None)
