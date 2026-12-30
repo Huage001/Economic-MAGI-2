@@ -1,6 +1,12 @@
-# Economic-MAGI-2
+<h1 align="center">Economic-MAGI-2</h1>
 
-[🤗 Hugging Face Model](https://huggingface.co/Huage001/Economic-MAGI-2)
+<p align="center">
+  <strong>上海交通大学 · Shanghai Jiao Tong University</strong>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/Huage001/Economic-MAGI-2">🤗 Hugging Face Model</a>
+</p>
 
 https://github.com/user-attachments/assets/de275768-2cb7-4176-b087-d0859ab75543
 
