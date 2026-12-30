@@ -6,12 +6,12 @@
 |---|---|---|---|
 | main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)，约 265.01 GiB |
 | Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)，约 264.31 GiB |
-| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | 用 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 在本地校准并转换，暂无发布成品 |
+| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | [NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂无成品。发布前用 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 本地校准并转换 |
 | 三个分支 | `w8a8` 或 `int8` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 加载原始 BF16 时动态量化 |
 
 ## 下载与本地加载
 
-首次安装按当前分支选择一条下载命令。两个地址都是内置默认值，`--url` 可以省略。每次只下载指定精度目录的模型文件，不要求先下载 BF16。
+下载已发布的四位成品时，按当前分支选择一条命令。下列地址都是内置默认值，`--url` 可以省略。每次只下载指定精度目录的模型文件，不要求先下载 BF16。
 
 ```bash
 source env.sh
@@ -26,6 +26,8 @@ python prepare_quant.py --quant mxfp4 --source download \
   --url hf://Huage001/Economic-MAGI-2/MXFP4
 ```
 
+`main` 分支已内置 `hf://Huage001/Economic-MAGI-2/NVFP4`。当前请按[从 BF16 转换](#从-bf16-转换)准备 NVFP4。成品发布后，准备好 `--aux` 即可运行 `python prepare_quant.py --quant nvfp4 --source download`。
+
 已有本地成品时可直接指定对应目录。未指定 `MAGI2_RR_DIR` 时，保留对 `int4-g64`、相邻 G64 目录、`ckpt/int4` 和旧版 RedRoman 目录的搜索顺序。需要更换版本或配方时请指向新目录。准备好全部依赖后，以下命令可完整离线运行。
 
 ```bash
@@ -37,14 +39,16 @@ MAGI2_SR_SOURCE=local bash example.sh --source local
 
 | 模式 | 缺少成品时的行为 |
 |---|---|
-| `auto`（默认） | 继续未完成的转换，否则按上表的默认来源准备 |
+| `auto`（默认） | 续跑未完成的转换或下载。首次准备时，从对应的 G64、MXFP4 或 NVFP4 子目录下载 |
 | `local` | 立即报缺失文件，不下载，不量化 |
-| `download` | 从 Hub 下载 G64 或 MXFP4 |
+| `download` | 从 Hub 下载已发布的 G64、MXFP4 或 NVFP4 成品 |
 | `quantize` | 从本机 BF16 加载，按需采集激活峰值，转换并保存 |
 
-`MAGI2_INT4_URL` 或 `MAGI2_MXFP4_URL` 可覆盖默认来源，支持 Hugging Face 仓库 ID、`hf://` 路径或 HTTPS 仓库目录链接。留空仍使用内置目录。可用 `--revision`、`MAGI2_INT4_REVISION` 或 `MAGI2_MXFP4_REVISION` 指定修订。下载锁定首次解析的提交，默认并发 16 个文件，`MAGI2_DOWNLOAD_WORKERS` 可调整。中断后重跑原命令。
+NVFP4 与 MXFP4 采用相同的下载流程。若目标修订的权重尚未发布完整，下载会中止。需要从 BF16 本地转换时，使用 `--source quantize`。
 
-两个发布目录的核心文件均为 1152 个专家分片、41 个稠密分片、音频统计和两份索引，共 1196 个。下载后检查分片头和索引。有 `SHA256.json` 时，核对清单覆盖范围并计算两份索引及音频统计的哈希。首次下载时可设置 `MAGI2_VERIFY_HASHES=1` 全量校验，额外读取整套权重。通过校验后才将临时目录改名。
+`MAGI2_INT4_URL`、`MAGI2_MXFP4_URL` 或 `MAGI2_NVFP4_URL` 可覆盖默认来源，支持 Hugging Face 仓库 ID、`hf://` 路径或 HTTPS 仓库目录链接。留空仍使用内置目录。可用 `--revision`、`MAGI2_INT4_REVISION`、`MAGI2_MXFP4_REVISION` 或 `MAGI2_NVFP4_REVISION` 指定修订。下载锁定首次解析的提交，默认并发 16 个文件，`MAGI2_DOWNLOAD_WORKERS` 可调整。中断后重跑原命令。
+
+INT4-G64 和 MXFP4 目录的核心文件均为 1152 个专家分片、41 个稠密分片、音频统计和两份索引，共 1196 个。下载后检查分片头和索引。有 `SHA256.json` 时，核对清单覆盖范围并计算两份索引及音频统计的哈希。首次下载时可设置 `MAGI2_VERIFY_HASHES=1` 全量校验，额外读取整套权重。通过校验后才将临时目录改名。
 
 ## 从 BF16 转换
 
