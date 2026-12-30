@@ -33,7 +33,7 @@ from torch import nn
 from inference.common.magi2_config import ModelConfig, MoEConfig
 from inference.infra import parallel
 from inference.model.hybrid_attention import AttentionPlan, sparse_attention
-from inference.model.teacache import TeaCache
+from inference.model.teacache import TeaCache, _offload_cache
 from inference.model.w8a8_dense import dense_forward
 from inference.model.w8a8_moe import Weight, stage_head, w8a8_ffn, w8a8_ffn_quantized
 from inference.model.w4a8_convrot import W4A8MoEPool, rotate_convrot256, unpack_to_int8_kn, w4a8_dense_forward
@@ -769,6 +769,14 @@ class Magi2Transformer(nn.Module):
         hidden[:, : time_features.shape[-1]] = time_features.to(hidden.dtype)
 
         ctx = ForwardContext(modality, valid, grid=grid, step=step, plan=plan)
+        # SP1 at 720p has a 5.29 GiB [115657,24576] embedding. For host
+        # TeaCache the sorted stream can reuse it throughout the block stack.
+        quant = os.getenv("MAGI2_QUANT") or getattr(self, "_loaded_layer_info", {}).get("quant_mode")
+        long_w8 = (
+            quant == "w8a8" and len(hidden) > 65536
+            and hidden.device.type == "npu" and parallel.world_size() == 1
+        )
+        consume = long_w8 and ctx.identity_perm and _offload_cache(hidden)
 
         def reorder(rows, indices):
             if not ctx.token_chunk:
@@ -782,9 +790,8 @@ class Magi2Transformer(nn.Module):
 
         def run_blocks(rows):
             if ctx.identity_perm:
-                # TeaCache needs its input after the stack returns. Without a
-                # cache the embedding is private and can be consumed directly.
-                if tea is not None and tea.enabled:
+                # Keep a device copy only when TeaCache has no host snapshot.
+                if tea is not None and tea.enabled and not consume:
                     rows = rows.clone()
             else:
                 rows = reorder(rows, ctx.perm)
@@ -803,9 +810,9 @@ class Magi2Transformer(nn.Module):
             try:
                 if pool:
                     pool.begin()
-                # Bound outstanding block-sparse workspaces on long INT4 clips.
+                # Bound outstanding block-sparse workspaces on long clips.
                 pace = (
-                    os.environ.get("MAGI2_QUANT") == "int4"
+                    (os.environ.get("MAGI2_QUANT") == "int4" or long_w8)
                     and rows.device.type == "npu"
                     and valid > 65536
                     and ctx.stage == "block"
@@ -825,7 +832,8 @@ class Magi2Transformer(nn.Module):
             return rows if ctx.identity_perm else reorder(rows, ctx.inv_perm)
 
         if tea is not None and tea.enabled:
-            hidden = tea.apply(hidden, step=step, row_start=start, stage=ctx.stage, compute=run_blocks)
+            hidden = tea.apply(hidden, step=step, row_start=start, stage=ctx.stage, compute=run_blocks,
+                               consume_input=consume)
         else:
             hidden = run_blocks(hidden)
         return parallel.gather_rows(self.post_adapter(hidden, modality))

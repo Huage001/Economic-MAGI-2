@@ -139,8 +139,9 @@ class TeaCache:
         row_start: int,
         stage: str,
         compute: Callable[[torch.Tensor], torch.Tensor],
+        consume_input: bool = False,
     ) -> torch.Tensor:
-        """Wrap the block stack before the output adapter. compute must not mutate hidden."""
+        """Wrap the block stack. Only consume_input permits compute to overwrite hidden."""
         if not 0 <= step < self.steps:
             raise ValueError("TeaCache takes zero-based denoising steps")
         if step == 0:
@@ -151,6 +152,9 @@ class TeaCache:
             raise ValueError("expected a [local_rows, time_channels + content_channels] input")
 
         offload_cpu = _offload_cache(hidden)
+        save = 4 <= step < self.steps - 2
+        if consume_input and not offload_cpu:
+            raise ValueError("consume_input requires host-side TeaCache")
         # All ranks always evaluate steps 1..4, the first sparse step (5), and
         # the final denoise. Never reuse across attention schedules or requests.
         last = step == self.steps - 1
@@ -193,14 +197,20 @@ class TeaCache:
             self._accumulated = 0.0
             if offload_cpu and self._stage != stage:
                 torch.npu.empty_cache()
+            # A long, already sorted embedding can serve as the stream buffer.
+            # Save the pristine input on the host before compute overwrites it.
+            if consume_input and save:
+                self._previous = hidden.detach().to("cpu", copy=True)
             result = compute(hidden)
-            if 4 <= step < self.steps - 2:
-                residual = (result - hidden).detach()
+            if save:
+                original = self._previous.to(result.device) if consume_input else hidden
+                residual = (result - original).detach()
                 self._residual = residual.cpu() if offload_cpu else residual
-                del residual
+                del residual, original
 
-        if 4 <= step < self.steps - 2:
-            self._previous = hidden.detach().cpu() if offload_cpu else hidden.detach().clone()
+        if save:
+            if skip or not consume_input:
+                self._previous = hidden.detach().cpu() if offload_cpu else hidden.detach().clone()
         else:
             self._previous = self._residual = None
         self._stage, self._row_start = stage, row_start
