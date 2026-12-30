@@ -71,6 +71,22 @@ class Placement(unittest.TestCase):
         self.assertIsNone(head.gate.inv)
         self.assertEqual(keys, list(m.state_dict()))
 
+    def test_streaming_lending_and_ring_space(self):
+        m = model()
+        pool = m._expert_pool = NS(is_rr_pool=True, refresh=Mock(), release_workspace=Mock(),
+                                   workspace_gib=lambda n: min(2, n))
+        state = Int4Residency(m, DEVICE)
+        state.sizes[:] = [1] * 4
+        free = lambda: 5 - len(state.resident)
+        self.assertEqual(state.restore(2, free), 1)
+        self.assertEqual(state.restore(1, free), 3)
+        pool.refresh.reset_mock()
+        self.assertEqual(state.lend(5, free), 5)
+        pool.refresh.assert_called_once()
+        self.assertEqual(state.restore(1, free), 4)
+        self.assertEqual(pool.release_workspace.call_count, 4)
+        self.assertEqual(m._rr_resident_heads, 4)
+
     def test_floor_and_allocator_rounding(self):
         m = model()
         state = Int4Residency(m, DEVICE)

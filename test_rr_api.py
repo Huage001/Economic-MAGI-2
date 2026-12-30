@@ -11,10 +11,16 @@ from inference.server import api_server
 
 class RedRomanApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.configure()
+
+    def configure(self, nvfp4=False):
         self.submit = Mock(return_value=SimpleNamespace(job_id="test-job", status="queued"))
         dispatcher = SimpleNamespace(needs_restart=False, jobs={}, started_ts=time.time(), submit=self.submit)
         layers = [SimpleNamespace(rr_heads=[None, None]) for _ in range(36)]
         model = SimpleNamespace(_expert_pool=False, _rr_resident_heads=68, modules=lambda: iter(layers))
+        if nvfp4:
+            model._is_nvfp4 = True
+            model._expert_pool = SimpleNamespace(is_rr_pool=True, stats=lambda: dict(resident_heads=68, streamed_heads=4))
         pipeline = SimpleNamespace(device="cpu", model=model, pp_text_encoder=None)
         app = api_server._create_app(dispatcher, pipeline, load_sec=1)
         routes = {(r.method, r.resource.canonical): r.handler for r in app.router.routes()}
@@ -41,6 +47,18 @@ class RedRomanApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["expert_pool"], {
             "type": "RedRomanW4A16", "resident_heads": 68, "streamed_heads": 4, "total_local_heads": 72,
         })
+
+    async def test_nvfp4_health_and_model_guard(self):
+        self.configure(nvfp4=True)
+        cuda = SimpleNamespace(memory_allocated=lambda _: 0, mem_get_info=lambda _: (1, 2),
+                               get_device_name=lambda _: "test")
+        with patch.object(api_server.torch, "cuda", cuda):
+            response = json.loads((await self.health(None)).body)
+        self.assertEqual(response["quant"], "nvfp4")
+        self.assertEqual(response["expert_pool"]["streamed_heads"], 4)
+        self.assertEqual((await self.post(quant="int4")).status, 409)
+        self.assertEqual((await self.post(quant="nvfp4")).status, 202)
+        self.submit.assert_called_once()
 
     async def test_quant_mismatch_rejected_before_enqueue(self):
         response = await self.post(quant="w8a8")

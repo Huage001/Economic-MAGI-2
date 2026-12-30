@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
-from ltx_int8 import Int8ConvRotLinear, _dynamic_quant, _int_mm
+from ltx_int8 import Int8ConvRotLinear, _dynamic_quant, _fused_convrot256, _int_mm
 
 
 def _finish(y, bias, group):
@@ -138,8 +138,12 @@ class _RowInt8(Int8ConvRotLinear):
     """Quantize with a global row scale, then reduce integers before rounding."""
 
     def _project(self, x):
-        x = self._rotate(x)
-        peak = x.abs().amax(dim=-1, keepdim=True).float().contiguous()
+        rotated = _fused_convrot256(x, self.group_size, quantize=False)
+        if rotated is None:
+            x = self._rotate(x)
+            peak = x.abs().amax(dim=-1, keepdim=True).float().contiguous()
+        else:
+            x, peak = rotated
         dist.all_reduce(peak, op=dist.ReduceOp.MAX, group=self.tp_group)
         q, scale = _dynamic_quant(x, peak)
         acc = _int_mm(q, self._weight_kn())

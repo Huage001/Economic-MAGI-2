@@ -1,7 +1,7 @@
 """RedRoman s4-g64 loader adapted for CUDA and the MAGI-2 chain.
 
-The eight ranks each own two full MoE heads per layer. Register all expert
-tensors as buffers to support moving individual heads off device for SR.
+Each rank owns complete MoE heads. cuda_stream defers staging until the
+non-expert models have established their memory budgets.
 """
 
 from __future__ import annotations
@@ -43,7 +43,15 @@ def _slice(root, desc, key, shape, first, count, device):
     if meta["shape"] != list(shape) or first < 0 or count <= 0 or first + count > total:
         raise ValueError(f"{key}: bad head geometry")
     bank = Bank(count, n, k, 0, desc["smooth"], device=device)
-    fields = dict(bank.named_buffers())
+    _fill_bank(root, desc, key, shape, first, count, dict(bank.named_buffers()))
+    return bank
+
+
+def _fill_bank(root, desc, key, shape, first, count, fields, *, reader=None):
+    meta = desc["banks"][key]
+    total, n, k = shape
+    if meta["shape"] != list(shape) or first < 0 or count <= 0 or first + count > total:
+        raise ValueError(f"{key}: bad head geometry")
     cursor = 0
     for a, b, filename in meta["parts"]:
         if cursor != a or not a < b <= total:
@@ -52,22 +60,27 @@ def _slice(root, desc, key, shape, first, count, device):
         lo, hi = max(a, first), min(b, first + count)
         if lo >= hi:
             continue
-        with safe_open(
-            str(confined(root, filename)), framework="pt", device="cpu"
-        ) as f:
+        path = confined(root, filename)
+        with safe_open(str(path), framework="pt", device="cpu") as f:
             if set(f.keys()) != set(fields):
                 raise ValueError(f"{filename}: invalid fields")
             for field, dest in fields.items():
                 view = f.get_slice(field)
                 if view.get_shape() != [b - a, *dest.shape[1:]]:
                     raise ValueError(f"{filename}: invalid {field} shape")
-                part = view[lo - a : hi - a]
-                if part.dtype != dest.dtype:
+                src_dtype = torch.uint8 if field == "q" else torch.bfloat16
+                if view.get_dtype() != ("U8" if field == "q" else "BF16"):
                     raise ValueError(f"{filename}: invalid {field} dtype")
-                dest[lo - first : hi - first].copy_(part)
+                target = dest[lo - first : hi - first]
+                if reader is not None and field == "q":
+                    reader(path, target, lo-a, b-a)
+                else:
+                    part = view[lo - a : hi - a]
+                    if part.dtype != src_dtype:
+                        raise ValueError(f"{filename}: invalid {field} dtype")
+                    target.copy_(part)
     if cursor != total:
         raise ValueError(f"{key}: incomplete bank")
-    return bank
 
 
 class PackedInt4Bank(nn.Module):
@@ -166,22 +179,30 @@ def _run_w4a16_chunk(xp, pp, idp, gate, down, num_experts, dt, out_dtype):
 
 @torch.no_grad()
 def _run_head(self, x, probs, ids, h, pool=None):
-    if pool is not None:
+    if pool is not None and not getattr(pool, "is_rr_pool", False):
         raise RuntimeError("INT4 requires the BF16/W8 expert pool to be disabled")
-    if not len(x):
-        return torch.empty_like(x)
     head = self.rr_heads[h]
-    gate, down, transform = head.for_device(x.device)
+    gate, down, transform = pool.take(head) if pool is not None else head.for_device(x.device)
+    if not len(x):
+        if pool is not None:
+            pool.release(head)
+        return torch.empty_like(x)
     if transform is not None:
         x = x @ transform.to(dtype=x.dtype)
     args = gate, down, self.num_experts, head.compute_dtype, x.dtype
     step = _step_chunk(self, len(x))
+    run = _run_w4a16_chunk
+    if getattr(head, "nvfp4", False):
+        from .nvfp4 import run_chunk as run
     if step >= len(x):
-        return _run_w4a16_chunk(x, probs, ids, *args)
-    out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
-    for start in range(0, len(x), step):
-        part = slice(start, start + step)
-        out[part] = _run_w4a16_chunk(x[part], probs[part], ids[part], *args)
+        out = run(x, probs, ids, *args)
+    else:
+        out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+        for start in range(0, len(x), step):
+            part = slice(start, start + step)
+            out[part] = run(x[part], probs[part], ids[part], *args)
+    if pool is not None:
+        pool.release(head)
     return out
 
 
@@ -199,7 +220,9 @@ def _experts_rr(self, x, probs, ids, pool=None):
 
 
 def settings():
-    for key, expected in (("MAGI2_RR_ENGINE", "w4a16"), ("MAGI2_RR_MODE", "resident"), ("MAGI2_RR_BITS", "16")):
+    if os.getenv("MAGI2_RR_ENGINE", "cuda_stream").strip().lower() not in ("cuda_stream", "w4a16"):
+        raise ValueError("MAGI2_RR_ENGINE must be cuda_stream or w4a16")
+    for key, expected in (("MAGI2_RR_MODE", "resident"), ("MAGI2_RR_BITS", "16")):
         if os.getenv(key, expected).strip().lower() != expected:
             raise ValueError(f"This INT4 backend requires {key}={expected}")
     dtype = os.getenv("MAGI2_RR_DTYPE", "fp16").strip().lower()
@@ -208,17 +231,27 @@ def settings():
     dense8 = os.getenv("MAGI2_W8A8_DENSE", "1")
     if dense8 not in ("0", "1"):
         raise ValueError("MAGI2_W8A8_DENSE must be 0 or 1")
+    if os.getenv("MAGI2_QUANT") == "nvfp4":
+        from .nvfp4 import settings as nv_settings
+        nv_settings()
+        if os.getenv("MAGI2_RR_ENGINE", "cuda_stream").strip().lower() != "cuda_stream":
+            raise ValueError("NVFP4 requires the cuda_stream engine")
+        return torch.bfloat16, dense8 == "1"
     return (torch.float16 if dtype == "fp16" else torch.bfloat16), dense8 == "1"
 
 
 def bind_moe(moe, name, root, desc, device, *, compute_dtype):
     if compute_dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("W4A16 requires FP16 or BF16 activations")
-    moe.rr_dtype = compute_dtype
+    bind_methods(moe, compute_dtype)
     valid = range(moe.head_start, min(moe.head_start + moe.local_heads, moe.num_heads))
     moe.rr_heads = nn.ModuleList(
         PackedHead(root, desc, name, moe, h, device, compute_dtype=compute_dtype) for h in valid
     )
+
+
+def bind_methods(moe, compute_dtype):
+    moe.rr_dtype = compute_dtype
     moe._run_head = MethodType(_run_head, moe)
     moe._experts = MethodType(_experts_rr, moe)
 
@@ -281,33 +314,36 @@ def load_model(config, ckpt_dir, device):
     from inference.utils import print_rank_0
 
     root, device = Path(ckpt_dir).resolve(), torch.device(device)
-    if device.type != "cuda" or parallel.world_size() != 8:
-        raise ValueError("RedRoman W4A16 requires 8 CUDA ranks")
+    engine = os.getenv("MAGI2_RR_ENGINE", "cuda_stream").strip().lower()
+    supported = (8,) if engine == "w4a16" else (1, 2, 4, 8)
+    if device.type != "cuda" or parallel.world_size() not in supported:
+        raise ValueError(f"RedRoman {engine} requires CUDA ranks in {supported}")
     dt, dense8 = settings()
-    desc = manifest(root)
+    nvfp4 = os.getenv("MAGI2_QUANT") == "nvfp4"
+    if nvfp4:
+        from .nvfp4 import manifest as nv_manifest
+        desc = nv_manifest(root)
+    else:
+        desc = manifest(root)
     model, owners, by_file = layout(config, root, desc)
+    model._is_nvfp4 = nvfp4
     model.pre_adapter.rope.to_empty(device=device)
     model.reset_buffers()
     load_dense(model, by_file, device, dense8)
     torch.cuda.empty_cache()
     dense = sum(t.nbytes for t in (*model.parameters(), *model.buffers()))
-    print_rank_0(
-        f"[RedRoman] dense8={dense8}, dense={dense / 2**30:.3f} GiB, W4A16 {dt}, resident"
-    )
-    used = heads = 0
-    for i, (name, m) in enumerate(owners, 1):
-        bind_moe(m, name, root, desc, device, compute_dtype=dt)
-        used += sum(t.nbytes for t in m.rr_heads.buffers())
-        heads += len(m.rr_heads)
-        if i % 6 == 0 or i == len(owners):
-            print_rank_0(
-                f"[RedRoman] {i}/{len(owners)} MoE layers, {heads} heads, {used / 2**30:.3f} GiB/rank"
-            )
+    label = "NVFP4-H32 W4A4" if nvfp4 else "RedRoman W4A16"
+    print_rank_0(f"[{label}] dense8={dense8}, dense={dense / 2**30:.3f} GiB, output={dt}, {engine}")
+    if engine == "cuda_stream":
+        model._rr_pending = (root, desc, owners, dt)
+    else:
+        for name, m in owners:
+            bind_moe(m, name, root, desc, device, compute_dtype=dt)
+        model._rr_resident_heads = sum(len(m.rr_heads) for _, m in owners)
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise RuntimeError("unmaterialized tensors after loading RedRoman weights")
-    model._rr_resident_heads = heads
     model._loaded_layer_info = dict(
         total_layers=config.num_layers, real_layers=config.num_layers, reused_layers=[],
-        partial=False, quant_mode="int4_redroman", expert_dtype=str(dt), dense8=dense8,
+        partial=False, quant_mode="nvfp4" if nvfp4 else "int4_redroman", engine=engine, expert_dtype=str(dt), dense8=dense8,
     )
     return model.eval().requires_grad_(False)

@@ -62,13 +62,17 @@ python opt/preflight.py --complete
 MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 ```
 
+### 可选的四位专家
+
+[RedRoman W4A16](INT4.md) 和 [NVFP4 W4A4](NVFP4.md) 均使用独立的权重目录。已有成品时只需另备 Qwen 和音视频 VAE。NVFP4 支持在启动时自动校准转换，也可配置下载源。成品目录约 278 GiB，校准和转换的临时空间另计。
+
 ## 3. 可选的 MAGI W4A8 ConvRot
 
 加载器支持 `mesmertech/MAGI-2-W4A8-ConvRot` 对应的压缩格式。另建一套 `MAGI2_CKPT_ROOT`，将压缩版 `model.safetensors.index.json` 和索引引用的全部分片放到其中的 `base/`。保留原始 `base/audio_latent_stats.safetensors`，其余四个模型目录可链接到第 2 节中准备好的目录。避免把两套索引和分片混放。
 
 [加载器](../opt/inference/infra/checkpoint.py) 通过索引的 `.comfy_quant` 键识别格式。每个量化投影的 `.weight`、`.weight_s_rel`、`.weight_s_channel`、`.weight_codebook` 和 `.comfy_quant` 需在同一分片。元数据要求 `format=asym_w4a8_int8`、`convrot=true`、`convrot_groupsize=256`。其他 INT4 格式不能直接替换，修改 W8A8 开关也不会生成这套权重。
 
-W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8 与 RedRoman INT4。使用 ConvRot 时，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
+W4A8 ConvRot 使用独立的专家池。目前常驻超分支持默认 W8A8、RedRoman INT4 和 NVFP4。使用 ConvRot 时，请用 `MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start` 调试原片。`fetch.py --check`、`opt/preflight.py --complete`、`sr/run_sr.sh check` 以及 `opt/run_fast.sh` 的正常推理流程都会检查原始清单，无法用它们验证只含 W4A8 分片的目录。
 
 ## 4. UniLatent 和两个 Wan VAE
 

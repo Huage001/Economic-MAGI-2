@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Persistent MAGI-2 service. W8A8 uses four or eight devices, RedRoman INT4 requires eight.
+# W8A8 uses 4/8 GPUs. RedRoman INT4 and NVFP4 use 1/2/4/8 GPUs. Resident SR uses 8.
 # Usage:
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
 #   MAGI2_DEVICES=3,4,5,6 bash opt/serve_magi2.sh start           # 4 cards (leaves GPUs 0,1,2,7 free e.g. for LTX-2.5 SR)
@@ -30,7 +30,7 @@ export MAGI2_TEACACHE_THRESHOLD="${MAGI2_TEACACHE_THRESHOLD:-0.25}"
 export MAGI2_TEACACHE_MAX_SKIP="${MAGI2_TEACACHE_MAX_SKIP:-1}"
 export MAGI2_W8A8="${MAGI2_W8A8:-1}"
 export MAGI2_W8A8_DENSE="${MAGI2_W8A8_DENSE:-1}"
-export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE:-$MAGI2_HOME/.cache/w8a8-cuda}"
+export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE-$MAGI2_HOME/.cache/w8a8-cuda}"
 export MAGI2_BF16_RMSNORM="${MAGI2_BF16_RMSNORM:-1}"
 export MAGI2_MHC_PROJ_BF16="${MAGI2_MHC_PROJ_BF16:-1}"
 export MAGI2_MHC_MIX_CUDA="${MAGI2_MHC_MIX_CUDA:-1}"
@@ -83,11 +83,11 @@ if [[ "$MAGI2_RESIDENT_SR" == 1 ]]; then
 fi
 
 check_devices() {
-    source "$MAGI2_HOME/devices.sh"
     if [[ "$MAGI2_RESIDENT_SR" == 1 && "$NPROC" != 8 ]]; then
         echo "Resident SR requires eight GPUs" >&2
         exit 64
     fi
+    source "$MAGI2_HOME/devices.sh"
 }
 
 cmd="${1:-status}"
@@ -97,11 +97,10 @@ case "$cmd" in
             echo "MAGI-2 API already running (PID $(cat "$PID_FILE")). Use restart or stop."
             exit 0
         fi
-        if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
-            (( NPROC == 8 )) || { echo 'RedRoman INT4 requires eight devices' >&2; exit 64; }
+        check_devices
+        if [[ "${MAGI2_QUANT:-}" == int4 || "${MAGI2_QUANT:-}" == nvfp4 ]]; then
             prepare_int4
         fi
-        check_devices
         echo "Starting MAGI-2 API on ${NPROC} GPUs ($MAGI2_DEVICES) -> http://${MAGI2_API_HOST}:${MAGI2_API_PORT}"
         nohup python -m torch.distributed.run --standalone --nproc_per_node="$NPROC" \
             --module inference.server.api_server \

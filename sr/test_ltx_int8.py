@@ -2,10 +2,12 @@
 
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -15,6 +17,7 @@ from ltx_stage import enable_eager_compat
 enable_eager_compat()
 from ltx_core.loader.sd_ops import SDOps
 from ltx_core.model.transformer.attention import Attention
+import ltx_int8
 from ltx_int8 import ConvRotBuilder, Int8ConvRotLinear, SimpleBuilder, prepare_prompt_encoder
 
 
@@ -41,6 +44,12 @@ class TinyPrompt:
         model.audio_connector = nn.Linear(8, 8, bias=False)
         model.feature_extractor = nn.Linear(8, 8, bias=False)
         return model
+
+
+class TinyAttention:
+    @classmethod
+    def from_metadata(cls, metadata):
+        return Attention(8, heads=2, dim_head=4, apply_gated_attention=True)
 
 
 class Int8Tests(unittest.TestCase):
@@ -119,6 +128,103 @@ class Int8Tests(unittest.TestCase):
         self.assertEqual(model.audio_connector.weight.dtype, torch.int8)
         self.assertEqual(model.feature_extractor.weight.dtype, torch.bfloat16)
         self.assertEqual(model.audio_connector(torch.ones(8, dtype=torch.bfloat16)).shape, (8,))
+
+    def _make_attention(self):
+        state = TinyAttention.from_metadata({}).state_dict()
+        for name in ("to_q", "to_k", "to_v", "to_gate_logits"):
+            weight = torch.randint(-127, 128, state[name + ".weight"].shape, dtype=torch.int8)
+            state.update(quantized(name, weight))
+        save_file(state, self.path)
+        return ConvRotBuilder(TinyAttention, (self.path,), compute_dtype=torch.float32).build()
+
+    @torch.inference_mode()
+    def test_attention_quantization_scope(self):
+        attn = self._make_attention()
+        self.assertEqual(ltx_int8._attach_attention_quant_cache(attn), 0)
+        x = torch.randn(1, 8, 7).transpose(1, 2)
+        context = torch.randn(1, 5, 8)
+        for ctx, chunk, expected, budget in ((None, 8, 1, 1), (context, 8, 2, 1),
+                                             (None, 3, 3, 1), (context, 3, 5, 1), (None, 3, 12, 0)):
+            with self.subTest(cross=ctx is not None, chunk=chunk, budget=budget), patch.dict(
+                os.environ, LTX_INT8_CHUNK=str(chunk), LTX_SHARED_QUANT_MIB=str(budget), LTX_SHARED_QUANT="0"
+            ):
+                reference = attn(x, context=ctx)
+                os.environ["LTX_SHARED_QUANT"] = "1"
+                with patch.object(ltx_int8, "_dynamic_quant", wraps=ltx_int8._dynamic_quant) as quant:
+                    result = attn(x, context=ctx)
+                    self.assertEqual(quant.call_count, expected)
+                    self.assertTrue(torch.equal(result, reference))
+                    self.assertFalse(ltx_int8._QUANT_SCOPES.get())
+                    x.add_(0.5)
+                    attn(x, context=ctx)
+                    self.assertEqual(quant.call_count, expected*2)
+
+    def test_attention_failure_and_different_groups(self):
+        attn = self._make_attention()
+        x = torch.randn(1, 4, 8)
+        attn.to_q.group_size = 0
+        with patch.dict(os.environ, LTX_SHARED_QUANT="1", LTX_SHARED_QUANT_MIB="1", LTX_INT8_CHUNK="32"):
+            with patch.object(attn.to_q, "forward", side_effect=RuntimeError("projection failed")):
+                with self.assertRaisesRegex(RuntimeError, "projection failed"):
+                    attn(x)
+            self.assertFalse(ltx_int8._QUANT_SCOPES.get())
+            with patch.object(ltx_int8, "_dynamic_quant", wraps=ltx_int8._dynamic_quant) as quant:
+                actual = attn(x)
+                self.assertEqual(quant.call_count, 2)
+            with patch.dict(os.environ, LTX_SHARED_QUANT="0"):
+                self.assertTrue(torch.equal(attn(x), actual))
+
+    def test_convrot_fallback_and_strict_mode(self):
+        x = SimpleNamespace(device=torch.device("cuda:0"), is_cuda=True, dtype=torch.bfloat16,
+                            size=lambda axis: 512)
+        op = Mock(side_effect=RuntimeError("compiler unavailable"))
+        with patch.dict(os.environ, LTX_CONVROT_FUSED="auto"), patch.object(
+            ltx_int8, "_FAILED_FUSIONS", set()
+        ), patch.dict(sys.modules, {"ltx_convrot": SimpleNamespace(convrot256=op)}), patch.object(
+            torch.cuda, "get_device_capability", return_value=(8, 0)
+        ):
+            with self.assertWarnsRegex(RuntimeWarning, "compiler unavailable"):
+                self.assertIsNone(ltx_int8._fused_convrot256(x, 256, quantize=True))
+            self.assertIsNone(ltx_int8._fused_convrot256(x, 256, quantize=True))
+            self.assertEqual(op.call_count, 1)
+            with patch.dict(os.environ, LTX_CONVROT_FUSED="1"):
+                with self.assertRaisesRegex(RuntimeError, "compiler unavailable"):
+                    ltx_int8._fused_convrot256(x, 256, quantize=True)
+            op.side_effect = torch.cuda.OutOfMemoryError("out of memory")
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                ltx_int8._fused_convrot256(x, 256, quantize=False)
+
+    @unittest.skipUnless(os.environ.get("LTX_TEST_CUDA"), "set LTX_TEST_CUDA=cuda:0 for Triton parity")
+    @torch.inference_mode()
+    def test_fused_convrot256_parity(self):
+        device = torch.device(os.environ["LTX_TEST_CUDA"])
+        with patch.dict(os.environ, LTX_CONVROT_FUSED="1"):
+            for dtype in (torch.bfloat16, torch.float16):
+                for m, k in ((0, 256), (1, 256), (19, 512), (17, 3072), (9, 4096), (7, 8192), (5, 16384)):
+                    x = torch.randn(k, m, device=device, dtype=dtype).t()
+                    if m > 0:
+                        x[0].zero_()
+                    if m > 1:
+                        x[1] *= 1e-4
+                        if dtype == torch.bfloat16:
+                            x[2] *= 1e4
+                    q, scale = ltx_int8._fused_convrot256(x, 256, quantize=True)
+                    rotated, peak = ltx_int8._fused_convrot256(x, 256, quantize=False)
+                    self.assertEqual((q.shape, scale.shape), ((m, k), (m, 1)))
+                    self.assertEqual((q.dtype, scale.dtype), (torch.int8, torch.float32))
+                    self.assertEqual(rotated.dtype, x.dtype)
+                    ref_q, ref_scale = ltx_int8._dynamic_quant(rotated, peak)
+                    torch.testing.assert_close(scale, ref_scale, rtol=2e-7, atol=0)
+                    if not m:
+                        continue
+                    # Fast CUDA division can straddle a half-integer boundary.
+                    self.assertLessEqual((q.int() - ref_q.int()).abs().max().item(), 1)
+                    self.assertEqual(q[0].abs().max().item(), 0)
+                    h = ltx_int8._rotation(256, "cpu", torch.float32)
+                    ref = (x.cpu().float().reshape(-1, 256) @ h).reshape(m, k)
+                    actual = q.float().cpu() * scale.cpu()
+                    rel = (actual - ref).norm(dim=1) / ref.norm(dim=1).clamp_min(1e-20)
+                    self.assertLess(rel.max().item(), 0.03, (dtype, m, k))
 
     @unittest.skipUnless(os.environ.get("LTX_TEST_CUDA"), "set LTX_TEST_CUDA=cuda:0 for hardware parity")
     @torch.inference_mode()

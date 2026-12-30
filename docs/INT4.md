@@ -1,4 +1,4 @@
-# RedRoman INT4 八卡推理
+# RedRoman INT4 推理
 
 选择 `--quant int4` 后，MAGI 的路由专家使用 W4A16，权重按有符号 4 bit 存储，每 64 个值共享一个缩放系数，激活默认 FP16。支持的其余大矩阵默认做动态 W8A8。Qwen、音视频编解码器和超分继续使用各自原有的精度。默认启动仍为 W8A8。
 
@@ -37,7 +37,7 @@ $MAGI2_CKPT_ROOT/
 
 后四个目录沿用[权重说明第 2 节](WEIGHTS.md)。INT4 直接加载已转换的 DiT，无需安装原始 41 个 DiT 分片或生成 W8A8 专家缓存。`fetch.py --check` 对应原始清单。超分还需准备[第 4 至 6 节](WEIGHTS.md)对应文件。
 
-`--plan` 不加载模型文件。`--check` 核对分片、张量元数据、八卡布局和默认 Qwen、EAR、Turbo VAE 文件大小，不会遍历全部权重字节。若要核对**本次验收的同一份权重**，可在 Linux 上执行以下可选步骤，完整读取约 264.3 GiB。重新转换后，序列化元数据或分片方式的变化也会导致哈希不同。
+`--plan` 不加载模型文件。`--check` 核对分片、张量元数据、所选卡数的布局和默认 Qwen、EAR、Turbo VAE 文件大小，不会遍历全部权重字节。若要核对**本次验收的同一份权重**，可在 Linux 上执行以下可选步骤，完整读取约 264.3 GiB。重新转换后，序列化元数据或分片方式的变化也会导致哈希不同。
 
 ```bash
 manifest="$PWD/tools/redroman/weights.sha256"
@@ -85,9 +85,35 @@ python generate.py --quant int4 --prompt "A fox in snow." --resolution 256p \
 
 超分参数和提前预测 x0 的规则见[调用说明](USAGE.md)。客户端和服务使用同一代码目录与 `MAGI2_API_PORT`。客户端的 `--quant` 和 HTTP 请求中的 `"quant":"int4"` 用于核对已加载模型。省略时可跟随当前服务。直接请求与服务不符时返回 HTTP 409。更换模型需在对应权重已备好时重启，例如 `export MAGI2_QUANT=w8a8` 后执行 `bash opt/serve_magi2.sh restart`。用 `bash opt/serve_magi2.sh stop` 关闭。
 
+## 专家常驻与预取
+
+RedRoman INT4 和 [NVFP4](NVFP4.md) 共用 `MAGI2_RR_ENGINE=cuda_stream`。MAGI 原片支持 1、2、4、8 卡。1、2 卡默认流式加载 Qwen 线性层，4、8 卡默认分段 W8A8。集成超分仍需 8 卡。可用下列命令检查规划，原版八卡全常驻路径只适用于 W4A16。
+
+```bash
+MAGI2_DEVICES=0,1 bash run.sh --quant int4 --plan
+MAGI2_DEVICES=0,1,2,3 bash run.sh --quant int4 --plan
+MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_RR_ENGINE=w4a16 bash run.sh --quant int4 --plan
+# 可选，在 Linux 上用 rustc 编译一次
+bash rust/build_reader.sh
+MAGI2_RR_READER=rust bash run.sh --quant int4 --check
+```
+
+先加载稠密层、文本和编解码器。八卡常驻超分还会先预热 LTX 和映射器，再按实际空闲显存安放完整专家头。每个头的打包权重和缩放系数放在连续缓冲区中。未常驻的头留在主机，独立 CUDA 流在计算期间预取后续头。少卡模式可能需要数百 GiB 主机内存，速度受主机到 GPU 带宽影响。
+
+| 变量 | 默认值和作用 |
+| --- | --- |
+| `MAGI2_RR_RESERVE_GIB` | 按 1、2、4、8 卡分别保留 20、16、14、10.5 GiB 供推理使用 |
+| `MAGI2_RR_PREFETCH` | 预取槽位 1 至 4，默认 2。全常驻时不分配 |
+| `MAGI2_RR_PIN` | 默认 1，尝试使用锁页内存，分配失败则告警并回退。设 0 可禁用 |
+| `MAGI2_RR_LOAD_THREADS` | 每进程默认 8、4、2、2 个读线程，对应 1、2、4、8 卡 |
+| `MAGI2_RR_READER` | 默认 `auto`，编译后使用 Rust 直接读取打包字节。可指定 `rust` 或 `safetensors` |
+| `MAGI2_RR_HIDDEN_MIB` | W4A16 Triton 中间激活分块预算，默认 256 MiB，设 0 关闭分块 |
+
+Rust 负责 Linux 文件读取。CUDA 负责传输和推理。服务 `/health` 中的 `expert_pool` 包含首卡常驻头数、主机头数、预取槽数和累计复制字节数。
+
 ## 显存和验证
 
-当前布局要求单机八卡 SP8、EP8。36 层 MoE 每层 16 个专家头，每卡持有 2 个，共 72 个。参考权重每卡约 28.69 GiB 专家和 17.94 GiB 其他 DiT 权重，合计 **46.63 GiB 静态占用**。峰值还包括通信、工作区、激活、Qwen、VAE 和可选超分。可以用 `MAGI2_RR_CHUNK_MAX` 和 `MAGI2_RR_CHUNK_MAX_720P` 调小工作分块，默认分别为 32768 和 20480。后者按 token 数触发。
+以单机八卡 SP8、EP8 为例。36 层 MoE 每层 16 个专家头，每卡持有 2 个，共 72 个。参考权重每卡约 28.69 GiB 专家和 17.94 GiB 其他 DiT 权重，合计 **46.63 GiB 静态占用**。峰值还包括通信、工作区、激活、Qwen、VAE 和可选超分。可以用 `MAGI2_RR_CHUNK_MAX` 和 `MAGI2_RR_CHUNK_MAX_720P` 调小工作分块，默认分别为 32768 和 20480。后者按 token 数触发。
 
 超分阶段按需要将完整的打包专家头移到主机内存，空闲后按显存余量恢复。未恢复的头在前向按需传入，避免反复读盘和重打包。查看 `/health` 的 `expert_pool` 与 `resident_sr.int4`，并给主机镜像预留内存。大分辨率或长视频仍可能超出显存。
 

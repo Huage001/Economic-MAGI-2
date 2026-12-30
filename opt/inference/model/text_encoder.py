@@ -17,6 +17,7 @@ text placeholder, the waveform reaches the DiT through the audio VAE.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import os
 import subprocess
@@ -137,6 +138,8 @@ class JointTextEncoder:
         # Never put the full encoder on rank 0 alongside the DiT, even if a custom config disables offload.
         self.device = torch.device("cpu")
         self.projection_device = target if mode == "stream" else self.device
+        self.cache_max = max(0, int(os.getenv("MAGI2_TEXT_CACHE_SIZE", "64")))
+        self._cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         dtype = torch.bfloat16 if mode == "stream" else torch.float32
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
         self.model = Qwen3_5Model.from_pretrained(
@@ -238,13 +241,21 @@ class JointTextEncoder:
             image_grid_thw=inputs.get("image_grid_thw"),
             video_grid_thw=inputs.get("video_grid_thw"),
             attention_mask=inputs["attention_mask"],
-            mm_token_type_ids=inputs["mm_token_type_ids"],
+            mm_token_type_ids=inputs.get("mm_token_type_ids"),
         )
+        # With inputs_embeds only, Qwen may otherwise reuse the previous
+        # multimodal request's rope_deltas on an unrelated text-only prompt.
+        if positions is None:
+            positions = torch.arange(ids.shape[1], device=ids.device).expand_as(ids)
         return embeds, positions
 
     @torch.inference_mode()
     def encode(self, prompt: str, groups: list[dict]) -> torch.Tensor:
         """[L, 5120] bf16 features of the prompt tokens (on the host)."""
+        key = _prompt_cache_key(prompt, groups) if self.cache_max else None
+        if key is not None and key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key].clone()
         inputs, prompt_start = self._inputs(prompt, groups)
         inputs = {
             k: v if k.startswith("pixel_values") else v.to(self.device)
@@ -263,6 +274,10 @@ class JointTextEncoder:
         feature = result.hidden_states[-3][0, prompt_start:].to(device="cpu", dtype=torch.bfloat16, copy=True)
         if not torch.isfinite(feature).all():
             raise ValueError("the text encoder returned nonfinite features")
+        if key is not None:
+            self._cache[key] = feature.clone()
+            while len(self._cache) > self.cache_max:
+                self._cache.popitem(last=False)
         return feature
 
 
@@ -327,7 +342,6 @@ class DistributedPPTextEncoder:
 
     def __init__(self, model_path: str, device: torch.device, mode: str = "pp_w8a8") -> None:
         import gc
-        from collections import OrderedDict
         import transformers
         from transformers import AutoProcessor, Qwen3_5Model
         from inference.infra import parallel
@@ -435,7 +449,7 @@ class DistributedPPTextEncoder:
             image_grid_thw=inputs.get("image_grid_thw"),
             video_grid_thw=inputs.get("video_grid_thw"),
             attention_mask=inputs["attention_mask"],
-            mm_token_type_ids=inputs["mm_token_type_ids"],
+            mm_token_type_ids=inputs.get("mm_token_type_ids"),
         )
         if isinstance(pos_ids, tuple):
             pos_ids = pos_ids[0]

@@ -238,6 +238,8 @@ def _execute_task(pipeline: Magi2Pipeline, task: dict[str, Any]) -> dict[str, An
     if cmd == "clear_text_cache":
         if pipeline.pp_text_encoder is not None:
             pipeline.pp_text_encoder._cache.clear()
+        if hasattr(getattr(pipeline, "text_encoder", None), "_cache"):
+            pipeline.text_encoder._cache.clear()
         return {"cleared": True}
     if cmd != "generate":
         raise ValueError(f"Unknown worker command: {cmd}")
@@ -491,7 +493,8 @@ async def _resident_socket(dispatcher: MasterDispatcher):
 def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec: float) -> web.Application:
     app = web.Application(client_max_size=16 * 1024 * 1024)
 
-    quant = ("int4" if hasattr(pipeline.model, "_rr_resident_heads") else
+    quant = ("nvfp4" if getattr(pipeline.model, "_is_nvfp4", False) else
+             "int4" if hasattr(pipeline.model, "_rr_resident_heads") else
              "w4a8" if hasattr(pipeline.model._expert_pool, "hbm_count") else
              "w8a8" if os.getenv("MAGI2_W8A8", "1") == "1" else "bf16")
 
@@ -517,6 +520,8 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
             total_heads = sum(len(m.rr_heads) for m in pipeline.model.modules() if hasattr(m, "rr_heads"))
             pool_info = dict(type="RedRomanW4A16", resident_heads=count,
                              streamed_heads=total_heads-count, total_local_heads=total_heads)
+        elif getattr(pool, "is_rr_pool", False):
+            pool_info = pool.stats()
         elif hasattr(pool, "hbm_count"):
             pool_info = {
                 "type": "W4A8MoEPool",
@@ -554,7 +559,7 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
                 "text_encoder": (
                     f"{pipeline.pp_text_encoder.mode} (PP{parallel.world_size()}, cached={len(pipeline.pp_text_encoder._cache)})"
                     if pipeline.pp_text_encoder is not None
-                    else "stream"
+                    else f"stream (cached={len(getattr(getattr(pipeline, 'text_encoder', None), '_cache', ()))})"
                 ),
                 "rank0_hbm_gib": {
                     "allocated": round(alloc, 2),

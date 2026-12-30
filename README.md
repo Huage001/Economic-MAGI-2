@@ -2,15 +2,30 @@
 
 基于 Sand AI MAGI-2 修改的非官方推理工程。分支名为 `Nvidia`，对应单机 CUDA、NCCL。昇腾部署见 [main](https://github.com/Huage001/Economic-MAGI-2/tree/main)。客户端、HTTP 请求、Wan latent 交接格式和超分选项在两条分支中一致。
 
-**验证范围**　此分支尚未在 NVIDIA 机器上运行。已做 Python、Shell、CPU 张量、模拟稀疏接口及进程间通信检查。以下给出不加载权重的真机测试和逐步上线方式。CUDA 编译、真实 NCCL、多卡显存、成片质量与耗时仍需实测。
+**验证范围**　已完成 CPU 张量、真实权重抽样、Gloo 多进程和 Triton 离线编译检查。尚未在 NVIDIA 真机完成 NCCL 推理、整模量化、显存、成片质量和耗时测试。
 
 | 入口 | 内容 |
 | --- | --- |
 | [权重与目录](docs/WEIGHTS.md) | 原始 MAGI、W4A8、UniLatent、LTX、FlashVSR，固定文本缓存 |
-| [可选 RedRoman INT4](docs/INT4.md) | 八卡 W4A16 专家、权重校验、原片和两种超分 |
+| [可选 RedRoman INT4](docs/INT4.md) | 1、2、4、8 卡 W4A16，CUDA 预取、可选 Rust 读取 |
+| [可选 NVFP4](docs/NVFP4.md) | Blackwell W4A4，首次自动校准量化、下载成品或复用本地权重 |
 | [生成与超分](docs/USAGE.md) | 全量参数、帧数、分辨率、提前交接和 HTTP 分步调用 |
 | [官方稀疏后端](docs/SPARSE.md) | 版本、GQA 与 Sink 处理、分块、集成限制和排查 |
-| [服务管理](opt/serve_magi2.sh) | 4 卡仅生成，8 卡默认预载 LTX，支持两种超分 |
+| [服务管理](opt/serve_magi2.sh) | 原片支持多种卡数，8 卡默认预载 LTX，支持两种超分 |
+
+## NVFP4 首次启动
+
+安装依赖前先看 [NVFP4 环境和权重说明](docs/NVFP4.md)。原生分组矩阵乘面向 SM100 和 SM120。以下命令在首次启动时从原始 BF16 转换并生成视频。若已有 950 的校准文件，设置 `MAGI2_NVFP4_CALIB` 指向该文件，即可跳过多步校准和 W8A8 缓存。下次启动自动复用 NVFP4 成品。
+
+```bash
+export MAGI2_ASSETS=/data/MAGI-2 MAGI2_DEVICES=0,1,2,3,4,5,6,7
+bash run.sh --quant nvfp4 --plan
+MAGI2_NVFP4_SOURCE=quantize bash run.sh --quant nvfp4 \
+  --prompt "A red fox walks through fresh snow among pine trees." \
+  --resolution 540p --fps 12.5 --seconds 10 --seed 42
+```
+
+下载地址待配置。发布后可将 `MAGI2_NVFP4_URL` 设为 Hugging Face 模型 ID 或仓库链接，执行 `MAGI2_NVFP4_SOURCE=download bash run.sh --quant nvfp4 --prepare`。也可设置 `MAGI2_NVFP4_SOURCE=local` 和 `MAGI2_NVFP4_DIR` 只用现成权重。默认 `auto` 优先复用现成权重，缺失时有链接就下载，否则从 BF16 量化。服务入口使用 `MAGI2_QUANT=nvfp4 bash opt/serve_magi2.sh start`。
 
 ## RedRoman INT4 权重与量化脚本
 
@@ -27,7 +42,7 @@ HF_HUB_OFFLINE=0 hf download Huage001/MAGI-2-INT4-RedRoman-W4A8 --local-dir "$MA
 bash run.sh --quant int4 --check
 ```
 
-Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家使用 W4A16（默认 FP16 激活），部分稠密投影使用动态 W8A8。八卡服务通过 `MAGI2_QUANT=int4` 启动。原有四卡模式和 W4A8 ConvRot 加载方式保持不变。详见[八卡生成、超分和校验示例](docs/INT4.md)。
+Hugging Face 仓库名中的 W4A8 指 4 位权重搭配 8 位激活。这里的 `--quant int4` 读取同一套 G64 权重，路由专家使用 W4A16（默认 FP16 激活），部分稠密投影使用动态 W8A8。服务通过 `MAGI2_QUANT=int4` 启动。集成超分需八卡。详见[生成、超分和校验示例](docs/INT4.md)。
 
 ## 1. 安装
 
@@ -104,13 +119,15 @@ python generate.py --prompt "A fox." --resolution 656x368 --fps 25 --seconds 2 -
 | 模块 | 默认策略 | 可调参数 |
 | --- | --- | --- |
 | MAGI | 序列并行和 MoE 专家分片，Qwen 分段 W8A8，VAE 并行解码 | `MAGI2_PARALLEL=classic` 关闭部分重叠优化，`MAGI2_ATTN_SP=ulysses` 切换全注意力通信 |
-| MoE | 默认动态 W8A8，可选 RedRoman W4A16，Triton 分组矩阵乘与按需卸载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。此开关不控制稀疏注意力 |
+| MoE | 默认动态 W8A8，可选 RedRoman W4A16 或 NVFP4 W4A4。后两者共享 CUDA 流式加载 | `MAGI2_CUDA_TRITON=1` 强制量化快路径，`0` 走 PyTorch，`auto` 编译失败会告警并回退。NVFP4 另用 `MAGI2_NVFP4_BACKEND`。稀疏注意力独立设置 |
 | 归一化 | PyTorch RMSNorm、RoPE、FP32 Sinkhorn | `MAGI2_ROPE=complex64` 对照旋转实现，`MAGI2_MHC=graph` 尝试 CUDA Graph |
 | LTX-2.5 | W8A8 TP8，20% 块保留，预计算固定文本条件，干净音频参与细化 | 默认视频初始 sigma 为 0.909375，共 3 步。12.5 fps 时加时间 ×2，25 fps 只加空间 ×2 |
 | Wan 2.1 | UniLatent 映射到 16 通道，FlashVSR 分块，原音封装 | 空间 ×2 或 ×4，保持源帧率。常驻服务会同时预载 LTX |
 | 显存 | 专家按各卡可用显存自动调节，超分时让出空间并恢复 | `MAGI2_HBM_RESERVE_GIB` 设置预留量，`MAGI2_EXPERT_RESIDENT_GIB` 限制驻留预算，`MAGI2_PIN_EXPERTS=auto` 控制锁页 |
 
 在八卡模式下 MAGI 和 LTX 复用同一组 GPU。控制消息与部分 CPU 数据走 Gloo。不同 GPU 的可用内存、互联与主机带宽会影响是否能运行和实际速度。请将首次加载时间、首次编译时间与连续请求的 `wall_s` 分开记录。
+
+LTX TP8 对共用输入与相同旋转的投影复用量化结果。设置 `LTX_SHARED_QUANT=0` 可做对照，`LTX_SHARED_QUANT_MIB` 默认 512，限制一次注意力调用内的复用空间。`LTX_CONVROT_FUSED=auto` 对符合条件的 CUDA 输入尝试融合 ConvRot-256 和行量化，设为 `1` 强制启用，设为 `0` 关闭。保留原有张量并行通信和官方稀疏注意力。
 
 ## 来源与修改
 

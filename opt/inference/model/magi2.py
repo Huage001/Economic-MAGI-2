@@ -330,8 +330,10 @@ class MultiHeadMoE(nn.Module):
             gate_up = self.W_gate_up[span].to(x.device)
             down = self.W_down[span].to(x.device)
         out = torch.empty_like(x)
+        observe = getattr(self, "_calibrate_w8a8", None)
         fused_quant = (
             quantized
+            and observe is None
             and x.device.type == "cuda"
             and os.getenv("MAGI2_MOE_FUSED_QUANT", "1") == "1"
             and os.getenv("MAGI2_MOE_ROUTE", "auto") in ("auto", "init")
@@ -362,6 +364,12 @@ class MultiHeadMoE(nn.Module):
             else:
                 inputs, counts, inverse = dispatch(x_part, ids[part], self.num_experts)
                 if quantized:
+                    # Calibration consumes pre-quantization inputs and the actual
+                    # SwiGLU output in the same expert-major dispatch order.
+                    if observe is not None:
+                        if is_w4a8:
+                            raise ValueError("W8A8 calibration requires the original MAGI weights")
+                        pre_down = observe(self, h, start, inputs, counts, inverse)
                     results = w8a8_ffn(
                         inputs, counts, gate_up, down, af.swiglu7_bf16,
                         grouped=self.grouped, pre_down_transform=pre_down,

@@ -14,7 +14,7 @@ python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
 
 | 选项 | 功能 |
 | --- | --- |
-| `--quant int4` / `--quant w8a8` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。INT4 需要[八卡服务](INT4.md)。切换量化方式需重启。 |
+| `--quant int4` / `--quant nvfp4` / `--quant w8a8` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。[INT4](INT4.md) 和 [NVFP4](NVFP4.md) 支持 1、2、4、8 卡原片，常驻超分需要 8 卡。切换量化方式需重启。 |
 | `--resolution` | 256p 为 448×256，默认 512p 或别名 540p 为 896×512，720p 为 1280×720。也可直接传宽×高，例如 `656x368` 或 `368x656`。宽高均为 16 的倍数，使用超分时每边至少 128。 |
 | `--fps 12.5` | 默认。LTX 同时做时间和空间 ×2。10 秒输入 125 帧，在帧间插帧后输出 249 帧，25 fps，视频轨 9.96 秒、音频 10 秒。 |
 | `--fps 25` | 开启超分时仅放大空间，维持 25 fps。10 秒输出 250 帧，其中最后一帧沿用原片的尾帧规则。 |
@@ -113,7 +113,7 @@ python generate.py --prompt "A fox in autumn woods." --resolution 256p \
 
 ## 运行资源与计时
 
-- 八卡 MAGI 使用 SP8 和 MoE 分片，默认 W8A8，可选 RedRoman W4A16。LTX-2.5 使用 W8A8 TP8、20% 块稀疏注意力和默认三步联合细化。12.5 fps 的时间放大使用 LTX-2.3 模块。音频不加噪、参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
+- 八卡 MAGI 使用 SP8 和 MoE 分片，默认 W8A8，可选 RedRoman W4A16 或 NVFP4 W4A4。LTX-2.5 使用 W8A8 TP8、20% 块稀疏注意力和默认三步联合细化。12.5 fps 的时间放大使用 LTX-2.3 模块。音频不加噪、参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
 - Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。八个进程按空间块分工，小图的分块数可能少于八。分块与映射窗口随形状调整，结果可能与原始脚本的固定网格有差别。
 - Wan 2.1 需要八卡常驻服务。大尺寸、长视频和四倍放大会增加临时磁盘占用。
 - 默认 W8A8 常驻模式在启动阶段准备专家恢复所需的锁页内存，额外占用主机内存，按卡的常驻专家头数决定。可在启动前设置 `MAGI2_PREPIN_RESTORE=0` 回退。专家恢复与封装并行，`post.restore_max_s` 已包含在 `post.wall_s` 中。`post.after_mux_s` 包括等待与跨卡收尾。`generation.timings.moe_transfer_wait` 仅统计主卡计算流等待专家传输的事件。

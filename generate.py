@@ -29,7 +29,7 @@ def sr_filename(backend, scale):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompt", required=True, help="Text describing the video and audio.")
-    parser.add_argument("--quant", choices=("w8a8", "int4"), default=os.getenv("MAGI2_QUANT"),
+    parser.add_argument("--quant", choices=("w8a8", "int4", "nvfp4"), default=os.getenv("MAGI2_QUANT"),
                         help="Require this model on the running service. Select MAGI2_QUANT at startup.")
     parser.add_argument("--resolution", default="512p",
                         help="256p, 512p (default), 540p, 720p or WIDTHxHEIGHT, multiples of 16.")
@@ -149,7 +149,7 @@ def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps
             command.extend(["--ltx-noise", str(ltx_noise)])
         if ltx_steps is not None:
             command.extend(["--ltx-steps", str(ltx_steps)])
-    opts = {"env": dict(os.environ, MAGI2_QUANT="int4")} if quant == "int4" else {}
+    opts = {"env": dict(os.environ, MAGI2_QUANT=quant)} if quant in ("int4", "nvfp4") else {}
     run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, **opts)
     if run.returncode:
         raise RuntimeError(f"SR exited with code {run.returncode} for {job}. {run.stdout[-600:]}")

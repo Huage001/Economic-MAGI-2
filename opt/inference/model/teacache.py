@@ -139,7 +139,7 @@ class TeaCache:
 
         # The two cache tensors compete with resident INT4 experts at high resolution.
         offload_cpu = (
-            os.environ.get("MAGI2_QUANT") == "int4"
+            os.environ.get("MAGI2_QUANT") in ("int4", "nvfp4")
             and hidden.device.type == "cuda"
             and hidden.nbytes >= 256 * 1024**2
         )

@@ -240,9 +240,10 @@ def denoise(
 
 
 class Magi2Pipeline:
-    def __init__(self, config: Magi2Config, device: torch.device) -> None:
+    def __init__(self, config: Magi2Config, device: torch.device, *, calibration: bool = False) -> None:
         ec = config.evaluation_config
         self.config, self.ec, self.device = config, ec, device
+        self._calibration = calibration
         self.sr_export = os.environ.get("MAGI2_SR_EXPORT") == "1"
 
         self.turbo_vae = None
@@ -253,12 +254,12 @@ class Magi2Pipeline:
             print_rank_0("[magi2] kernel and collective warmup complete")
         print_rank_0("[magi2] loading the transformer")
         loader = load_model
-        if os.environ.get("MAGI2_QUANT") == "int4":
+        if os.environ.get("MAGI2_QUANT") in ("int4", "nvfp4"):
             from cuda_rr.loader import load_model as loader
             from magi2_int4.convert import AUDIO
             from pathlib import Path
 
-            root = Path(os.environ["MAGI2_RR_DIR"]).resolve(strict=True)
+            root = Path(os.environ["MAGI2_NVFP4_DIR" if os.environ["MAGI2_QUANT"]=="nvfp4" else "MAGI2_RR_DIR"]).resolve(strict=True)
             ec.model_path = str(root)
             ec.audio_latent_stats_path = str(root / AUDIO)
             ec.offload_text_encoder = True
@@ -281,6 +282,12 @@ class Magi2Pipeline:
             print_rank_0(f"[magi2] loading Qwen3.5-27B in {text_mode} across {parallel.world_size()} GPUs")
             self.pp_text_encoder = DistributedPPTextEncoder(ec.txt_model_path, device, mode=text_mode)
             print_mem_info_rank_0("[magi2] after Qwen PP load")
+
+        if calibration:
+            if self.pp_text_encoder is None or self.sr_export:
+                raise ValueError("Calibration requires distributed text encoding and no SR export")
+            # Text-only requests need neither VAE. Denoise both video and audio as usual.
+            return
 
         # Preload TurboVAED on every rank when parallel VAE is active so first request pays zero load latency.
         if (
@@ -325,6 +332,9 @@ class Magi2Pipeline:
             if parallel.is_main() and getattr(self, "audio_vae", None) is not None and self.audio_device.type == "cuda":
                 self.audio_vae.to(torch.device("cpu"))
             torch.cuda.empty_cache()
+        if hasattr(self.model, "_rr_pending") and os.getenv("MAGI2_RESIDENT_SR") != "1":
+            from cuda_rr.streaming import materialize
+            materialize(self.model, self.device)
         parallel.barrier()
         print_mem_info_rank_0("[magi2] models loaded")
 
@@ -435,6 +445,8 @@ class Magi2Pipeline:
     def generate(self, request: Request, *, sr_path: Optional[str] = None) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """Run one request on every rank. Rank 0 returns (frames [T, H, W, 3] uint8 at ``request.fps``, audio
         [S, 2]); the other ranks return None."""
+        if self._calibration and (request.image or request.reference_groups or sr_path):
+            raise ValueError("Calibration only supports text prompts")
         width, height = resolve_size(request.resolution, request.aspect_ratio)
         if request.fps not in FRAME_RATES:
             raise ValueError(f"fps {request.fps!r} not in {list(FRAME_RATES)}")
@@ -489,6 +501,10 @@ class Magi2Pipeline:
             device=dev,
         )
         print_rank_0(f"[magi2] {seq.valid} tokens")
+        # Direct CLI runs can inherit a service environment without constructing IntegratedSR.
+        if hasattr(self.model, "_rr_pending"):
+            from cuda_rr.streaming import materialize
+            materialize(self.model, self.device)
         t_den0 = time.perf_counter()
         video, audio = denoise(
             self.model,
@@ -509,7 +525,12 @@ class Magi2Pipeline:
         teacache_enabled = seq.teacache_enabled
         valid_tokens = seq.valid
         del seq
+        pool = getattr(self.model, "_expert_pool", None)
+        if getattr(pool, "is_rr_pool", False):
+            pool.release_workspace()
         print_mem_info_rank_0("[magi2] denoising done")
+        if self._calibration:
+            return None
 
         if dev.type == "cuda":
             torch.cuda.empty_cache()

@@ -64,10 +64,17 @@ class GenerateTests(unittest.TestCase):
             self.run.assert_not_called()
 
     def test_quant_forwarded(self):
-        for mode in ("int4", "w8a8"):
+        for mode in ("int4", "w8a8", "nvfp4"):
             self.queue(response({**self.health, "quant": mode}), response(self.reply))
             self.invoke("--quant", mode)
             self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], mode)
+
+    def test_nvfp4_both_sr_paths(self):
+        for backend in ("ltx", "wan21"):
+            payload, plan = self.offline("--quant", "nvfp4", "--sr-backend", backend, "--sr-start", "75%")
+            self.assertEqual(payload["quant"], "nvfp4")
+            self.assertEqual(plan["base_steps"], 12)
+            self.assertEqual(plan["output"], [1792, 1024])
 
     def test_int4_wan21_preview(self):
         payload, plan = self.offline("--quant", "int4", "--sr-backend", "wan21",

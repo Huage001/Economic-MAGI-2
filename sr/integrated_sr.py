@@ -36,10 +36,12 @@ class IntegratedSR:
         if not locate_temporal_upscaler():
             raise RuntimeError("A temporal x2 upscaler is required")
         self.int4 = None
-        if pipeline.model._expert_pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
+        deferred = hasattr(pipeline.model, "_rr_pending")
+        # Defer CUDA stream placement until the LTX/mapper footprint is known.
+        if not deferred and hasattr(pipeline.model, "_rr_resident_heads"):
             from int4_residency import Int4Residency
             self.int4 = Int4Residency(pipeline.model, self.device)
-        elif pipeline.model._expert_pool is not None:
+        elif not deferred and pipeline.model._expert_pool is not None:
             raise RuntimeError("Preload SR before creating the MAGI expert pool")
         self.parked = self.int4.parked if self.int4 is not None else []
         self._int4_restore_pending = False
@@ -49,6 +51,8 @@ class IntegratedSR:
         self.offloaded = 0
         self.enable_overlap = os.getenv("MAGI2_SR_OVERLAP", "1") == "1"
         self.min_generate = float(os.getenv("MAGI2_RESTORE_FLOOR_GIB", "10.5"))
+        if deferred:
+            self.min_generate = max(self.min_generate, float(os.getenv("MAGI2_RR_RESERVE_GIB", "10.5")))
         self.ctrl = dist.new_group(backend="gloo", timeout=timedelta(minutes=30))
         self.flash_net = None
         self.flash_loads = 0
@@ -86,6 +90,13 @@ class IntegratedSR:
                 os.environ.pop("LTX_SAVE_CHECK_LATENT", None)
         finally:
             torch.set_num_threads(old_threads)
+        if deferred:
+            from cuda_rr.streaming import materialize
+            from int4_residency import Int4Residency
+            self.release_cache()
+            materialize(pipeline.model, self.device)
+            self.int4 = Int4Residency(pipeline.model, self.device)
+            self.parked = self.int4.parked
         if self.int4 is not None:
             self.before_generate()
         self.mode = "ready"

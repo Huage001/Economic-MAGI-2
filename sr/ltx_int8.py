@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -41,6 +42,78 @@ def _dynamic_quant(x, peak=None):
     # Do not mutate the caller's tensor when it is already FP32.
     q = (x.float() / scale).round_().clamp_(-127, 127).to(torch.int8)
     return q.contiguous(), scale
+
+
+_FAILED_FUSIONS = set()
+
+
+def _convrot_mode():
+    mode = os.getenv("LTX_CONVROT_FUSED", "auto").lower()
+    if mode not in ("0", "1", "auto"):
+        raise ValueError("LTX_CONVROT_FUSED must be 0, 1 or auto")
+    return mode
+
+
+def _fused_convrot256(x, group_size, *, quantize):
+    if (group_size != 256 or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16)
+            or not 0 < x.size(1) <= 16384 or x.size(1) % 256):
+        return None
+    mode = _convrot_mode()
+    key = (x.device, x.dtype, x.size(1), quantize)
+    if mode == "0" or (mode == "auto" and key in _FAILED_FUSIONS):
+        return None
+    try:
+        if torch.cuda.get_device_capability(x.device)[0] < 8:
+            raise RuntimeError("The LTX ConvRot Triton kernel requires SM80 or newer")
+        from ltx_convrot import convrot256
+
+        return convrot256(x, quantize=quantize)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        if mode == "1" or "CUDA error" in str(exc):
+            raise
+        _FAILED_FUSIONS.add(key)
+        warnings.warn(f"LTX ConvRot fusion unavailable for {key}, using PyTorch: {exc}",
+                      RuntimeWarning, stacklevel=2)
+        return None
+
+
+# Keep the lifetime to a single attention call, including nested/failed forwards.
+# Threads handling distinct requests must never see another call's activations.
+_QUANT_SCOPES = ContextVar("ltx_attention_quantization", default=())
+
+
+def _enter_quant_scope(module, args):
+    budget = int(os.getenv("LTX_SHARED_QUANT_MIB", "512")) * 2**20
+    if os.getenv("LTX_SHARED_QUANT", "1") == "0":
+        budget = 0
+    _QUANT_SCOPES.set(_QUANT_SCOPES.get() + ((module, budget, {}),))
+
+
+def _exit_quant_scope(module, args, output):
+    stack = _QUANT_SCOPES.get()
+    if stack and stack[-1][0] is module:
+        _QUANT_SCOPES.set(stack[:-1])
+        stack[-1][2].clear()
+
+
+def _attach_attention_quant_cache(model):
+    count = 0
+    for module in model.modules():
+        if hasattr(module, "_ltx_shared_projections"):
+            continue
+        # Only these full-input (column-parallel) projections can share. A
+        # row-parallel output has its own collective and quantization rules.
+        projections = (getattr(module, name, None) for name in ("to_q", "to_k", "to_v", "to_gate_logits"))
+        shared = frozenset(p for p in projections if type(p) is Int8ConvRotLinear)
+        if len(shared) < 2:
+            continue
+        module._ltx_shared_projections = shared
+        module.register_forward_pre_hook(_enter_quant_scope, prepend=True)
+        module.register_forward_hook(_exit_quant_scope, prepend=True, always_call=True)
+        count += 1
+    return count
 
 
 def _chunked_int_mm(q, w):
@@ -121,17 +194,52 @@ class Int8ConvRotLinear(nn.Module):
         y = acc.float().mul_(scale).mul_(self.weight_scale).to(dtype)
         return y if self.bias is None else y + self.bias
 
+    def _quantize(self, x):
+        fused = _fused_convrot256(x, self.group_size, quantize=True)
+        return fused if fused is not None else _dynamic_quant(self._rotate(x))
+
+    def _matmul(self, q, scale, dtype):
+        return self._dequant(_int_mm(q, self._weight_kn()), scale, dtype)
+
     def _project(self, x):
-        q, scale = _dynamic_quant(self._rotate(x))
-        return self._dequant(_int_mm(q, self._weight_kn()), scale, x.dtype)
+        return self._matmul(*self._quantize(x), x.dtype)
+
+    def _shared_chunks(self, x, chunk):
+        stack = _QUANT_SCOPES.get()
+        if not stack or not x.numel():
+            return None
+        module, budget, cache = stack[-1]
+        if budget <= 0 or self not in module._ltx_shared_projections:
+            return None
+        version = None if x.is_inference() else x._version
+        key = (id(x), x.data_ptr(), x.shape, x.stride(), x.dtype, x.device, version, self.group_size, chunk)
+        if key not in cache:
+            # One INT8 value per element plus one FP32 scale per row. Skip
+            # caching oversized sequences so the streaming chunk limit holds.
+            size = x.numel() + 4 * (x.numel() // self.in_features)
+            if size + sum(entry[2] for entry in cache.values()) > budget:
+                return None
+            rows = x.reshape(-1, self.in_features)
+            chunks = [self._quantize(part) for part in rows.split(chunk)]
+            cache[key] = (x, chunks, size)  # Prevent pointer reuse within the forward.
+        return cache[key][1]
 
     def forward(self, x):
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected input width {self.in_features}, got {x.shape[-1]}")
-        rows = x.reshape(-1, self.in_features)
         chunk = int(os.getenv("LTX_INT8_CHUNK", "4096" if x.is_cuda else "8192"))
         if chunk < 1:
             raise ValueError("LTX_INT8_CHUNK must be positive")
+        chunks = self._shared_chunks(x, chunk)
+        if chunks is not None:
+            if len(chunks) == 1:
+                y = self._matmul(*chunks[0], x.dtype)
+            else:
+                y = x.new_empty((x.numel() // self.in_features, self.out_features))
+                for i, (q, scale) in enumerate(chunks):
+                    y[i*chunk:(i+1)*chunk] = self._matmul(q, scale, x.dtype)
+            return y.reshape(*x.shape[:-1], self.out_features)
+        rows = x.reshape(-1, self.in_features)
         # Bound the rotated BF16 and dynamic INT8 temporaries for large video FFNs.
         if 0 < len(rows) <= chunk:
             y = self._project(rows)
@@ -256,9 +364,10 @@ class ConvRotBuilder(SimpleBuilder):
                 if isinstance(mod, Int8ConvRotLinear):
                     mod.pack_cuda_()
             torch.cuda.empty_cache()
+        shared = _attach_attention_quant_cache(model)
         print(
             f"[LTX] {type(model).__name__} on {device}, {count} W8A8 linears, {rotated} ConvRot"
-            f" (prepack={prepack})",
+            f" (prepack={prepack}, convrot_mode={_convrot_mode()}, shared_attention_hooks={shared})",
             flush=True,
         )
         return model.eval()

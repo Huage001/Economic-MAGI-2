@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from safetensors import safe_open
-from transformers import AutoProcessor, Qwen3_5Config, Qwen3_5Model
 from inference.common.magi2_config import load_config
 from inference.infra.checkpoint import _checkpoint_index
 from inference.model.magi2 import Magi2Transformer, GroupedLinear
@@ -68,6 +68,22 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--complete", action="store_true")
     args = parser.parse_args()
+    if os.getenv("MAGI2_QUANT") in ("int4", "nvfp4"):
+        from cuda_rr.check import check
+        from inference.common.magi2_config import ckpt_root
+
+        if os.getenv("MAGI2_QUANT") == "nvfp4":
+            check(Path(os.getenv("MAGI2_NVFP4_DIR", Path(ckpt_root()) / "nvfp4")))
+            return
+        root = Path(os.getenv("MAGI2_RR_DIR", Path(ckpt_root()) / "int4"))
+        if not os.getenv("MAGI2_RR_DIR") and not root.is_dir():
+            sibling = Path(os.getenv("MAGI2_ASSETS", HOME)).parent / "MAGI-2-INT4-RedRoman" / "base"
+            if (sibling / "magi2_int4.json").is_file():
+                root = sibling
+        check(root)
+        return
+
+    from transformers import AutoProcessor, Qwen3_5Config, Qwen3_5Model
     if args.complete:
         subprocess.run([sys.executable, str(HOME / "fetch.py"), "--check"], check=True)
     cfg = load_config(OPT / "configs/magi2.json")

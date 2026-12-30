@@ -18,7 +18,7 @@ export MAGI2_TEACACHE_THRESHOLD="${MAGI2_TEACACHE_THRESHOLD:-0.20}"
 export MAGI2_TEACACHE_MAX_SKIP="${MAGI2_TEACACHE_MAX_SKIP:-1}"
 export MAGI2_W8A8="${MAGI2_W8A8:-1}"
 export MAGI2_W8A8_DENSE="${MAGI2_W8A8_DENSE:-$MAGI2_W8A8}"
-export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE:-$MAGI2_HOME/.cache/w8a8-cuda}"
+export MAGI2_W8A8_CACHE="${MAGI2_W8A8_CACHE-$MAGI2_HOME/.cache/w8a8-cuda}"
 export MAGI2_ATTN_SP="${MAGI2_ATTN_SP:-kv}"
 export MAGI2_SPARK_FANOUT="${MAGI2_SPARK_FANOUT:-4}"
 export MAGI2_SPARK_GQA_SHARED_KV="${MAGI2_SPARK_GQA_SHARED_KV:-1}"
@@ -61,17 +61,19 @@ case "$MAGI2_PARALLEL" in
     *) echo 'MAGI2_PARALLEL must be classic or overlap' >&2; exit 64 ;;
 esac
 export MAGI2_HBM_RESERVE_GIB="${MAGI2_HBM_RESERVE_GIB:-15.5}"
-if [[ "${MAGI2_QUANT:-}" == int4 ]]; then
+if [[ "${MAGI2_QUANT:-}" == int4 || "${MAGI2_QUANT:-}" == nvfp4 ]]; then
     case "${1:-}" in
+        --prepare)
+            if [[ "$MAGI2_QUANT" == nvfp4 ]]; then exec python -m quant.prepare; fi
+            exec python -m cuda_rr.check ;;
         --check|--preflight) exec python -m cuda_rr.check ;;
         --plan) exec python -m cuda_rr.check --plan ;;
         -h|--help) exec python -m inference.pipeline.entry --help ;;
     esac
     if [[ $# == 0 ]]; then echo 'Supply --prompt, --prompt-file or --samples' >&2; exit 64; fi
-    (( NPROC == 8 )) || { echo 'RedRoman INT4 requires eight GPUs' >&2; exit 64; }
-    prepare_int4
     source devices.sh
-    exec python -m torch.distributed.run --standalone --nproc_per_node=8 --module inference.pipeline.entry \
+    prepare_int4
+    exec python -m torch.distributed.run --standalone --nproc_per_node="$NPROC" --module inference.pipeline.entry \
         --no-enhance --output "$MAGI2_SAMPLE_DIR" "$@"
 fi
 case "${1:-}" in
