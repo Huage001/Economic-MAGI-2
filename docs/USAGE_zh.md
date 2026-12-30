@@ -22,7 +22,9 @@ bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 
 示例默认在八卡上使用常驻 LTX，1、2、4 卡先释放 MAGI，再独立运行 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录。缺少默认四位模型时，启动器从 `hf://Huage001/Economic-MAGI-2/INT4-G64` 下载本分支所需的文件。已有全部权重可用 `MAGI2_SR_SOURCE=local bash example.sh --source local` 离线运行。
 
-直接运行 BF16、使用动态 INT8 或在本地量化四位模型时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。`main` 分支的 [NVFP4](NVFP4_zh.md) 暂无发布成品，请使用 `bash example.sh --quant nvfp4 --source quantize` 从 BF16 转换。详见[量化配方](QUANT_RECIPES_zh.md)和[超分资源](SR_ASSETS_zh.md)。
+也可以直接使用[已校准的 NVFP4 权重](NVFP4_zh.md)。准备好 `--aux` 辅助文件后，执行 `unset MAGI2_RR_ACT_BITS` 清除 G64 专用设置，再运行 `bash example.sh --quant nvfp4`。首次启动会从 `hf://Huage001/Economic-MAGI-2/NVFP4` 下载，后续复用本地成品。如只生成原片，追加 `--no-sr`。
+
+直接运行 BF16、使用动态 INT8 或在本地量化四位模型时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。详见[量化配方](QUANT_RECIPES_zh.md)和[超分资源](SR_ASSETS_zh.md)。
 
 `bash run.sh` 带参数时沿用原片入口，例如 `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`。已有常驻服务时，使用 `generate.py` 提交请求。该客户端默认只生成原片，可加 `--sr` 开启 LTX，或加 `--export-latent` 仅额外导出 Wan latent，供[独立后处理](../sr/COLD.md)使用。
 

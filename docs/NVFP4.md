@@ -1,8 +1,8 @@
-# Local quantization, downloads and inference with NVFP4
+# NVFP4 downloads, inference and local quantization
 
 **English** · [中文](NVFP4_zh.md)
 
-The [NVFP4 folder](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is in place, but the prequantized weights have yet to be published. For your first run, collect calibration data from [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) and convert the weights locally. Subsequent runs reuse the local checkpoint. Run the commands from the repository root on the `main` branch.
+Run these commands from the root of the NVIDIA branch (`main`). The [calibrated NVFP4 checkpoint on Hugging Face](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is ready to use. You can skip the original BF16 model download and local calibration.
 
 With `--quant nvfp4`, routed experts in all 36 MAGI MoE layers use W4A4. Other eligible large DiT matrices use dynamic W8A8 by default. Qwen, VAE, LTX and Wan keep their own precision settings.
 
@@ -28,27 +28,86 @@ Set the paths and GPU IDs first. Default paths are relative to `MAGI2_CKPT_ROOT`
 export MAGI2_ASSETS=/data/MAGI-2
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7
 source env.sh
+unset MAGI2_RR_ACT_BITS
 bash run.sh --quant nvfp4 --plan
 ```
 
 `MAGI2_NVFP4_DIR` defaults to `$MAGI2_CKPT_ROOT/nvfp4`. The launcher reuses a complete checkpoint in this directory. Use a new directory when reconverting or switching recipes. Choose `--source quantize` for local conversion, `--source local` to read only an existing checkpoint or `--source download` to download the weights. `MAGI2_QUANT_SOURCE` takes precedence over `MAGI2_NVFP4_SOURCE`.
 
-The default `--source auto` first looks for a complete local checkpoint, then tries to resume an interrupted conversion or download. For a fresh installation, it defaults to downloading from the built-in NVFP4 subfolder using the same workflow as MXFP4. Until the prequantized weights are published, explicitly select local conversion for your first installation as shown below.
+The G64 INT4 setting `MAGI2_RR_ACT_BITS=4` conflicts with NVFP4. The `unset` command above clears it if you exported it earlier. NVFP4 experts still use W4A4.
 
-### Start from BF16
+### Download the calibrated checkpoint
+
+The default `--source auto` reuses a complete local checkpoint, then tries to resume any interrupted conversion or download. A fresh installation downloads from `hf://Huage001/Economic-MAGI-2/NVFP4`. The checkpoint takes about 277.81 GiB on disk, or 333.15 GiB with the Qwen and VAE dependencies. Allow extra space for SR.
+
+```bash
+python prepare_base.py --aux
+python prepare_quant.py --quant nvfp4 --source download
+bash run.sh --quant nvfp4 --check
+```
+
+To resume a download, repeat the download command with the same settings. Override the Hugging Face directory with `MAGI2_NVFP4_URL` or `--url`. Select a revision with `MAGI2_NVFP4_REVISION` or `--revision`. To reproduce the [initial release](https://huggingface.co/Huage001/Economic-MAGI-2/tree/ca19dc6a3f1cef053d5dfeb4d4d7cd7139eabee9/NVFP4), append `--revision ca19dc6a3f1cef053d5dfeb4d4d7cd7139eabee9` to the `prepare_quant.py` command. Use a fresh `MAGI2_NVFP4_DIR` when changing sources or revisions.
+
+The downloader checks that `SHA256.json` covers the 1,196 core files, including 1,152 expert shards, 41 dense shards, audio statistics and two indexes. It hashes both indexes and the audio statistics and checks the shard headers. To hash every file, prefix the initial `python prepare_quant.py` download command with `MAGI2_VERIFY_HASHES=1`. This reads the entire checkpoint again. The launcher reuses existing complete installations.
+
+After preparing the [SR assets](SR_ASSETS.md), run `bash example.sh --quant nvfp4 --source local` for the default LTX example. Add `--no-sr` for base generation only.
+
+### Reuse a local checkpoint
+
+A downloaded checkpoint in `MAGI2_NVFP4_DIR` includes the following files. Local conversions can omit `SHA256.json`. `bash run.sh --quant nvfp4 --check` also verifies the model layout and auxiliary files for Qwen, EAR, Turbo VAE and other components.
+
+```text
+nvfp4_manifest.json
+model.safetensors.index.json
+SHA256.json
+audio_latent_stats.safetensors
+dense-*.safetensors
+experts-*.safetensors
+LICENSE
+NOTICE
+```
+
+```bash
+export MAGI2_NVFP4_DIR="$MAGI2_CKPT_ROOT/nvfp4"
+export MAGI2_QUANT_SOURCE=local
+bash run.sh --quant nvfp4 --check
+MAGI2_NVFP4_BACKEND=auto MAGI2_ATTN=full bash run.sh --quant nvfp4 \
+  --prompt "A fox in snow." --resolution 256p --fps 12.5 --seconds 10 --seed 42
+```
+
+## Resident service and super-resolution
+
+The service reuses a local NVFP4 checkpoint or downloads it on first use. Preparation runs in the foreground. Once it finishes, inference starts in the background. For a base video test, use `MAGI2_RESIDENT_SR=0`. Integrated super-resolution supports 1, 2, 4 or 8 GPUs with sufficient memory and the [super-resolution weights](WEIGHTS.md). The joint forward pass uses the existing fixed text conditioning and clean audio.
+
+```bash
+export MAGI2_QUANT=nvfp4 MAGI2_QUANT_SOURCE=auto MAGI2_DEVICES=0,1,2,3,4,5,6,7
+export MAGI2_RESIDENT_SR=1 MAGI2_NVFP4_BACKEND=auto
+bash opt/serve_magi2.sh start
+bash opt/serve_magi2.sh status
+# Wait for /health to report quant=nvfp4 and check sr_backends.
+python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
+  --fps 12.5 --seconds 10 --sparse --teacache --sr-start 75% \
+  --sr-backend ltx --ltx-steps 2
+python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
+  --fps 25 --seconds 10 --no-sparse --no-teacache --sr-backend wan21 --sr-scale 4
+```
+
+The client's `--quant` option checks the precision loaded by the service. To switch precision, restart the service. Two-step LTX uses the video sigma schedule `0.725 → 0.421875 → 0` by default. See the [generation guide](USAGE.md) for other options.
+
+## Optional local conversion from BF16
 
 ```bash
 export MAGI2_BF16_DIR="$MAGI2_CKPT_ROOT/base"
 python prepare_base.py --all
-export MAGI2_NVFP4_DIR="$MAGI2_CKPT_ROOT/nvfp4"
-export MAGI2_NVFP4_SOURCE=quantize
+export MAGI2_NVFP4_DIR="$MAGI2_CKPT_ROOT/nvfp4-local"
+export MAGI2_QUANT_SOURCE=quantize
 export MAGI2_NVFP4_CALIB="$MAGI2_CKPT_ROOT/magi2_redroman_calib_amax.safetensors"
 export MAGI2_W8A8_CACHE=""
 bash run.sh --quant nvfp4 --prompt "A red fox walks through fresh snow among pine trees." \
   --resolution 540p --fps 12.5 --seconds 10 --seed 42
 ```
 
-- You need the original BF16 `base/` directory and the [auxiliary weights for inference](WEIGHTS.md). If you already have an amax file in the same format from Ascend 950, point `MAGI2_NVFP4_CALIB` to that file and keep it outside the output checkpoint directory. Reusing it skips the entire W8A8 calibration pass.
+- You need the `base/` directory with the [original BF16 weights](https://huggingface.co/sand-ai/MAGI-2) and the [auxiliary weights for inference](WEIGHTS.md). If you already have an amax file in the same format from Ascend 950, point `MAGI2_NVFP4_CALIB` to that file and keep it outside the output checkpoint directory. Reusing it skips the entire W8A8 calibration pass.
 - Initial calibration supports 1, 2, 4 or 8 GPUs and requires idle devices, Qwen and the original BF16 weights. With TeaCache disabled, calibration runs 16 steps of joint audio and video denoising at 448×256, 12.5 fps and 10 seconds using three prompts and seeds 42, 202 and 303. It records the actual routed inputs at zero-based steps 0, 5, 10 and 15, excluding padding. It skips VAE decoding.
 - Calibration produces 72 FP32 tensors. In each layer, the Gate/Up tensor has shape `[4096,512]` and the Down tensor has shape `[4096,2048]`. Together they occupy about 1.41 GiB. The example above disables the W8A8 disk cache. Setting `MAGI2_W8A8_CACHE` to a writable local directory requires about 435 GiB of additional space.
 - The converted checkpoint requires about 278 GiB of additional space, including roughly 243 GiB for experts and 34.8 GiB for other DiT weights. Leave room for temporary writes. With an existing calibration file, you can distribute shard conversion across 1, 2, 4 or 8 GPUs. Each GPU processes 8 experts at a time by default. Lower `MAGI2_NVFP4_CHUNK_EXPERTS` if GPU memory is tight.
@@ -64,60 +123,6 @@ CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES" python -m torch.distributed.run --standalo
 ```
 
 When using `torch.distributed.run` directly, set the process count to the number of GPUs. Use `--prompts` to supply a custom JSON array for calibration. Each entry requires `prompt` and an integer `seed`. The `name` field is optional.
-
-### Download the weights after release
-
-Use these commands once the [NVFP4 weights](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) are available. The downloader defaults to `hf://Huage001/Economic-MAGI-2/NVFP4`, so only the auxiliary files need separate preparation. If the download stops, rerun it with the same configuration.
-
-```bash
-python prepare_base.py --aux
-python prepare_quant.py --quant nvfp4 --source download
-```
-
-Use `MAGI2_NVFP4_URL` or `--url` to select a different Hugging Face model directory. Use `MAGI2_NVFP4_REVISION` or `--revision` to select a branch, tag or commit. When changing sources, choose a new `MAGI2_NVFP4_DIR` to avoid reusing the previous checkpoint.
-
-To publish the checkpoint in a public repository, place the weights and both indexes listed below directly in `NVFP4/` and add `SHA256.json`. This manifest uses the same format as MXFP4. It maps filenames to SHA-256 digests for both indexes and all safetensors files, including the audio statistics. The downloader checks the manifest and model layout.
-
-### Reuse a local checkpoint
-
-After conversion, `MAGI2_NVFP4_DIR` should contain the following files. `bash run.sh --quant nvfp4 --check` also verifies the model layout and auxiliary files for Qwen, EAR, Turbo VAE and other components.
-
-```text
-nvfp4_manifest.json
-model.safetensors.index.json
-audio_latent_stats.safetensors
-dense-*.safetensors
-experts-*.safetensors
-LICENSE
-NOTICE
-```
-
-```bash
-export MAGI2_NVFP4_DIR=/data/MAGI-2/ckpt/nvfp4
-export MAGI2_NVFP4_SOURCE=local
-bash run.sh --quant nvfp4 --check
-MAGI2_NVFP4_BACKEND=auto MAGI2_ATTN=full bash run.sh --quant nvfp4 \
-  --prompt "A fox in snow." --resolution 256p --fps 12.5 --seconds 10 --seed 42
-```
-
-## Resident service and super-resolution
-
-Start the service once you have either a local converted checkpoint or the BF16 weights ready. Preparation runs in the foreground. Once it finishes, inference starts in the background. For a base video test, use `MAGI2_RESIDENT_SR=0`. Integrated super-resolution supports 1, 2, 4 or 8 GPUs with sufficient memory and the [super-resolution weights](WEIGHTS.md). The joint forward pass uses the existing fixed text conditioning and clean audio.
-
-```bash
-export MAGI2_QUANT=nvfp4 MAGI2_NVFP4_SOURCE=quantize MAGI2_DEVICES=0,1,2,3,4,5,6,7
-export MAGI2_RESIDENT_SR=1 MAGI2_NVFP4_BACKEND=auto
-bash opt/serve_magi2.sh start
-bash opt/serve_magi2.sh status
-# Wait for /health to report quant=nvfp4 and check sr_backends.
-python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
-  --fps 12.5 --seconds 10 --sparse --teacache --sr-start 75% \
-  --sr-backend ltx --ltx-steps 2
-python generate.py --quant nvfp4 --prompt "A fox in snow." --resolution 256p \
-  --fps 25 --seconds 10 --no-sparse --no-teacache --sr-backend wan21 --sr-scale 4
-```
-
-The client's `--quant` option checks the precision loaded by the service. To switch precision, restart the service. Two-step LTX uses the video sigma schedule `0.725 → 0.421875 → 0` by default. See the [generation guide](USAGE.md) for other options.
 
 ## Quantization recipe and validation
 
@@ -145,4 +150,4 @@ python -B -m unittest -v cuda_rr.test_nvfp4_native
 
 CPU tests covered conversion, loading, routing and recovery on a small model. A spot check used real BF16 weights and a calibration file for head 0 of layer 2. All 512 smoothing factors matched the values from the Ascend 950 script exactly. After rotation, relative L2 errors for decoded Gate/Up and Down weights were about 9.51% and 9.53%, respectively.
 
-All 44 operator configurations for SM100 and SM120 compiled offline to PTX and cubin. Hardware tests are skipped when the corresponding device is unavailable. These results do not cover full-model NVFP4 conversion, an actual download, end-to-end video generation on CUDA, speed benchmarks or visual quality checks.
+All 44 operator configurations for SM100 and SM120 compiled offline to PTX and cubin. Hardware tests are skipped when the corresponding device is unavailable. The release checks also covered the indexes, file inventory, remote digests and a sample of shard headers. A complete download and end-to-end CUDA speed and quality tests remain unverified.

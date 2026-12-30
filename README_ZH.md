@@ -6,9 +6,9 @@
 
 | 分支 | 设备 | 示例默认 MoE | 其他精度 | 默认卡数 |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | BF16、动态 INT8、NVFP4 参考实现 | 8 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16、动态 INT8、[NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 参考实现 | 8 |
 | Ascend910B | 昇腾 910B | G64 INT4 W4A16 | BF16、动态 INT8 | 8 |
-| Ascend950 | 昇腾 950DT | MXFP4 W4A4 | BF16、动态 INT8 | 4 |
+| Ascend950 | 昇腾 950DT | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) W4A4 | BF16、动态 INT8 | 4 |
 
 **默认示例**　执行 `bash example.sh`，按 10 秒、12.5 fps、种子 42 生成 896×512 原片，再用 LTX 做空间和时间 ×2。125 帧插值后保留首尾帧，得到 1792×1024、25 fps、249 帧。视频流时长 9.96 秒，音轨 10 秒。
 
@@ -33,7 +33,6 @@ MAX_JOBS=4 BLOCK_SPARSE_ATTN_FORCE_BUILD=TRUE python -m pip install --no-build-i
 bash rust/build_reader.sh
 export MAGI2_ASSETS="$PWD"
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7
-export MAGI2_RR_ACT_BITS=4 MAGI2_RR_RESERVE_GIB=15.5
 source env.sh
 python -c 'import torch, torchaudio, av, triton, block_sparse_attn, h3_sparse_attention; print(torch.cuda.device_count())'
 ( source sr/ltx_env.sh && python -c 'import ltx_stage; print(ltx_stage._api().sigmas)' )
@@ -56,20 +55,16 @@ bash example.sh --dry-run
 python prepare_base.py --aux --workers 8
 ```
 
-已有成品时，用下面的命令检查本地目录。首次下载时跳过这一步。
+**选择一套四位权重**。下载 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 或已校准的 [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4)。两者共用上面的辅助文件，均可跳过原始 BF16 下载与本地校准。
 
-```bash
-export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
-python prepare_quant.py --quant int4 --source local
-```
+| 权重 | 下载命令 | 默认目录 |
+|---|---|---|
+| INT4-G64（A100 默认） | `python prepare_quant.py --quant int4 --source download` | `$MAGI2_CKPT_ROOT/int4-g64` |
+| NVFP4（H32，16 元素分组） | `python prepare_quant.py --quant nvfp4 --source download` | `$MAGI2_CKPT_ROOT/nvfp4` |
 
-需要下载时，直接运行下面的命令。脚本内置 [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) 的地址，自动固定版本、断点续传并检查成品。换用其他仓库时可覆盖 `MAGI2_INT4_URL`。
+NVFP4 权重约 **277.81 GiB**，加上辅助文件合计约 **333.15 GiB**，超分权重另计。A100 上 NVFP4 使用参考实现，原生加速面向 SM100 和 SM120。详见 [NVFP4 下载与验证](docs/NVFP4_zh.md)。
 
-```bash
-python prepare_quant.py --quant int4 --source download
-```
-
-[NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂未发布权重。现阶段请按下节准备完整 BF16，再用 `--quant nvfp4 --source quantize` 本地转换。成品发布后，只需准备辅助文件并执行 `python prepare_quant.py --quant nvfp4 --source download`。
+已有权重时，将 `MAGI2_RR_DIR` 或 `MAGI2_NVFP4_DIR` 指向对应清单所在目录，运行上表命令时把 `--source download` 换成 `--source local`。下载器会锁定版本并校验文件。中断后重跑原命令即可续传。可用 `MAGI2_INT4_URL` 或 `MAGI2_NVFP4_URL` 覆盖下载地址。
 
 ### 直接运行 BF16、使用动态 INT8 或在本地量化
 
@@ -124,6 +119,15 @@ bash example.sh --sr-backend wan21 --sr-scale 2
 
 ## 4. 启动一次完整推理
 
+按已准备的权重选择一种精度。`bash example.sh` 默认使用 G64 INT4，缺少权重时会自动下载。仅下载了 NVFP4 时，请直接运行下面两行。
+
+```bash
+unset MAGI2_RR_ACT_BITS
+bash example.sh --quant nvfp4 --source local
+```
+
+下面是独立的 G64 INT4 示例，任选一行执行。使用 NVFP4 时，在 `bash example.sh` 后加上 `--quant nvfp4 --source local`。
+
 ```bash
 bash example.sh
 bash example.sh --devices 0,1,2,3,4,5,6,7 --prompt "A fox walking through snow, soft footsteps." --seed 42
@@ -151,8 +155,7 @@ bash example.sh --resolution 720p --no-sparse --no-teacache --no-sr --dry-run
 
 ```bash
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_QUANT=int4 MAGI2_RESIDENT_SR=1
-export MAGI2_RR_ACT_BITS=4 MAGI2_RR_RESERVE_GIB=15.5
-bash opt/serve_magi2.sh start
+MAGI2_RR_ACT_BITS=4 MAGI2_RR_RESERVE_GIB=15.5 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh status
 # 等 /health 返回对应的 quant、world_size 和 sr_backends 后再请求
 python generate.py --prompt "A fox in autumn woods, leaves rustling." --resolution 512p --fps 12.5 --seconds 10 --sr

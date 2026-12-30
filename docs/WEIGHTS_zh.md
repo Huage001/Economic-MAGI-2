@@ -105,7 +105,7 @@ MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 使用 `python prepare_quant.py --quant int4 --source download` 下载 G64。
 
-[NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂未发布权重。现阶段先用 `python prepare_base.py --all` 准备完整 BF16 和辅助模型，再用 `python prepare_quant.py --quant nvfp4 --source quantize` 本地转换。成品发布后，只需准备 `--aux` 并执行 `python prepare_quant.py --quant nvfp4 --source download`。
+直接下载 [NVFP4 成品](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 约需 277.81 GiB。运行 `python prepare_base.py --aux` 准备辅助文件，再运行 `python prepare_quant.py --quant nvfp4 --source download`。两部分共约 333.15 GiB，超分权重另计。无需完整 BF16 权重或校准文件。默认安装目录为 `$MAGI2_CKPT_ROOT/nvfp4`。
 
 `--source auto` 优先复用已有成品，其次续跑未完成的转换或下载。首次准备 NVFP4 时，默认从内置子目录下载。可用 `MAGI2_NVFP4_URL` 和 `MAGI2_NVFP4_REVISION` 指定其他来源及版本。
 

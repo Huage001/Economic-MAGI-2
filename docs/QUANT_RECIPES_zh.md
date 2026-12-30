@@ -8,7 +8,7 @@
 |---|---|---|---|
 | main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64)，约 265.01 GiB |
 | Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4)，约 264.31 GiB |
-| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | [NVFP4 目录](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) 已建立，暂无成品。发布前用 [MAGI-2 BF16](https://huggingface.co/sand-ai/MAGI-2) 本地校准并转换 |
+| main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4)，约 277.81 GiB，已校准 |
 | 三个分支 | `bf16` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 直接加载原始 BF16 权重，保留 FP32 路由 |
 | 三个分支 | `w8a8` 或 `int8` | `MAGI2_BF16_DIR`，`$MAGI2_CKPT_ROOT/base` | 加载原始 BF16 时动态量化 |
 
@@ -32,12 +32,16 @@ python prepare_base.py --aux
 python prepare_quant.py --quant int4 --source download \
   --url hf://Huage001/Economic-MAGI-2/INT4-G64
 
+# main（NVIDIA）
+python prepare_quant.py --quant nvfp4 --source download \
+  --url hf://Huage001/Economic-MAGI-2/NVFP4
+
 # Ascend950
 python prepare_quant.py --quant mxfp4 --source download \
   --url hf://Huage001/Economic-MAGI-2/MXFP4
 ```
 
-`main` 分支已内置 `hf://Huage001/Economic-MAGI-2/NVFP4`。当前请按[从 BF16 转换](#从-bf16-转换)准备 NVFP4。成品发布后，准备好 `--aux` 即可运行 `python prepare_quant.py --quant nvfp4 --source download`。
+`main` 分支已内置 `hf://Huage001/Economic-MAGI-2/NVFP4`。下载成品只需配套 `--aux` 辅助文件，无需采集校准数据。若要自行量化，请参阅[从 BF16 转换](#从-bf16-转换)。
 
 已有本地成品时可直接指定对应目录。未指定 `MAGI2_RR_DIR` 时，保留对 `int4-g64`、相邻 G64 目录、`ckpt/int4` 和旧版 RedRoman 目录的搜索顺序。需要更换版本或配方时请指向新目录。准备好全部依赖后，以下命令可完整离线运行。
 
@@ -45,6 +49,8 @@ python prepare_quant.py --quant mxfp4 --source download \
 python prepare_base.py --aux --check
 MAGI2_SR_SOURCE=local bash example.sh --source local
 ```
+
+以上示例使用分支默认精度。在 `main` 上离线运行 NVFP4 时，先执行 `unset MAGI2_RR_ACT_BITS`，再把最后一行替换为 `MAGI2_SR_SOURCE=local bash example.sh --quant nvfp4 --source local`。
 
 `--source` 优先于 `MAGI2_QUANT_SOURCE`，其次读取 `MAGI2_INT4_SOURCE`、`MAGI2_MXFP4_SOURCE` 或 `MAGI2_NVFP4_SOURCE`。下表适用于四位模型。目录已有成品时始终优先复用，推理前再检查分片。
 
@@ -55,15 +61,15 @@ MAGI2_SR_SOURCE=local bash example.sh --source local
 | `download` | 从 Hub 下载已发布的 G64、MXFP4 或 NVFP4 成品 |
 | `quantize` | 从本机 BF16 加载，按需采集激活峰值，转换并保存 |
 
-NVFP4 与 MXFP4 采用相同的下载流程。若目标修订的权重尚未发布完整，下载会中止。需要从 BF16 本地转换时，使用 `--source quantize`。
+NVFP4 与 MXFP4 采用相同的下载流程。若指定版本缺少文件，下载会中止。需要从 BF16 本地转换时，使用 `--source quantize`。
 
 `MAGI2_INT4_URL`、`MAGI2_MXFP4_URL` 或 `MAGI2_NVFP4_URL` 可覆盖默认来源，支持 Hugging Face 仓库 ID、`hf://` 路径或 HTTPS 仓库目录链接。留空仍使用内置目录。可用 `--revision`、`MAGI2_INT4_REVISION`、`MAGI2_MXFP4_REVISION` 或 `MAGI2_NVFP4_REVISION` 指定修订。下载锁定首次解析的提交，默认并发 16 个文件，`MAGI2_DOWNLOAD_WORKERS` 可调整。中断后重跑原命令。
 
-INT4-G64 和 MXFP4 目录的核心文件均为 1152 个专家分片、41 个稠密分片、音频统计和两份索引，共 1196 个。下载后检查分片头和索引。有 `SHA256.json` 时，核对清单覆盖范围并计算两份索引及音频统计的哈希。首次下载时可设置 `MAGI2_VERIFY_HASHES=1` 全量校验，额外读取整套权重。通过校验后才将临时目录改名。
+INT4-G64、NVFP4 和 MXFP4 的完整模型各有 1,196 个核心文件，包括 1,152 个专家分片、41 个稠密分片、音频统计及两份索引。下载器会检查分片头和索引。从 `Huage001/Economic-MAGI-2` 下载还需 `SHA256.json`，用于检查清单覆盖范围、两份索引和音频统计的哈希。首次下载时可设置 `MAGI2_VERIFY_HASHES=1` 全量校验，会额外读取整套权重。校验成功后才将暂存目录改名。
 
 ## 从 BF16 转换
 
-先用 `python prepare_base.py --all` 准备完整原始模型和辅助模型，合计约 954.15 GiB，另需为转换结果预留空间。若已有相同文件，脚本按清单复用。校准时需要空闲设备，已有合适的激活统计可跳过采集。只准备权重时按分支任选一条转换命令。
+先用 `python prepare_base.py --all` 准备完整的[原始 BF16 模型](https://huggingface.co/sand-ai/MAGI-2)和辅助模型，合计约 954.15 GiB，另需为转换结果预留空间。若已有相同文件，脚本按清单复用。校准时需要空闲设备，已有合适的激活统计可跳过采集。只准备权重时按分支任选一条转换命令。
 
 ```bash
 source env.sh
@@ -71,7 +77,7 @@ export MAGI2_DEVICES=0,1,2,3
 python prepare_base.py --all
 # main 或 Ascend910B
 python prepare_quant.py --quant int4 --source quantize
-# main（NVIDIA A100）
+# main（NVIDIA）
 python prepare_quant.py --quant nvfp4 --source quantize
 # Ascend950
 python prepare_quant.py --quant mxfp4 --source quantize

@@ -105,7 +105,7 @@ MAGI2_RESIDENT_SR=0 bash opt/serve_magi2.sh start
 
 Download G64 with `python prepare_quant.py --quant int4 --source download`.
 
-The [NVFP4 directory](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) exists, but the weights have yet to be published. For now, run `python prepare_base.py --all` to get the full BF16 model and the auxiliary models, then run `python prepare_quant.py --quant nvfp4 --source quantize` to convert the weights locally. Once the weights are published, you will only need to prepare the auxiliary files with `--aux` and run `python prepare_quant.py --quant nvfp4 --source download`.
+Download the [NVFP4 checkpoint](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) with `python prepare_base.py --aux` followed by `python prepare_quant.py --quant nvfp4 --source download`. The checkpoint takes about 277.81 GiB on disk, or 333.15 GiB with the auxiliary files, excluding SR. You can skip the full BF16 weights and calibration data. The default installation directory is `$MAGI2_CKPT_ROOT/nvfp4`.
 
 `--source auto` first looks for a complete checkpoint to reuse, then tries to resume an unfinished conversion or download. On a fresh NVFP4 setup, it defaults to downloading from the predefined repository subdirectory. Set `MAGI2_NVFP4_URL` and `MAGI2_NVFP4_REVISION` to use a different source and revision.
 

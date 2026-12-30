@@ -18,9 +18,9 @@ This is the **main** branch. Generate a video with stereo sound in MAGI-2, then 
 
 | Branch | Device | Default experts | Other modes | Example ranks |
 | --- | --- | --- | --- | ---: |
-| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, NVFP4 reference | 8 |
+| main | NVIDIA A100 | G64 INT4 W4A4 | BF16, dynamic INT8, [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) reference | 8 |
 | Ascend910B | Ascend 910B | G64 INT4 W4A16 | BF16, dynamic INT8 | 8 |
-| Ascend950 | Ascend 950DT | MXFP4 W4A4 | BF16, dynamic INT8 | 4 |
+| Ascend950 | Ascend 950DT | [MXFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/MXFP4) W4A4 | BF16, dynamic INT8 | 4 |
 
 **Default example** · `bash example.sh` generates 896×512 at 12.5 fps for a 10 s request, then runs LTX ×2 at 25 fps. The 125 input frames produce 249 frames at 1792×1024. Interpolation preserves the endpoints, so the video stream spans 9.96 s and the audio spans 10 s. The default seed is 42.
 
@@ -45,7 +45,6 @@ MAX_JOBS=4 BLOCK_SPARSE_ATTN_FORCE_BUILD=TRUE python -m pip install --no-build-i
 bash rust/build_reader.sh
 export MAGI2_ASSETS="$PWD"
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7
-export MAGI2_RR_ACT_BITS=4 MAGI2_RR_RESERVE_GIB=15.5
 source env.sh
 python -c 'import torch, torchaudio, av, triton, block_sparse_attn, h3_sparse_attention; print(torch.cuda.device_count())'
 ( source sr/ltx_env.sh && python -c 'import ltx_stage; print(ltx_stage._api().sigmas)' )
@@ -66,20 +65,16 @@ The 55.34 GiB is disk space. Qwen3.5-27B takes 51.77 GiB (24 files), the Wan 2.2
 python prepare_base.py --aux --workers 8
 ```
 
-If you already have a checkpoint, check its local directory. Skip this check for a fresh download.
+**Choose one four-bit checkpoint.** Both [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) and [calibrated NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) use the auxiliary files above. You can skip the original BF16 download and local calibration.
 
-```bash
-export MAGI2_RR_DIR="$MAGI2_CKPT_ROOT/int4-g64"
-python prepare_quant.py --quant int4 --source local
-```
+| Checkpoint | Download command | Default directory |
+|---|---|---|
+| INT4-G64 (default on A100) | `python prepare_quant.py --quant int4 --source download` | `$MAGI2_CKPT_ROOT/int4-g64` |
+| NVFP4 (H32, groups of 16) | `python prepare_quant.py --quant nvfp4 --source download` | `$MAGI2_CKPT_ROOT/nvfp4` |
 
-Point `MAGI2_RR_DIR` at the folder containing the manifest. Download [INT4-G64](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/INT4-G64) directly with the command below. The repository and subfolder are built in. The downloader pins a revision and checks the checkpoint before installing it. To use a different Hub location, override `MAGI2_INT4_URL`.
+NVFP4 takes about **277.81 GiB** on disk, or **333.15 GiB** with the auxiliary files. Allow extra space for SR. A100 uses the [NVFP4](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) reference implementation. Native acceleration targets SM100 and SM120. See [NVFP4 download and verification](docs/NVFP4.md).
 
-```bash
-python prepare_quant.py --quant int4 --source download
-```
-
-The [NVFP4 folder](https://huggingface.co/Huage001/Economic-MAGI-2/tree/main/NVFP4) is in place, but the weights have yet to be published. For now, prepare the full BF16 model and use `--quant nvfp4 --source quantize` as shown below. Once the weights are published, run `python prepare_quant.py --quant nvfp4 --source download` after preparing the auxiliary files.
+For an existing checkpoint, point `MAGI2_RR_DIR` or `MAGI2_NVFP4_DIR` at its manifest directory and replace `--source download` with `--source local` in the corresponding command. The downloader pins the revision and verifies the files. Repeat the same command to resume an interrupted download. Override the location with `MAGI2_INT4_URL` or `MAGI2_NVFP4_URL`.
 
 **BF16 inference, dynamic INT8, and local conversion** all require the full set of 79 files. The original MAGI BF16 weights take about 898.81 GiB on disk, or 954.15 GiB with the auxiliary models. Allow extra space for any converted files. Run one of the following launch commands after preparing SR in section 3.
 
@@ -132,6 +127,15 @@ To override individual sources, save a JSON file (for example `sources.json`) an
 
 ## 4. Run one request
 
+Choose the precision you prepared. `bash example.sh` defaults to G64 INT4 and downloads it if missing. If you downloaded NVFP4, run these two lines instead.
+
+```bash
+unset MAGI2_RR_ACT_BITS
+bash example.sh --quant nvfp4 --source local
+```
+
+Each command below is a separate G64 INT4 example. To use NVFP4, add `--quant nvfp4 --source local` after `bash example.sh`.
+
 ```bash
 bash example.sh
 bash example.sh --devices 0,1,2,3,4,5,6,7 --prompt "A fox walking through snow, soft footsteps." --seed 42
@@ -159,8 +163,7 @@ bash example.sh --resolution 720p --no-sparse --no-teacache --no-sr --dry-run
 
 ```bash
 export MAGI2_DEVICES=0,1,2,3,4,5,6,7 MAGI2_QUANT=int4 MAGI2_RESIDENT_SR=1
-export MAGI2_RR_ACT_BITS=4 MAGI2_RR_RESERVE_GIB=15.5
-bash opt/serve_magi2.sh start
+MAGI2_RR_ACT_BITS=4 MAGI2_RR_RESERVE_GIB=15.5 bash opt/serve_magi2.sh start
 bash opt/serve_magi2.sh status
 # Wait for /health to report the expected quant, world_size and sr_backends.
 python generate.py --prompt "A fox in autumn woods, leaves rustling." --resolution 512p --fps 12.5 --seconds 10 --sr
