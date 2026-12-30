@@ -1,4 +1,4 @@
-# A5 权重与首次启动
+# Ascend950 权重与首次启动
 
 ## 从 Hugging Face 准备 MAGI 权重
 

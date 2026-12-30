@@ -1,24 +1,24 @@
 # Economic-MAGI-2 · Ascend 950DT
 
-**English** · [中文](README_ZH.md) · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [A3 · Ascend 910B](https://github.com/Huage001/Economic-MAGI-2/tree/A3) · [A5 · Ascend 950DT](https://github.com/Huage001/Economic-MAGI-2/tree/A5)
+**English** · [中文](README_ZH.md) · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/tree/main) · [Ascend910B](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend910B) · [Ascend950](https://github.com/Huage001/Economic-MAGI-2/tree/Ascend950)
 
-This is the **A5** branch. Generate a video with stereo sound in MAGI-2, then refine its latent with LTX-2.5 or Wan 2.1 FlashVSR. The three branches share the same request options. Kernels, quantized formats and memory management depend on the hardware.
+This is the **Ascend950** branch. Generate a video with stereo sound in MAGI-2, then refine its latent with LTX-2.5 or Wan 2.1 FlashVSR. The three branches share the same request options. Kernels, quantized formats and memory management depend on the hardware.
 
 | Branch | Device | Default experts | Other modes | Example ranks |
 | --- | --- | --- | --- | ---: |
 | main | NVIDIA A100 | G64 INT4 W4A4 | dynamic INT8, NVFP4 reference | 8 |
-| A3 | Ascend 910B | G64 INT4 W4A16 | dynamic INT8 | 8 |
-| A5 | Ascend 950DT | MXFP4 W4A4 | dynamic INT8 | 4 |
+| Ascend910B | Ascend 910B | G64 INT4 W4A16 | dynamic INT8 | 8 |
+| Ascend950 | Ascend 950DT | MXFP4 W4A4 | dynamic INT8 | 4 |
 
 **Default example** · `bash example.sh` generates 896×512 at 12.5 fps for a 10 s request, then runs LTX ×2 at 25 fps. The 125 input frames produce 249 frames at 1792×1024. Interpolation preserves the endpoints, so the video stream spans 9.96 s and the audio spans 10 s. The default seed is 42.
 
 ## 1. Install
 
-Clone the `A5` branch for a new installation. If you already have this branch, start in its root directory.
+Clone the `Ascend950` branch for a new installation. If you already have this branch, start in its root directory.
 
 ```bash
-git clone --branch A5 --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-A5
-cd Economic-MAGI-2-A5
+git clone --branch Ascend950 --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-Ascend950
+cd Economic-MAGI-2-Ascend950
 ```
 
 Start with a Linux AArch64 950DT image containing Python 3.12, CANN 9.2.1, torch 2.10.0, torch_npu 2.10.0.post7, torchvision 0.25, torchaudio 2.10, Triton 3.6.0 and triton-ascend 3.6.0.post2. Use Bash from the repository root. Install FFmpeg, ffprobe, curl, flock and setsid. Reserve the selected devices before running. If using an external environment, set `MAGI2_VENV` to its absolute path. Adjust the asset root and any CANN path **before** sourcing `env.sh`. Keep prebuilt binaries matched to the runtime ABI.
@@ -150,7 +150,7 @@ bash opt/serve_magi2.sh stop
 - The direct `generate.py` client defaults to base only. Add `--sr` for LTX. Set precision before starting the service. Use `MAGI2_API_PORT` to change the default port 8088.
 - Full attention keeps Q local and exchanges packed KV once. `MAGI2_ATTN_SP=ulysses` enables the two All-to-All control. Sparse attention uses Ulysses, Spark-H3 for steps 1–4 and block sparse attention for steps 5–16. The backend is Spark-H3 (Triton Ascend) + `torch_npu.npu_block_sparse_attention`. `MAGI2_SPARK_KEEP` and `MAGI2_BLOCK_KEEP` each default to 0.10. TeaCache uses `MAGI2_TEACACHE_THRESHOLD=0.25` and `MAGI2_TEACACHE_MAX_SKIP=1` in the service.
 - Sequence-parallel ranks split MoE experts. Resident LTX uses tensor parallelism and keeps 20% of video attention blocks. The fixed context avoids encoding a new SR prompt. Clean audio participates in each forward pass and is never noised or updated. A 25 fps base skips the temporal upscaler.
-- The A5 example can keep LTX resident with 1, 2, 4 or 8 ranks. Set `MAGI2_RESIDENT_SR=0` for staged execution. Wan defaults to staged execution so it only needs its 16 files. See [staged SR](sr/COLD.md) and [advanced options](docs/USAGE.md).
+- The Ascend950 example can keep LTX resident with 1, 2, 4 or 8 ranks. Set `MAGI2_RESIDENT_SR=0` for staged execution. Wan defaults to staged execution so it only needs its 16 files. See [staged SR](sr/COLD.md) and [advanced options](docs/USAGE.md).
 - Offline checks from the root run with `python -B -m unittest test_example test_generate test_prepare_base test_prepare_quant sr.test_assets`.
 
 ## Attribution

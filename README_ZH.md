@@ -1,24 +1,24 @@
 # Economic-MAGI-2 · Ascend 950DT
 
-[English](README.md) · **中文** · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/blob/main/README_ZH.md) · [A3 · 昇腾 910B](https://github.com/Huage001/Economic-MAGI-2/blob/A3/README_ZH.md) · [A5 · 昇腾 950DT](https://github.com/Huage001/Economic-MAGI-2/blob/A5/README_ZH.md)
+[English](README.md) · **中文** · [main · NVIDIA A100](https://github.com/Huage001/Economic-MAGI-2/blob/main/README_ZH.md) · [Ascend910B](https://github.com/Huage001/Economic-MAGI-2/blob/Ascend910B/README_ZH.md) · [Ascend950](https://github.com/Huage001/Economic-MAGI-2/blob/Ascend950/README_ZH.md)
 
-当前分支为 **A5**。先用 MAGI-2 生成带立体声的原片，再把 latent 交给 LTX-2.5 或 Wan 2.1 FlashVSR 超分。三个分支共用请求参数，算子、量化格式和显存管理按硬件适配。
+当前分支为 **Ascend950**。先用 MAGI-2 生成带立体声的原片，再把 latent 交给 LTX-2.5 或 Wan 2.1 FlashVSR 超分。三个分支共用请求参数，算子、量化格式和显存管理按硬件适配。
 
 | 分支 | 设备 | 示例默认 MoE | 其他精度 | 默认卡数 |
 | --- | --- | --- | --- | ---: |
 | main | NVIDIA A100 | G64 INT4 W4A4 | 动态 INT8、NVFP4 参考实现 | 8 |
-| A3 | 昇腾 910B | G64 INT4 W4A16 | 动态 INT8 | 8 |
-| A5 | 昇腾 950DT | MXFP4 W4A4 | 动态 INT8 | 4 |
+| Ascend910B | 昇腾 910B | G64 INT4 W4A16 | 动态 INT8 | 8 |
+| Ascend950 | 昇腾 950DT | MXFP4 W4A4 | 动态 INT8 | 4 |
 
 **默认示例**　执行 `bash example.sh`，按 10 秒、12.5 fps、种子 42 生成 896×512 原片，再用 LTX 做空间和时间 ×2。125 帧插值后保留首尾帧，得到 1792×1024、25 fps、249 帧。视频流时长 9.96 秒，音轨 10 秒。
 
 ## 1. 配置环境
 
-首次安装请克隆 `A5` 分支。如果本地已有该分支，直接进入仓库根目录即可。
+首次安装请克隆 `Ascend950` 分支。如果本地已有该分支，直接进入仓库根目录即可。
 
 ```bash
-git clone --branch A5 --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-A5
-cd Economic-MAGI-2-A5
+git clone --branch Ascend950 --single-branch https://github.com/Huage001/Economic-MAGI-2.git Economic-MAGI-2-Ascend950
+cd Economic-MAGI-2-Ascend950
 ```
 
 以 Linux AArch64、Python 3.12、CANN 9.2.1 的 950DT 镜像为基准。镜像应预装 torch 2.10.0、torch_npu 2.10.0.post7、torchvision 0.25、torchaudio 2.10、Triton 3.6.0 和 triton-ascend 3.6.0.post2。请在仓库根目录使用 Bash。准备 FFmpeg、ffprobe、curl、flock 和 setsid，确认分配的设备空闲。使用现有环境可设置 `MAGI2_VENV` 为绝对路径。请在 `source env.sh` 前按机器实际情况修改权重根目录和 CANN 路径。预编译库需要匹配运行时 ABI。
@@ -154,7 +154,7 @@ bash opt/serve_magi2.sh stop
 - 直接调用 `generate.py` 默认只出原片，加 `--sr` 启用 LTX。精度在服务启动前指定。服务端口默认 8088，可通过 `MAGI2_API_PORT` 修改。
 - 全注意力保留本地 Q，合并 KV 后只做一次 All-Gather。`MAGI2_ATTN_SP=ulysses` 可切回两次 All-to-All。稀疏注意力走 Ulysses，前 4 步 Spark-H3、后 12 步块稀疏，后端为 Spark-H3 (Triton Ascend) + `torch_npu.npu_block_sparse_attention`。`MAGI2_SPARK_KEEP` 和 `MAGI2_BLOCK_KEEP` 默认均为 0.10。服务默认 `MAGI2_TEACACHE_THRESHOLD=0.25`，`MAGI2_TEACACHE_MAX_SKIP=1`。
 - MAGI 做序列并行和 MoE 专家分片。常驻 LTX 做张量并行，视频自注意力保留 20% 的块。文本直接读取固定条件。音频参与每一步前向，始终不加噪、不更新。25 fps 原片跳过时间放大器。
-- A5 示例支持在 1、2、4、8 卡常驻 LTX。设置 `MAGI2_RESIDENT_SR=0` 可显式分阶段运行。Wan 默认分阶段执行，只需准备对应的 16 份文件。详见[分阶段超分](sr/COLD.md)和[高级参数](docs/USAGE.md)。
+- Ascend950 示例支持在 1、2、4、8 卡常驻 LTX。设置 `MAGI2_RESIDENT_SR=0` 可显式分阶段运行。Wan 默认分阶段执行，只需准备对应的 16 份文件。详见[分阶段超分](sr/COLD.md)和[高级参数](docs/USAGE.md)。
 - 在仓库根目录用 `python -B -m unittest test_example test_generate test_prepare_base test_prepare_quant sr.test_assets` 做离线检查。
 
 ## 来源与修改

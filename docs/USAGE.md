@@ -1,4 +1,4 @@
-# A5 推理指南
+# Ascend950 推理指南
 
 ## 一次运行完整链路
 
@@ -41,7 +41,7 @@ MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
   --resolution 448x256 --fps 12.5 --seconds 2 --seed 42
 ```
 
-`run.sh --plan` 只读参数，`--check` 核对已有模型与运行依赖。正常运行支持 `--prompt-file`、`--image`、`--reference-groups` 和 `--samples`，详见 `bash run.sh --help`。服务与一次性推理共用 [A5 参数](../opt/a5_env.sh)。
+`run.sh --plan` 只读参数，`--check` 核对已有模型与运行依赖。正常运行支持 `--prompt-file`、`--image`、`--reference-groups` 和 `--samples`，详见 `bash run.sh --help`。服务与一次性推理共用 [Ascend950 参数](../opt/a5_env.sh)。
 
 | 卡数 | Qwen 流水并行 | 每卡每个 MoE 层负责的头数 | Rust 分块上限 | 常驻 LTX |
 | ---: | ---: | ---: | ---: | ---: |
