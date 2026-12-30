@@ -5,9 +5,9 @@
 | 分支 | `--quant` | 本地目录变量及默认位置 | 可选下载变量 |
 |---|---|---|---|
 | 三个分支 | `w8a8` | 原始 BF16，`$MAGI2_CKPT_ROOT/base` | 无需下载 INT8 |
-| main、A3 | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | `MAGI2_INT4_URL` |
+| main、Ascend910B | `int4` | `MAGI2_RR_DIR`，`$MAGI2_CKPT_ROOT/int4-g64` | `MAGI2_INT4_URL` |
 | main | `nvfp4` | `MAGI2_NVFP4_DIR`，`$MAGI2_CKPT_ROOT/nvfp4` | `MAGI2_NVFP4_URL` |
-| A5 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | `MAGI2_MXFP4_URL` |
+| Ascend950 | `mxfp4` | `MAGI2_MXFP4_DIR`，`$MAGI2_CKPT_ROOT/mxfp4` | `MAGI2_MXFP4_URL` |
 
 ## 选择来源
 
@@ -52,14 +52,14 @@ main 分支的 NVFP4 和 950DT 的 MXFP4 首次转换分别执行下列命令。
 ```bash
 # main（NVIDIA A100）
 python prepare_quant.py --quant nvfp4 --source quantize
-# A5
+# Ascend950
 python prepare_quant.py --quant mxfp4 --source quantize
 ```
 
 ## 配方
 
-- **动态 INT8** 采用 [vLLM Ascend 官方示例](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py) 的 [INT8 预设](https://github.com/vllm-project/compressed-tensors/blob/main/src/compressed_tensors/quantization/quant_scheme.py)。加载 BF16 时，每个进程按输出通道对本地专家和适用的稠密投影做对称量化，推理时激活按 token 动态量化。保留浮点路由和输出头，无需语料校准。MAGI 的专家参数是三维张量，仓库使用等价的分行打包和对应设备的动态算子，不依赖 vLLM 运行时。默认不写 INT8 副本，可选 `MAGI2_W8A8_CACHE`。独立工具 `python opt/quant/w8a8_int8_dynamic_moe.py --plan` 可估算跨卡数复用缓存的空间。A5 旧缓存与新权重尺度不同，首次使用时会生成新键。
-- **INT4 G64** 按 [RedRoman 的量化方法](https://github.com/RedRoman/MAGI-2-INT4) 采集 36 层 Gate/Up 和 Down 的逐专家、逐通道峰值。默认使用三条提示词、448×256、12.5 fps、10 秒、去噪步号 0/5/10/15。用 `RR_CALIBRATION` 指定 72 个张量的统计文件。先平滑，再按 64 元素分组拟合带符号 INT4 的最小均方误差尺度。平滑乘数为权重峰值与激活峰值之比的平方根，限制在 [1/32, 32]，未观测的通道取 1。A3 使用 W4A16。main 在 A100 上设置 `MAGI2_RR_ACT_BITS=4` 启用原生有符号 INT4 W4A4。
+- **动态 INT8** 采用 [vLLM Ascend 官方示例](https://github.com/vllm-project/vllm-ascend/blob/main/examples/quantization/llm-compressor/w8a8_int8_dynamic_moe.py) 的 [INT8 预设](https://github.com/vllm-project/compressed-tensors/blob/main/src/compressed_tensors/quantization/quant_scheme.py)。加载 BF16 时，每个进程按输出通道对本地专家和适用的稠密投影做对称量化，推理时激活按 token 动态量化。保留浮点路由和输出头，无需语料校准。MAGI 的专家参数是三维张量，仓库使用等价的分行打包和对应设备的动态算子，不依赖 vLLM 运行时。默认不写 INT8 副本，可选 `MAGI2_W8A8_CACHE`。独立工具 `python opt/quant/w8a8_int8_dynamic_moe.py --plan` 可估算跨卡数复用缓存的空间。Ascend950 旧缓存与新权重尺度不同，首次使用时会生成新键。
+- **INT4 G64** 按 [RedRoman 的量化方法](https://github.com/RedRoman/MAGI-2-INT4) 采集 36 层 Gate/Up 和 Down 的逐专家、逐通道峰值。默认使用三条提示词、448×256、12.5 fps、10 秒、去噪步号 0/5/10/15。用 `RR_CALIBRATION` 指定 72 个张量的统计文件。先平滑，再按 64 元素分组拟合带符号 INT4 的最小均方误差尺度。平滑乘数为权重峰值与激活峰值之比的平方根，限制在 [1/32, 32]，未观测的通道取 1。Ascend910B 使用 W4A16。main 在 A100 上设置 `MAGI2_RR_ACT_BITS=4` 启用原生有符号 INT4 W4A4。
 - **NVFP4** 用 `MAGI2_NVFP4_CALIB` 指定统计文件。默认复用 G64 的采集器，Gate/Up 在每个 MoE Head 内共享 256 个专家的通道峰值，平滑指数 0.25，Down 不平滑。随后进行 H32 旋转、E2M1 量化和每 16 元素 E4M3 尺度编码。A100 无原生 NVFP4 矩阵乘指令，`MAGI2_NVFP4_BACKEND=auto` 使用保留 W4A4 舍入的参考实现，解量化后做 BF16 矩阵乘，性能与原生 INT4 不同。
 - **MXFP4** 用 `MAGI2_MXFP4_CALIB` 指定统计文件。默认采集同样三条提示词的 4 秒样本，仅需要 36 个 Gate/Up 峰值张量。Head 共享指数 0.25 的平滑乘数，Down 不平滑，执行 H32 旋转、32 元素分组和 950 原生动态 MX 量化。NVFP4 与 MXFP4 参数布局不同，成品不能互换。
 
