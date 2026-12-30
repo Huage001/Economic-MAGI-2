@@ -41,6 +41,7 @@ def run_job(job, device, context=CONTEXT, hot=None, during_mux=None, *, ltx_nois
     schedule = ltx_schedule(ltx_noise, ltx_steps)
     if hot is None:
         validate(context)
+        torch.npu.reset_peak_memory_stats(device)
     paths = ltx_args()
     paths["text_encoder_path"] = None
     mode = os.getenv("LTX_PARALLEL", "sp").lower()
@@ -82,6 +83,10 @@ def run_job(job, device, context=CONTEXT, hot=None, during_mux=None, *, ltx_nois
         sigmas=schedule["ltx_sigmas"],
         **opts,
     )
+    if hot is None:
+        peak = torch.tensor([round(torch.npu.max_memory_allocated(device) / 2**20)], dtype=torch.int32, device=device)
+        dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+        peak_mib = peak.item()
 
     def encode():
         if hashlib.sha256(pcm.numpy().tobytes()).hexdigest() != before:
@@ -115,6 +120,8 @@ def run_job(job, device, context=CONTEXT, hot=None, during_mux=None, *, ltx_nois
             mux_s=round(elapsed, 2),
             total_refine_s=round(time.perf_counter() - t0, 2),
         )
+        if hot is None:
+            result["max_peak_mib"] = peak_mib
         (job / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(f"[LTX-{mode.upper()}{dist.get_world_size()}] mux={elapsed:.2f}s wall_total={time.perf_counter()-t0:.2f}s", flush=True)
         return result

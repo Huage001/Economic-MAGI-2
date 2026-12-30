@@ -1,0 +1,9 @@
+{
+  "projector_21000.pt": "",
+  "decoder_head_1950.safetensors": "",
+  "posi_prompt.pth": "https://huggingface.co/deAPI-ai/flashvsr-v1-1/resolve/6a3a7078679506e0f8fc01a015a4d7af8d60cc6f/posi_prompt.pth",
+  "TCDecoder.ckpt": "https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/resolve/2aa7e1f3ab50e743537d1eca243fb0bff442b336/TCDecoder.ckpt",
+  "diffusion_pytorch_model_streaming_dmd.safetensors": "https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/resolve/2aa7e1f3ab50e743537d1eca243fb0bff442b336/diffusion_pytorch_model_streaming_dmd.safetensors",
+  "Wan2.1_VAE.pth": "https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B/resolve/37ec512624d61f7aa208f7ea8140a131f93afc9a/Wan2.1_VAE.pth",
+  "ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors": "https://huggingface.co/Lightricks/LTX-2.5/resolve/69ecadd4932572caf956135d41cbcdbd697aa442/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors"
+}

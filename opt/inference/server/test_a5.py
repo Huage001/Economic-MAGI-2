@@ -184,10 +184,11 @@ class DynamicInt8Tests(unittest.TestCase):
                 self.assertEqual(loaded.block.layers[0].attention.linear_qkv.packed_weight.dtype, torch.int8)
                 torch.testing.assert_close(moe.router.weight, original.router.weight)
                 for attr in ("W_gate_up", "W_down"):
-                    local = getattr(original, attr)[8:].float()
-                    expected = local.abs().amax(-1) / 127.0
-                    torch.testing.assert_close(getattr(moe, attr + "_scale"), expected)
-                    q = (local / expected[:, :, None]).round().clamp(-127, 127).to(torch.int8)
+                    local = getattr(original, attr)[8:]
+                    expected = (local.abs().amax(-1).float() / 127.5).to(local.dtype)
+                    expected = torch.where(expected == 0, torch.finfo(local.dtype).eps, expected)
+                    torch.testing.assert_close(getattr(moe, attr + "_scale"), expected.float())
+                    q = (local / expected[:, :, None]).float().round().clamp(-128, 127).to(torch.int8)
                     torch.testing.assert_close(getattr(moe, attr), q)
                 x = torch.randn((3, 2, 16), dtype=torch.bfloat16)
                 y = moe._experts(x)

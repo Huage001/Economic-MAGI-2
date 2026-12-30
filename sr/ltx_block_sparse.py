@@ -172,6 +172,21 @@ class LtxBlockSparseAttention:
             return self.fallback(q, k, v, heads)
         return self.fallback(q, k, v, heads, mask)
 
+    def _by_head(self, q, k, v, heads):
+        # The complete time/space grid participates in every head's top-k.
+        # QK RMSNorm and RoPE have already run at the original model width.
+        limit = int(os.getenv("LTX_BLOCK_HEAD_CHUNK", "8" if self.n > 65536 else "0"))
+        if not 0 < limit < heads:
+            return self._sparse_one(q, k, v, heads)
+        result = torch.empty_like(v)
+        for start in range(0, heads, limit):
+            count = min(limit, heads - start)
+            columns = slice(start * 128, (start + count) * 128)
+            result[:, columns] = self._sparse_one(
+                q[:, columns].contiguous(), k[:, columns].contiguous(), v[:, columns].contiguous(), count,
+            )
+        return result
+
     def _sparse_one(self, q_n: torch.Tensor, k_n: torch.Tensor, v_n: torch.Tensor, heads: int) -> torch.Tensor:
         # q_n, k_n, v_n: [N, H*128] bf16
         device = q_n.device
@@ -197,9 +212,13 @@ class LtxBlockSparseAttention:
             qf = qa.float().mul_(mf)
             qm = qf.sum(2).mul_(ic)
             q2 = qf.square_().sum(2).mul_(ic)
+            # At 720p a full FP32 projection on one worker is ~2 GiB.
+            # Reuse that allocation for K, then release it before the kernel.
+            del qf
             kf = ka.float().mul_(mf)
             km = kf.sum(2).mul_(ic)
             var = kf.square_().sum(2).mul_(ic).sub_(km.square()).clamp_min_(0.0)
+            del kf
 
         scores = torch.bmm(qm, km.transpose(1, 2)).mul_(128**-0.5)
         scores.add_(plan["log_cnt_t"]).add_(torch.bmm(q2, var.transpose(1, 2)), alpha=0.5 / 128)
@@ -213,6 +232,7 @@ class LtxBlockSparseAttention:
             route[0].scatter_(2, ids, 1)
         else:
             route[0].scatter_(2, ids, ks.expand(heads, -1, -1))
+        del ids, scores, qm, km, q2, var
 
         native = _npu_bsa(device)
         if native is not None:
@@ -318,9 +338,9 @@ class LtxBlockSparseAttention:
                 return self._call_fallback(q, k, v, heads, mask)
 
         if b == 1:
-            y = self._sparse_one(q_in[0], k_in[0], v[0], heads).unsqueeze(0)
+            y = self._by_head(q_in[0], k_in[0], v[0], heads).unsqueeze(0)
         else:
-            y = torch.stack([self._sparse_one(q_in[i], k_in[i], v[i], heads) for i in range(b)], dim=0)
+            y = torch.stack([self._by_head(q_in[i], k_in[i], v[i], heads) for i in range(b)], dim=0)
 
         if pad_idx is not None:
             full_y = torch.zeros((b, q_len, d), dtype=y.dtype, device=y.device)

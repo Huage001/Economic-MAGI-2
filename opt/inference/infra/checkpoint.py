@@ -34,7 +34,7 @@ def _checkpoint_index(ckpt_dir: str) -> dict[str, str]:
 
 
 @torch.no_grad()
-def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.device) -> int:
+def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.device, *, vllm_recipe=False) -> int:
     dense8 = os.getenv("MAGI2_W8A8_DENSE", "1") == "1"
     if dense8:
         from inference.model.w8a8_dense import prepare_dense
@@ -83,7 +83,7 @@ def _load_dense(model: Magi2Transformer, index: dict[str, str], device: torch.de
                     tensor = torch.nn.Parameter(tensor, requires_grad=False)
                 setattr(module, attr, tensor)
                 if dense8 and isinstance(module, GroupedLinear) and tensor.dtype == torch.bfloat16:
-                    prepare_dense(module)
+                    prepare_dense(module, vllm_recipe=vllm_recipe)
                     resident_bytes += module.packed_weight.nbytes + module.output_scale.nbytes - size
                     del tensor
     if device.type == "npu":
@@ -113,7 +113,7 @@ def _load_w8a8(model, config, ckpt_dir, device):
                 raise KeyError(f"Missing {name} in {ckpt_dir}. W8A8 requires the original BF16 weights")
             by_file[index[name]].append((moe, attr, name))
 
-    dense_bytes = _load_dense(model, index, device)
+    dense_bytes = _load_dense(model, index, device, vllm_recipe=True)
     host_bytes = 0
     for n, (path, entries) in enumerate(sorted(by_file.items()), 1):
         with safe_open(path, framework="pt", device="cpu") as shard:
@@ -124,7 +124,10 @@ def _load_w8a8(model, config, ckpt_dir, device):
                 target = getattr(moe, attr)
                 if weight.shape != target.shape or weight.dtype != torch.bfloat16:
                     raise ValueError(f"Expected BF16 {tuple(target.shape)} in {name}, got {weight.shape} {weight.dtype}")
-                packed = pack_experts(weight, device, source=(path, name, moe.head_start))
+                packed = pack_experts(
+                    weight, device, source=(path, name, moe.head_start),
+                    full_bank=(moe.num_heads, moe.num_experts),
+                )
                 setattr(moe, attr, torch.nn.Parameter(packed.q.transpose(1, 2), requires_grad=False))
                 moe.register_buffer(attr + "_scale", packed.scale)
                 host_bytes += packed.q.nbytes + packed.scale.nbytes

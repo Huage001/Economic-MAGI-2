@@ -8,11 +8,13 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, ExitStack
+from time import perf_counter
 
 from fixed_sr import CONTEXT, PROMPT as SR_PROMPT, TAG, validate
 from models import BASE, ROOT, LTX, locate, uni_args, ltx_args
@@ -77,27 +79,29 @@ def arguments():
     resolutions = {"896x512": "540p", "448x256": "256p", "1280x720": "720p"}
     p.add_argument("--size", default="896x512", help="MAGI source WIDTHxHEIGHT, both multiples of 16")
     p.add_argument("--fps", type=float, choices=(12.5, 25), default=12.5, help="MAGI input rate")
-    p.add_argument("--seconds", type=float, default=2.0)
+    p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--prompt", default=PROMPT)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--job", type=Path, default=Path("output/magi-ltx"))
     p.add_argument("--image", type=Path)
     p.add_argument("--context", type=Path, default=CONTEXT, help="Precomputed SoL-H3 conditioning for LTX-2.5")
     p.add_argument(
-        "--npu", type=int, choices=range(8), default=7, help="Physical NPU for mapping and LTX only"
+        "--npu", type=int, choices=range(8), help="Single-worker physical NPU (first visible card, otherwise 7)"
     )
     p.add_argument("--map-cpu", action="store_true", help="Use FP32 CPU for the VAE mapping")
     p.add_argument(
         "--workers",
         type=int,
-        choices=(1, 2, 4, 8),
         default=int(os.getenv("SR_WORKERS", "1")),
-        help="Number of NPUs for parallel map/refine (1=single --npu, 2, 4 or 8=distributed HCCL)",
+        choices=(1, 2, 4, 8),
+        help="Number of NPUs for cold Wan grid or LTX mapping and refinement",
     )
     p.add_argument("--backend", choices=("ltx", "wan21"), default="ltx")
     p.add_argument("--scale", choices=(2, 4), type=int, default=2)
     add_ltx_options(p)
     args = p.parse_args()
+    if args.workers not in (1, 2, 4, 8):
+        p.error("SR_WORKERS must be 1, 2, 4 or 8")
     args.schedule = check_ltx_options(p, args)
     if args.backend == "ltx" and args.scale != 2:
         p.error("LTX supports x2 only")
@@ -118,13 +122,21 @@ def preflight(phases, context):
         if subprocess.run([sys.executable, "fetch.py", "--check"], cwd=ROOT).returncode:
             failed.append("MAGI-2 checkpoint")
     files = []
-    if "map" in phases:
+    if "map" in phases or "wan21" in phases:
         uni = uni_args()
-        files.extend(uni[k] for k in ("wan_vae", "anchor_vae", "ltx_vae"))
+        files.extend(uni[k] for k in ("wan_vae", "anchor_vae"))
+        if "map" in phases:
+            files.append(uni["ltx_vae"])
         for e in json.loads((BASE / "manifest.json").read_text()):
+            if "map" not in phases and "ltx" in e["path"]:
+                continue
             f = uni["weights"] / e["path"]
             if not f.is_file() or f.stat().st_size != e["size"]:
                 failed.append(str(f))
+    if "wan21" in phases:
+        from flash_backend import WEIGHTS, available
+        if not available():
+            failed.append(f"Wan2.1 FlashVSR weights in {WEIGHTS}")
     if "refine" in phases:
         context = validate(context or CONTEXT)
         files.append(context)
@@ -147,7 +159,9 @@ def preflight(phases, context):
 def reserve_card(card):
     locks = []
     try:
-        for d in map(Path, filter(None, os.getenv("MAGI2_DEVICE_LOCK_DIRS", "").split(os.pathsep))):
+        dirs = os.getenv("MAGI2_DEVICE_LOCK_DIRS", "").split(os.pathsep)
+        dirs.append(os.getenv("MAGI2_LOCK_DIR"))
+        for d in sorted({Path(p).expanduser().resolve() for p in dirs if p}):
             path = d / f"npu{card}.lock"
             if path.is_file():
                 handle = path.open("rb")
@@ -157,10 +171,12 @@ def reserve_card(card):
                 except BlockingIOError:
                     print(f"NPU {card} is reserved", file=sys.stderr)
                     raise SystemExit(75)
-        status = subprocess.check_output(["npu-smi", "info", "-t", "proc-mem", "-i", str(card)], text=True)
-        if "No process in device." not in status or "Process id:" in status:
-            print(f"NPU {card} busy or idle status unavailable. For an idle 8-card MAGI API use "
-                  "bash sr/run_sr.sh post-idle --job <job_dir> --workers 8", file=sys.stderr)
+        # The 950 driver reports idle devices on the summary page. Match
+        # devices.sh and reject missing status or another physical card's row.
+        status = subprocess.run(["npu-smi", "info"], text=True, capture_output=True,
+                                env=dict(os.environ, LC_ALL="C"))
+        if status.returncode or not re.search(rf"No running processes found in NPU {card}(?:\s|$)", status.stdout):
+            print(f"Cannot verify NPU {card} is idle. Check npu-smi info.", file=sys.stderr)
             raise SystemExit(75)
         yield
     finally:
@@ -188,7 +204,8 @@ def map_video(job, device):
 
     tensors, meta, geo = read(job / SOURCE, "wan")
     torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))
-    z = convert(tensors["video"], **uni_args(), device=device).cpu()
+    z = convert(tensors["video"], **uni_args(), device=device,
+                max_wan_tokens=int(os.getenv("UNI_MAX_WAN_TOKENS", "7"))).cpu()
     if list(z.shape) != geo["ltx"]:
         raise ValueError("Unexpected temporal or spatial compression")
     write(job / MAPPED, {"video": z, "waveform": tensors["waveform"]}, dict(meta, space="ltx"))
@@ -339,6 +356,7 @@ def mux(job, frames, pcm, geo, *, streaming=False, output_name=OUTPUT):
 
 
 def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
+    started = perf_counter()
     import torch
     from inference.pipeline.sr_bundle import ltx_schedule, read
     from ltx_stage import refine, enable_eager_compat
@@ -354,7 +372,10 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
     )
     from ltx_int8 import make_stage
 
+    # A single cold worker has no HCCL process group to shard the DiT.
+    os.environ["LTX_PARALLEL"] = "sp"
     torch.set_num_threads(int(os.getenv("SR_CPU_THREADS", "8")))
+    torch.npu.reset_peak_memory_stats(device)
     tensors, meta, geo = read(job / MAPPED, "ltx")
     paths = ltx_args()
     opts = {}
@@ -379,7 +400,9 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
     )
     if digest() != before:
         raise RuntimeError("Source audio changed unexpectedly")
+    mux_start = perf_counter()
     mux(job, frames, pcm, geo)
+    end = perf_counter()
     result = dict(
         **geo,
         **schedule,
@@ -389,10 +412,64 @@ def render(job, device, context, *, ltx_noise=None, ltx_steps=None):
         audio_noise=0,
         audio_update=False,
         audio_forward=bool(schedule["ltx_steps"]),
+        sp_ranks=1,
+        tp_ranks=1,
+        block_sparse_keep=float(os.getenv("LTX_BLOCK_KEEP", "0.20")) if os.getenv("LTX_BLOCK_SPARSE", "1") != "0" else 1.0,
         spatial_factor=2,
+        mux_s=round(end - mux_start, 2),
+        total_refine_s=round(end - started, 2),
+        max_peak_mib=round(torch.npu.max_memory_allocated(device) / 2**20),
     )
     (job / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+def worker_cards(args):
+    visible = os.getenv("ASCEND_RT_VISIBLE_DEVICES", os.getenv("MAGI2_DEVICES"))
+    if args.workers == 1 and args.npu is not None:
+        return [args.npu]
+    if visible is None:
+        return [7] if args.workers == 1 else list(range(args.workers))
+    try:
+        cards = [int(i) for i in visible.split(",")][:args.workers]
+    except ValueError as exc:
+        raise SystemExit("Expected comma-separated physical NPU IDs") from exc
+    if len(set(cards)) != args.workers or not set(cards).issubset(range(8)):
+        raise SystemExit("Insufficient distinct visible NPUs for the requested worker count")
+    return cards
+
+
+def run_workers(args, phase):
+    cards = worker_cards(args)
+    env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, cards)))
+    env.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
+    env.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "auto")
+    if phase == "refine" and "int8-convrot" in str(locate("transformer")):
+        # Match opt/a5_env.sh on 950. The exchange/prefetch path stalled
+        # during the first denoising step in a two-rank cold launch.
+        env.setdefault("LTX_PARALLEL", "tp")
+        env.setdefault("LTX_TP_ROW", "reduce")
+        env.setdefault("LTX_TP_NORM", "reduce")
+        env.setdefault("LTX_TP_PREFETCH", "0")
+        env.setdefault("LTX_INT8_NZ", "0")
+    scripts = {"wan21": "wan21_cli.py", "map": "uni_sp.py", "refine": "ltx_sp_cli.py"}
+    cmd = [
+        sys.executable, "-m", "torch.distributed.run",
+        "--standalone", f"--nproc_per_node={args.workers}",
+        str(BASE / scripts[phase]), str(args.job),
+    ]
+    if phase == "refine":
+        if args.context:
+            cmd.append(str(args.context))
+        cmd.extend(ltx_flags(args))
+    if phase == "wan21":
+        cmd.extend(["--scale", str(args.scale)])
+    with ExitStack() as stack:
+        for card in sorted(cards):
+            stack.enter_context(reserve_card(card))
+        rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
+    if rc:
+        raise SystemExit(rc)
 
 
 def main():
@@ -429,7 +506,16 @@ def main():
                    ltx_noise=args.ltx_noise, ltx_steps=args.ltx_steps)
             return
     if args.backend == "wan21":
-        raise SystemExit("Wan2.1 requires the integrated MAGI service")
+        if args.map_cpu:
+            raise SystemExit("The Wan2.1 grid uses an NPU mapper per worker")
+        with (job / ".run.lock").open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in wan_outputs(args.scale):
+                if (job / name).exists():
+                    raise FileExistsError(job / name)
+            preflight(("wan21",), None)
+            run_workers(args, "wan21")
+        return
     preflight(phases, args.context)
     if task == "check":
         return
@@ -473,33 +559,9 @@ def main():
         elif task == "map" and args.map_cpu:
             map_video(job, "cpu")
         elif args.workers > 1:
-            env = dict(os.environ)
-            env.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
-            env.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "auto")
-            if "ASCEND_RT_VISIBLE_DEVICES" not in env:
-                env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(args.workers))
-            script = str(BASE / ("uni_sp.py" if task == "map" else "ltx_sp_cli.py"))
-            cmd = [
-                sys.executable, "-m", "torch.distributed.run",
-                "--standalone", f"--nproc_per_node={args.workers}",
-                script, str(job),
-            ]
-            if task == "refine":
-                if args.context:
-                    cmd.append(str(args.context))
-                cmd.extend(ltx_flags(args))
-            visible = [int(i) for i in env["ASCEND_RT_VISIBLE_DEVICES"].split(",")]
-            cards = visible[:args.workers]
-            if len(set(cards)) != args.workers:
-                raise SystemExit("Insufficient distinct visible NPUs for the requested worker count")
-            with ExitStack() as stack:
-                for card in sorted(cards):
-                    stack.enter_context(reserve_card(card))
-                rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
-            if rc:
-                raise SystemExit(rc)
+            run_workers(args, task)
         else:
-            with reserve(args.npu) as device:
+            with reserve(worker_cards(args)[0]) as device:
                 if task == "map":
                     map_video(job, device)
                 else:

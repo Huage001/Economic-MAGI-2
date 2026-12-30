@@ -25,8 +25,12 @@ def quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @torch.no_grad()
-def prepare_dense(model):
+def prepare_dense(model, *, vllm_recipe=False):
     from .magi2 import GroupedLinear
+    from .w8a8_recipe import quantize_channels
+
+    # Preserve MXFP4 mixed-mode projections when only the W8A8 recipe changes.
+    pack_rows = quantize_channels if vllm_recipe else quantize_rows
 
     use_nz = os.getenv("MAGI2_W8A8_NZ", "0") == "1"
     count = 0
@@ -43,7 +47,7 @@ def prepare_dense(model):
         scales = torch.empty(groups, layer.out_features, dtype=torch.bfloat16, device=w.device)
         for i, part in enumerate(w.view(groups, layer.out_features, -1).unbind()):
             for j in range(0, layer.out_features, 1024):
-                q, s = quantize_rows(part[j : j + 1024])
+                q, s = pack_rows(part[j : j + 1024])
                 qt[i, :, j : j + 1024].copy_(q.T)
                 scales[i, j : j + 1024].copy_(s)
         layer.register_parameter("weight", None)

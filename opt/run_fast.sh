@@ -3,6 +3,12 @@ set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 source env.sh
+# Resolve the checkpoint before selecting its engine.
+if [[ "${MAGI2_QUANT:-}" == int8 ]]; then export MAGI2_QUANT=w8a8; fi
+case "${1:-}" in
+    --plan|--check|--preflight|--help|-h) ;;
+    *) python prepare_quant.py --quant "${MAGI2_QUANT:-mxfp4}" ;;
+esac
 export MAGI2_RESIDENT_SR=0
 source opt/a5_env.sh
 case "${1:-}" in

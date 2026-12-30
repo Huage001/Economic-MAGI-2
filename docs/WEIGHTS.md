@@ -1,5 +1,31 @@
 # A5 权重与首次启动
 
+## 从 Hugging Face 准备 MAGI 权重
+
+先在仓库根目录设置 `MAGI2_ASSETS`。按需求从下面两条命令中选择一条。已在本地准备完成的文件会直接复用。
+
+```bash
+export MAGI2_ASSETS=/data/MAGI-2
+source env.sh
+
+# 已有或计划下载四位成品，只补充 Qwen、EAR VAE、Turbo VAE 和 Wan 2.2 VAE
+python prepare_base.py --aux
+
+# 或者从 BF16 启动动态 INT8、采集校准数据或自行转换四位模型
+python prepare_base.py --all
+```
+
+| 范围 | 内容 | 预计容量 |
+| --- | --- | ---: |
+| `--aux` | [原始清单](../manifest.json) 中的 32 份辅助文件。四位成品目录需自带 `audio_latent_stats.safetensors`。 | 55.34 GiB |
+| `--all` | 上述辅助文件及 BF16 的 47 份文件，含 41 个 DiT 分片。 | 954.15 GiB |
+
+- 下载依赖 `huggingface_hub`。如需鉴权，在环境中提供只读 `HF_TOKEN` 或使用对应 `HF_HOME` 下的登录状态。下载命令单独启用联网，推理仍离线。
+- 默认写入 `$MAGI2_ASSETS/ckpt`。可在加载 `env.sh` 前设置 `MAGI2_CKPT_ROOT`。下载器尊重 `MAGI2_BF16_DIR` 和 `WAN22_VAE`，若本地检查工具只识别默认布局，请将标准路径软链接到对应的现有目录或文件。
+- `python prepare_base.py --aux --list` 可离线查看版本与目标路径。改用 `--check` 离线核对文件大小，追加 `--verify` 还会读取每个已有文件，核对 LFS SHA-256 或 Git blob 标识。
+- 新下载文件发布前自动校验内容，已有文件异常时报告错误并保留原件。中断后在原目录重复执行即可复用 Hub 暂存数据。默认最多同时下载 8 个文件，支持 `--workers` 和 `MAGI2_DOWNLOAD_WORKERS`。
+- 四位权重由 [prepare_quant.py](../prepare_quant.py) 独立管理，成品仓库地址默认留空。超分另用 `python sr/assets.py --backend ltx`、`wan21` 或 `all`，详见 [Wan 和 LTX 超分权重](SR_ASSETS.md)。
+
 ## 1. 目录
 
 先按各模型的许可取得文件。`MAGI2_ASSETS` 默认是仓库目录，可把权重放在独立磁盘。请在 `source env.sh` **前**设置所有路径，目录和文件可用软链接。下面各项都能单独覆盖。
@@ -143,4 +169,4 @@ MAGI2_QUANT=mxfp4 bash sr/run_sr.sh check
 (cd "$MAGI2_SR_CKPT_ROOT/FlashVSR" && sha256sum -c "$MAGI2_HOME/sr/vendor/flash/weights.sha256")
 ```
 
-当前 Wan 与 LTX 共用常驻服务，需要以上第 4、5 节文件。`GET /health` 的 `sr_backends` 应含 `wan21`。只有基础模型时，设置 `MAGI2_RESIDENT_SR=0`。
+常驻模式下 Wan 与 LTX 共用服务，需要以上第 4、5 节文件。`GET /health` 的 `sr_backends` 应含 `wan21`。独立后处理时按[超分清单](SR_ASSETS.md)单独准备 Wan 权重即可。只有基础模型时，设置 `MAGI2_RESIDENT_SR=0`。

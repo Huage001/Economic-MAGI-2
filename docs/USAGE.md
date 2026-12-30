@@ -1,8 +1,29 @@
 # A5 推理指南
 
-在仓库根目录运行 Bash，按 [权重说明](WEIGHTS.md) 准备路径并执行 `source env.sh`。首选 `generate.py` 驱动常驻服务，客户端会按 `/health` 中的 `world_size` 把后处理交给同一组进程。每个代码目录管理一个服务，默认日志在 `logs/magi2_api.log`，任务在 `output/api_videos/<job_id>/`。客户端和服务要能访问相同的任务目录与本地套接字。
+## 一次运行完整链路
 
-## 分卡与模型
+在仓库根目录按[权重说明](WEIGHTS.md)设置路径。`bash example.sh` 和不带任何参数的 `bash run.sh` 执行同一个示例。未指定设备时默认使用 4 张卡，950DT 使用 MXFP4。
+
+默认生成 896×512、12.5 fps、10 秒的原片，再经 LTX 空间和时间各 ×2，输出 1792×1024、25 fps、249 帧的视频。LTX 默认细化两步，视频 sigma 为 `0.725 → 0.421875 → 0`。音频保持干净并参与联合前向，封装时使用原始音轨。
+
+```bash
+# 离线预览，不加载权重
+bash example.sh --dry-run
+# 运行默认任务，结束后释放本次启动的服务
+bash example.sh
+# 也可另选设备与超分后端
+bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
+```
+
+示例在 1、2、4、8 张卡上默认使用常驻 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录，缺失时可用 `--source quantize` 从 BF16 转换，或填好下载地址后用 `--source download`。详见[量化配方](QUANT_RECIPES.md)和[超分资源](SR_ASSETS.md)。选择动态 INT8 时使用 `--quant w8a8`，由加载器量化 BF16。
+
+`bash run.sh` 带参数时沿用原片入口，例如 `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`。已有常驻服务时，使用 `generate.py` 提交请求。该客户端默认只生成原片，可加 `--sr` 开启 LTX，或加 `--export-latent` 仅额外导出 Wan latent，供[独立后处理](../sr/COLD.md)使用。
+
+## 使用常驻服务
+
+执行 `source env.sh`。客户端会按 `/health` 中的 `world_size` 把后处理交给同一组进程。每个代码目录管理一个服务，默认日志在 `logs/magi2_api.log`，任务在 `output/api_videos/<job_id>/`。客户端和服务要能访问相同的任务目录与本地套接字。
+
+### 分卡与模型
 
 ```bash
 export MAGI2_DEVICES=0,1,2,3       # 也可设为 0、0,1 或 0,1,2,3,4,5,6,7
@@ -13,7 +34,7 @@ bash opt/serve_magi2.sh start
 curl -fsS "http://127.0.0.1:$MAGI2_API_PORT/health"
 ```
 
-`start` 在后台准备权重、检查模型并启动 torchrun。`logs` 查看进度，`status` 查看状态，`stop` 和 `restart` 会检查是否有排队或运行中的任务。更改卡数或量化模式需要重启。`generate.py --quant` 只校验当前模型。单次运行基础模型也可以用以下命令，先确保选中的卡空闲。
+`start` 先准备量化权重，再启动后台服务。`logs` 查看进度，`status` 查看状态，`stop` 和 `restart` 会检查是否有排队或运行中的任务。更改卡数或量化模式需要重启。`generate.py --quant` 只校验当前模型。单次运行基础模型也可以用以下命令，先确保选中的卡空闲。
 
 ```bash
 MAGI2_DEVICES=0,1 bash run.sh --quant int8 --prompt "A fox walks in the snow." \
@@ -49,13 +70,25 @@ python generate.py --prompt "$p" --resolution 256p --fps 12.5 --seconds 10 \
 | `--fps`、`--seconds` | 12.5 或 25 fps，时长 0.5 至 20 秒。按 VAE 时间步取整。用 `--dry-run` 预览帧数和尺寸，不分配显存。长视频和大尺寸仍可能超出显存。 |
 | `--sparse`、`--no-sparse` | 强制混合稀疏或全注意力。省略时，少于 14337 个视频 token 用全注意力，其他用前 4 步 Spark-H3（R=0）和后 12 步 BSA。两段默认均保留 10%。 |
 | `--teacache`、`--no-teacache` | 默认开启，阈值 0.25，最多连续跳 1 次。只作用于基础阶段。 |
-| `--sr-start` | 默认 100%。`75%`、`75` 或 `0.75` 对应 16 步中的 12 步，按向上取整计算。提前结束时使用最后一步 velocity 预测干净样本 x₀ 再交接，需开启超分。 |
+| `--sr-start` | 默认 100%。`75%`、`75` 或 `0.75` 对应 16 步中的 12 步，按向上取整计算。提前结束时使用最后一步 velocity 预测干净样本 x₀ 再交接，需开启超分或导出 latent。 |
 | `--no-sr`、`--sr` | 默认只生成原片。`--sr` 等价于选择 `--sr-backend ltx`。 |
+| `--export-latent` | 只保存原片和 Wan latent，可与 `--sr-start` 配合。与 `--sr`、`--no-sr`、`--sr-backend` 互斥。 |
 | `--sr-backend ltx` | 空间 ×2。12.5 fps 输入再做时间 ×2，25 fps 输入保持帧数。复用固定文本条件和常驻 INT8 LTX，视频块稀疏默认保留 20%。音频参与细化前向，不加噪，复用原音轨。 |
-| `--ltx-noise`、`--ltx-steps` | 默认 0.909375 和 3，噪声范围 [0,1]。任一设为 0 时只执行上采样并解码。 |
-| `--sr-backend wan21 --sr-scale 2` | Wan 2.1 FlashVSR 可选 ×2 或 ×4，保留原帧率、帧数和音轨。启动前设置 `FLASHVSR_ATTN=auto`、`bsa` 或 `dense`。默认自动选择 950 的 128×128 原生 BSA，严格模式不支持时会报错。 |
+| `--ltx-noise`、`--ltx-steps` | 默认 0.725 和 2，噪声范围 [0,1]。单独将任一选项设为 0 时跳过 DiT，仅上采样和解码。零值不可与显式正值同时使用。 |
+| `--sr-backend wan21 --sr-scale 2` | Wan 2.1 FlashVSR 可选 ×2 或 ×4，保留原帧率、帧数和音轨。启动前设置 `FLASHVSR_ATTN=auto`、`bsa` 或 `dense`。独立执行默认使用 bsa，要求 950 原生 128×128 BSA。常驻服务默认使用 auto。 |
 
-12.5 fps、10 秒原片为 125 帧，LTX 生成 249 帧。客户端 JSON 的 `output_path` 指向最终成片，`generation.output_path` 指向原片，`wall_s` 包含请求与后处理耗时。服务会在 `sr_backends` 中列出可用模型。Wan 复用常驻超分服务，需在 LTX 一套权重之外准备额外 5 个文件。
+LTX 视频初始值为 `(1 - sigma) * 上采样结果 + sigma * 高斯噪声`。未指定 `--ltx-noise` 时，初始强度等于所选时间表的第一个 sigma。
+
+| `--ltx-steps` | 视频 sigma 时间表 |
+| --- | --- |
+| 1 | `0.421875 → 0` |
+| 2（默认） | `0.725 → 0.421875 → 0` |
+| 3（原版） | `0.909375 → 0.725 → 0.421875 → 0` |
+| 4 至 2048 | 按原版三步曲线在步序上做线性插值 |
+
+显式指定 `--ltx-noise` 会按比例缩放所选时间表。强度为 1 时初始视频完全由噪声替代。12.5 fps 输入需要时间 ×2 放大器。LTX 2.5 和 2.3 的时间 ×2 权重 SHA-256 相同，可复用任一文件，路径见[超分资源](SR_ASSETS.md)。
+
+12.5 fps、10 秒原片为 125 帧，LTX 生成 249 帧。客户端 JSON 的 `output_path` 指向最终成片，`generation.output_path` 指向原片，`wall_s` 包含请求与后处理耗时。服务会在 `sr_backends` 中列出可用模型。Wan 复用常驻超分服务时，需在 LTX 一套权重之外准备额外 5 个 FlashVSR 文件。独立运行 Wan 无需 LTX，详见[分阶段说明](../sr/COLD.md)。
 
 ## HTTP 分阶段调用
 

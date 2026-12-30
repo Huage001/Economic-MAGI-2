@@ -48,16 +48,17 @@ def ltx_schedule(ltx_noise=None, ltx_steps=None):
             raise ValueError("Zero noise or zero steps bypasses LTX denoising. Omit the other value or set it to 0.")
         return dict(ltx_noise=0.0, ltx_steps=0, ltx_sigmas=[0.0])
 
-    noise = LTX_STAGE2[0] if ltx_noise is None else float(ltx_noise)
-    segments = len(LTX_STAGE2) - 1
-    steps = segments if ltx_steps is None else ltx_steps
-    # Resample in step space and scale the entire profile, preserving all
-    # distilled knots for the default request, including the terminal zero.
+    # Use the trained suffix, including its starting noise, for short refinements.
+    # Explicit three-step requests still use the complete original schedule.
+    steps = 2 if ltx_steps is None else ltx_steps
+    profile = LTX_STAGE2[-(steps + 1):]
+    noise = profile[0] if ltx_noise is None else float(ltx_noise)
+    segments = len(profile) - 1
     sigmas = [noise]
     for i in range(1, steps):
         k, r = divmod(i * segments, steps)
-        a, b = LTX_STAGE2[k:k+2]
-        sigmas.append((a + (b-a) * (r/steps)) * (noise/LTX_STAGE2[0]))
+        a, b = profile[k:k+2]
+        sigmas.append((a + (b-a) * (r/steps)) * (noise/profile[0]))
     sigmas.append(0.0)
     # The model uses fp32 timesteps. Reject underflow or collapsed intervals
     # before any distributed worker enters a collective.

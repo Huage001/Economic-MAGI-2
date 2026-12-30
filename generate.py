@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate one video using the local MAGI-2 service and optional SR on the same ranks."""
+"""Generate one video using the local MAGI-2 service and optional SR."""
 
 import argparse
 from contextlib import closing
@@ -29,8 +29,8 @@ def sr_filename(backend, scale):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompt", required=True, help="Text describing the video and audio.")
-    parser.add_argument("--quant", choices=("mxfp4", "int8", "w8a8"), default=os.getenv("MAGI2_QUANT"),
-                        help="Require the running model to match (int8 aliases w8a8).")
+    parser.add_argument("--quant", choices=("int8", "w8a8", "mxfp4"), default=os.getenv("MAGI2_QUANT"),
+                        help="Require this model on the running service. Select MAGI2_QUANT at startup.")
     parser.add_argument("--resolution", default="512p",
                         help="256p, 512p (default), 540p, 720p or WIDTHxHEIGHT, multiples of 16.")
     parser.add_argument("--fps", type=float, choices=(12.5, 25), default=12.5, help="Source fps (default 12.5).")
@@ -42,6 +42,8 @@ def arguments(argv):
                         help="Enable TeaCache for MAGI-2.")
     parser.add_argument("--sr", action="store_true", default=None,
                         help="Enable SR (off by default). LTX doubles both dimensions and outputs 25 fps.")
+    parser.add_argument("--export-latent", action="store_true",
+                        help="Save the Wan latent with the base video for later SR without submitting an SR job.")
     sr_mode = parser.add_mutually_exclusive_group()
     sr_mode.add_argument("--no-sr", dest="sr", action="store_false", default=None, help="Disable SR.")
     sr_mode.add_argument("--sr-backend", choices=("ltx", "wan21"),
@@ -50,15 +52,17 @@ def arguments(argv):
                         help="Spatial factor for SR (default 2). Only wan21 supports 4.")
     parser.add_argument("--sr-start", default="100%",
                         help="Fraction of 16 base steps before SR, rounded up. 0.75, 75 and 75%% all mean 12 steps. "
-                             "Values below the default 100%% require SR.")
+                             "Values below the default 100%% require SR or --export-latent.")
     parser.add_argument("--ltx-noise", type=float,
-                        help="LTX video noise strength from 0 to 1 (default 0.909375). Set 0 for upsampling only.")
+                        help="LTX video noise strength from 0 to 1 (default 0.725). Set 0 for upsampling only.")
     parser.add_argument("--ltx-steps", type=int,
-                        help=f"LTX video denoising steps from 0 to {LTX_MAX_STEPS} (default 3). "
+                        help=f"LTX video denoising steps from 0 to {LTX_MAX_STEPS} (default 2). "
                              "Set 0 for upsampling only.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Preview output offline. RGB8 bytes count raw frames, excluding audio and compression.")
     args = parser.parse_args(argv)
+    if args.export_latent and (args.sr is not None or args.sr_backend is not None):
+        parser.error("--export-latent cannot be combined with --sr, --no-sr or --sr-backend")
     backend = args.sr_backend or ("ltx" if args.sr else None)
     if args.sr_scale == 4 and backend != "wan21":
         parser.error("--sr-scale 4 requires --sr-backend wan21")
@@ -75,8 +79,8 @@ def arguments(argv):
         sr_start = sr_fraction(args.sr_start)
     except ValueError as exc:
         parser.error(f"--sr-start: {exc}")
-    if sr_start < 1 and not backend:
-        parser.error("--sr-start below 100% requires --sr or --sr-backend")
+    if sr_start < 1 and not (backend or args.export_latent):
+        parser.error("--sr-start below 100% requires --sr, --sr-backend or --export-latent")
     if not args.prompt.strip():
         parser.error("--prompt cannot be blank")
     if not 0.5 <= args.seconds <= 20:
@@ -88,12 +92,12 @@ def arguments(argv):
         geo = geometry(resolution, args.seconds, args.fps)
     except ValueError as exc:
         parser.error(f"--resolution: {exc}")
-    if backend and min(geo["size"]) < 128:
+    if (backend or args.export_latent) and min(geo["size"]) < 128:
         parser.error("SR requires at least 128 pixels on each input axis")
     if "x" in resolution:
         resolution = "x".join(map(str, geo["size"]))
     payload = dict(prompt=args.prompt.strip(), resolution=resolution, fps=args.fps,
-                   seconds=args.seconds, seed=args.seed, teacache=args.teacache, enable_sr=backend is not None)
+                   seconds=args.seconds, seed=args.seed, teacache=args.teacache, enable_sr=backend is not None or args.export_latent)
     if args.quant is not None:
         payload["quant"] = "w8a8" if args.quant == "int8" else args.quant
     if args.sparse is not None:
@@ -112,6 +116,8 @@ def arguments(argv):
                     output_video_seconds=output_frames / output_fps, audio_seconds=geo["frames"] / args.fps,
                     spatial_factor=scale, temporal_factor=geo["temporal_factor"] if backend == "ltx" else 1,
                     output_total_pixels=total_pixels, output_rgb8_bytes=total_pixels * 3)
+    if args.export_latent:
+        expected["export_latent"] = True
     expected.update(schedule)
     return payload, expected, args.dry_run, controls
 
@@ -134,17 +140,14 @@ def request(path, payload=None):
     return result
 
 
-def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None, workers_hint=None):
+def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None, quant=None, workers=8):
     directory = generation.get("job_dir")
     if not isinstance(directory, str) or not directory:
         raise RuntimeError("Missing job_dir for super-resolution")
     job = Path(directory)
     if not job.is_absolute() or job.name != generation["job_id"] or Path(generation["output_path"]).parent != job:
         raise RuntimeError("Inconsistent job_dir, job_id or output_path")
-    workers = str(workers_hint if workers_hint is not None else os.getenv("MAGI2_SR_WORKERS", "4"))
-    if workers not in ("1", "2", "4", "8"):
-        raise RuntimeError(f"Unexpected A5 service world_size={workers}")
-    command = ["bash", "sr/run_sr.sh", "post", "--job", str(job), "--workers", workers]
+    command = ["bash", "sr/run_sr.sh", "post", "--job", str(job), "--workers", str(workers)]
     if backend == "wan21":
         command.extend(["--backend", backend, "--scale", str(scale)])
     else:
@@ -152,7 +155,8 @@ def postprocess(generation, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps
             command.extend(["--ltx-noise", str(ltx_noise)])
         if ltx_steps is not None:
             command.extend(["--ltx-steps", str(ltx_steps)])
-    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    opts = {"env": dict(os.environ, MAGI2_QUANT=quant)} if quant in ("int4", "mxfp4", "nvfp4") else {}
+    run = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, **opts)
     if run.returncode:
         raise RuntimeError(f"SR exited with code {run.returncode} for {job}. {run.stdout[-600:]}")
     output = job / sr_filename(backend, scale)
@@ -178,6 +182,9 @@ def generate(payload, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None)
     if "quant" in payload and payload["quant"] != health.get("quant"):
         raise RuntimeError(f"Requested {payload['quant']}, service reports {health.get('quant', 'unknown')}. "
                            "Set MAGI2_QUANT on the server at startup. No generation request sent.")
+    workers = health.get("world_size", 4)
+    if payload.get("enable_sr") and backend and (type(workers) is not int or workers not in (1, 2, 4, 8)):
+        raise RuntimeError("Unexpected world_size in /health. No generation request sent.")
     if payload.get("enable_sr") and backend == "ltx" and "sr_backends" in health and not health["sr_backends"]:
         raise RuntimeError("Start the service with MAGI2_RESIDENT_SR=1 for SR.")
     if payload.get("sr_start", 1.0) < 1 and health.get("sr_start") is not True:
@@ -199,10 +206,10 @@ def generate(payload, backend="ltx", scale=2, *, ltx_noise=None, ltx_steps=None)
             raise RuntimeError(f"Missing {key} in completed generation")
     result = dict(status="completed", job_id=generation["job_id"], generation=generation,
                   output_path=generation["output_path"])
-    if payload["enable_sr"]:
+    if payload["enable_sr"] and backend:
         result["output_path"], result["post"] = postprocess(
-            generation, backend, scale, ltx_noise=ltx_noise, ltx_steps=ltx_steps,
-            workers_hint=health.get("world_size"))
+            generation, backend, scale, ltx_noise=ltx_noise, ltx_steps=ltx_steps, quant=health.get("quant"),
+            workers=workers)
     result["wall_s"] = round(time.monotonic() - start, 3)
     return result
 

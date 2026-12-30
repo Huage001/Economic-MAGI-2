@@ -4,6 +4,11 @@ set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 source env.sh
+# Resolve the checkpoint before selecting its engine.
+if [[ "${MAGI2_QUANT:-}" == int8 ]]; then export MAGI2_QUANT=w8a8; fi
+if [[ "${1:-}" == start ]]; then
+    python prepare_quant.py --quant "${MAGI2_QUANT:-mxfp4}"
+fi
 export MAGI2_API_HOST="${MAGI2_API_HOST:-127.0.0.1}"
 export MAGI2_API_PORT="${MAGI2_API_PORT:-8088}"
 export MAGI2_API_OUT="${MAGI2_API_OUT:-$MAGI2_HOME/output/api_videos}"

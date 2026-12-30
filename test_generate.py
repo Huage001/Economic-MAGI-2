@@ -67,6 +67,23 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(self.connection.call_args.args, ("127.0.0.1", 18792))
         self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], "w8a8")
 
+    def test_export_latent_only(self):
+        args = ("--export-latent", "--sr-start", "75%")
+        payload, geo = self.offline(*args)
+        self.assertTrue(payload["enable_sr"])
+        self.assertEqual(geo["base_steps"], 12)
+        self.assertEqual(geo["output"], [896, 512])
+        self.assertIsNone(geo["sr_backend"])
+        for flags in (("--sr",), ("--no-sr",), ("--sr-backend", "wan21"), ("--ltx-steps", "2")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                generate.arguments(self.args + list(args + flags))
+        self.queue(response({**self.health, "world_size": 1, "sr_start": True, "sr_backends": []}),
+                   response({**self.reply, "wan_path": str(self.job / "sample_000.wan.safetensors")}))
+        result = self.invoke(*args)
+        self.assertNotIn("post", result)
+        self.assertEqual(result["generation"]["wan_path"], str(self.job / "sample_000.wan.safetensors"))
+        self.run.assert_not_called()
+
     def test_worker_count_follows_service(self):
         for ranks in (1, 2, 4, 8):
             self.queue(response({**self.health, "world_size": ranks}), response(self.reply))
@@ -147,9 +164,9 @@ class GenerateTests(unittest.TestCase):
 
     def test_ltx_preview_resolves_schedule_without_changing_generation(self):
         request, default = self.offline("--sr")
-        self.assertEqual((default["ltx_noise"], default["ltx_steps"]), (0.909375, 3))
-        self.assertEqual(default["ltx_sigmas"], [0.909375, 0.725, 0.421875, 0.0])
-        for flags, noise, steps in ((("--ltx-noise", "0.5"), 0.5, 3), (("--ltx-steps", "1"), 0.909375, 1),
+        self.assertEqual((default["ltx_noise"], default["ltx_steps"]), (0.725, 2))
+        self.assertEqual(default["ltx_sigmas"], [0.725, 0.421875, 0.0])
+        for flags, noise, steps in ((("--ltx-noise", "0.5"), 0.5, 2), (("--ltx-steps", "1"), 0.421875, 1),
                                     (("--ltx-noise", "1", "--ltx-steps", "2"), 1.0, 2)):
             with self.subTest(flags=flags):
                 payload, plan = self.offline("--sr-backend", "ltx", *flags)
@@ -170,7 +187,9 @@ class GenerateTests(unittest.TestCase):
         anchors = next(ast.literal_eval(stmt.value) for stmt in tree.body
                        if isinstance(stmt, ast.Assign)
                        and getattr(stmt.targets[0], "id", None) == "STAGE_2_DISTILLED_SIGMA_VALUES")
-        self.assertEqual(generate.ltx_schedule()["ltx_sigmas"], anchors)
+        self.assertEqual(generate.ltx_schedule()["ltx_sigmas"], anchors[-3:])
+        self.assertEqual(generate.ltx_schedule(ltx_steps=2)["ltx_sigmas"], anchors[-3:])
+        self.assertEqual(generate.ltx_schedule(ltx_steps=3)["ltx_sigmas"], anchors)
         self.assertEqual(generate.ltx_schedule(anchors[0], 3)["ltx_sigmas"], anchors)
         self.assertEqual(generate.ltx_schedule(0.4, 1)["ltx_sigmas"], [0.4, 0.0])
         scaled = generate.ltx_schedule(anchors[0] / 2, 6)["ltx_sigmas"]
