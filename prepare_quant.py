@@ -35,10 +35,10 @@ SOURCES = ("auto", "local", "download", "quantize")
 
 def supported():
     if (OPT / "quant/quantize_mxfp4.py").is_file():
-        return ("mxfp4", "w8a8", "int8")
+        return ("mxfp4", "w8a8", "int8", "bf16")
     if (OPT / "quant/quantize_magi2_4bit.py").is_file():
-        return ("int4", "nvfp4", "w8a8", "int8")
-    return ("int4", "w8a8", "int8")
+        return ("int4", "nvfp4", "w8a8", "int8", "bf16")
+    return ("int4", "w8a8", "int8", "bf16")
 
 
 def destination(quant, assets, root, env):
@@ -318,6 +318,11 @@ def convert(quant, dest, env):
 def prepare(quant, *, source=None, url=None, revision=None):
     if quant not in supported():
         raise ValueError(f"Unsupported precision {quant}. Choose from {supported()}")
+    if quant == "bf16":
+        if source not in (None, "auto", "local") or url or revision:
+            raise ValueError("BF16 uses the original weights. Run python prepare_base.py --all to download them.")
+        print("BF16 uses the original MAGI-2 checkpoint without quantization.")
+        return
     if quant in ("w8a8", "int8"):
         if source == "download" or url:
             raise ValueError("Dynamic INT8 loads and quantizes BF16 directly. No INT8 download is needed")

@@ -17,6 +17,7 @@ import torch
 from safetensors import safe_open
 
 from inference.common.magi2_config import ModelConfig
+from inference.infra.precision import bf16_requested, int8_enabled
 from inference.model.magi2 import GroupedLinear, Magi2Transformer, MultiHeadMoE
 from inference.utils import print_rank_0
 
@@ -74,7 +75,7 @@ def _read(f, model: Magi2Transformer, name: str, target: torch.Tensor) -> torch.
 def _resolve_partial_layers(config: ModelConfig, index: dict[str, str], targets: dict[str, torch.Tensor]):
     partial_mode = os.getenv("MAGI2_PARTIAL_LAYERS", "off").strip().lower()
     reused_layers: dict[int, int] = {}
-    if partial_mode != "cycle40":
+    if partial_mode != "cycle40" or bf16_requested():
         return targets, reused_layers
     by_layer = defaultdict(set)
     for name, shard_path in index.items():
@@ -336,8 +337,12 @@ def _load_dummy_model(config: ModelConfig, device: torch.device) -> Magi2Transfo
 @torch.no_grad()
 def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
     """Build from metadata. Auto-detects BF16/W8A8 or native W4A8-ConvRot checkpoints."""
-    if os.getenv("MAGI2_DUMMY_WEIGHTS", "0") == "1":
+    if not bf16_requested() and os.getenv("MAGI2_DUMMY_WEIGHTS", "0") == "1":
         return _load_dummy_model(config, device)
+    if bf16_requested():
+        for manifest in ("magi2_int4.json", "nvfp4_manifest.json", "mxfp4_manifest.json"):
+            if os.path.isfile(os.path.join(ckpt_dir, manifest)):
+                raise ValueError(f"BF16 requires the original MAGI-2 weights, found {manifest} in {ckpt_dir}")
     with torch.device("meta"):
         model = Magi2Transformer(config)
     model.pre_adapter.rope.to_empty(device=device)
@@ -345,8 +350,9 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
 
     index = _checkpoint_index(ckpt_dir)
     if any(k.endswith(".comfy_quant") for k in index):
-        if os.getenv("MAGI2_QUANT") == "w8a8":
-            raise ValueError(f"W8A8 requires the original BF16 MAGI-2 weights, found W4A8-ConvRot in {ckpt_dir}")
+        if os.getenv("MAGI2_QUANT") in ("bf16", "w8a8"):
+            mode = os.environ["MAGI2_QUANT"].upper()
+            raise ValueError(f"{mode} requires the original BF16 MAGI-2 weights, found W4A8-ConvRot in {ckpt_dir}")
         return _load_w4a8_convrot(model, config, ckpt_dir, index, device)
 
     targets = model.state_dict(keep_vars=True)
@@ -359,8 +365,8 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
     by_file = defaultdict(list)
     for name in targets:
         by_file[index[name]].append(name)
-    w8 = os.getenv("MAGI2_W8A8", "0") == "1"
-    dense8 = os.getenv("MAGI2_W8A8_DENSE", "0") == "1"
+    w8 = int8_enabled("MAGI2_W8A8")
+    dense8 = int8_enabled("MAGI2_W8A8_DENSE")
     if dense8:
         from inference.model.w8a8_dense import prepare_dense
         print_rank_0("[magi2] packing BF16 attention and MLP projections as each weight loads")

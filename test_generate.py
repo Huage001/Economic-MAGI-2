@@ -76,7 +76,7 @@ class GenerateTests(unittest.TestCase):
             self.run.assert_not_called()
 
     def test_quant_forwarded(self):
-        for mode in ("int4", "w8a8", "nvfp4"):
+        for mode in ("bf16", "int4", "w8a8", "nvfp4"):
             self.queue(response({**self.health, "quant": mode}), response(self.reply))
             self.invoke("--quant", mode)
             self.assertEqual(json.loads(self.client.request.call_args.args[2])["quant"], mode)

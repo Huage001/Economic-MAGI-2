@@ -22,11 +22,27 @@ bash example.sh --devices 0,1 --sr-backend wan21 --sr-scale 2
 
 示例默认在八卡上使用常驻 LTX，1、2、4 卡先释放 MAGI，再独立运行 LTX。Wan 默认分阶段执行。设置 `MAGI2_RESIDENT_SR=0` 可强制分阶段处理。量化权重优先复用本地目录。缺少默认四位模型时，启动器从 `hf://Huage001/Economic-MAGI-2/INT4-G64` 下载本分支所需的文件。已有全部权重可用 `MAGI2_SR_SOURCE=local bash example.sh --source local` 离线运行。
 
-选择动态 INT8 或本地四位量化时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。`main` 分支的 [NVFP4](NVFP4_zh.md) 暂无发布成品，请使用 `bash example.sh --quant nvfp4 --source quantize` 从 BF16 转换。详见[量化配方](QUANT_RECIPES_zh.md)和[超分资源](SR_ASSETS_zh.md)。
+直接运行 BF16、使用动态 INT8 或在本地量化四位模型时，先运行 `python prepare_base.py --all` 准备原始 BF16 和辅助模型。动态 INT8 使用 `--quant w8a8`，四位转换使用 `--source quantize`。`main` 分支的 [NVFP4](NVFP4_zh.md) 暂无发布成品，请使用 `bash example.sh --quant nvfp4 --source quantize` 从 BF16 转换。详见[量化配方](QUANT_RECIPES_zh.md)和[超分资源](SR_ASSETS_zh.md)。
 
 `bash run.sh` 带参数时沿用原片入口，例如 `bash run.sh --quant w8a8 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10`。已有常驻服务时，使用 `generate.py` 提交请求。该客户端默认只生成原片，可加 `--sr` 开启 LTX，或加 `--export-latent` 仅额外导出 Wan latent，供[独立后处理](../sr/COLD.md)使用。
 
+### 使用原始 BF16 权重
+
+准备好完整权重后，在空闲设备上任选一条命令。`--quant bf16` 指定 MAGI 的推理精度。LTX 超分的 DiT 仍为 INT8。
+
+```bash
+# 运行完整示例，默认包含 LTX 超分
+bash example.sh --quant bf16
+
+# 只生成 MAGI 原片
+bash run.sh --quant bf16 --prompt "A fox in snow." --resolution 512p --fps 12.5 --seconds 10
+```
+
+BF16 模式下，专家权重默认保存在主机内存中，按头流式传入设备。主机内存和传输带宽需求很高。如果显存不足以同时常驻 MAGI 与超分模型，可用 `MAGI2_RESIDENT_SR=0 bash example.sh --quant bf16` 分阶段运行。
+
 ## 使用常驻服务
+
+用 `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh start` 启动 BF16 服务。若已有其他精度的服务在运行，改用 `MAGI2_QUANT=bf16 bash opt/serve_magi2.sh restart`。等 `/health` 报告 `quant` 为 `bf16` 后，再运行 `python generate.py --quant bf16 --prompt "A fox in snow."`。客户端只核对服务精度，精度不符时不会提交生成请求。
 
 服务已启动时，可从仓库根目录直接调用本机 8088 服务。通过 `--dry-run` 先核对尺寸和帧数，跳过模型调用。
 
@@ -40,7 +56,7 @@ python3 generate.py --prompt "A fox in autumn woods, gentle wind and leaves." \
 
 | 选项 | 功能 |
 | --- | --- |
-| `--quant int4` / `--quant nvfp4` / `--quant w8a8` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。[INT4](INT4_zh.md) 和 [NVFP4](NVFP4_zh.md) 与 [W8A8](W8A8_zh.md) 都可选择 1、2、4、8 卡。常驻超分默认在八卡启用，少卡可设置 `MAGI2_RESIDENT_SR=1` 或按[分阶段方式](../sr/COLD.md)运行。切换量化方式需重启。 |
+| `--quant int4` / `--quant nvfp4` / `--quant w8a8` / `--quant bf16` | 核对常驻模型，省略时使用 `MAGI2_QUANT` 或跟随服务。[INT4](INT4_zh.md)、[NVFP4](NVFP4_zh.md)、[W8A8](W8A8_zh.md) 和 BF16 都可选择 1、2、4、8 卡。常驻超分默认在八卡启用，少卡可设置 `MAGI2_RESIDENT_SR=1` 或按[分阶段方式](../sr/COLD.md)运行。切换精度需重启。 |
 | `--resolution` | 256p 为 448×256，默认 512p 或别名 540p 为 896×512，720p 为 1280×720。也可直接传宽×高，例如 `656x368` 或 `368x656`。宽高均为 16 的倍数，使用超分时每边至少 128。 |
 | `--fps 12.5` | 默认。LTX 同时做时间和空间 ×2。10 秒输入 125 帧，在帧间插帧后输出 249 帧，25 fps，视频轨 9.96 秒、音频 10 秒。 |
 | `--fps 25` | 开启超分时仅放大空间，维持 25 fps。10 秒输出 250 帧，其中最后一帧沿用原片的尾帧规则。 |
@@ -149,7 +165,7 @@ python generate.py --prompt "A fox in autumn woods." --resolution 256p \
 
 ## 运行资源与计时
 
-- 八卡 MAGI 使用 SP8 和 MoE 分片。默认示例使用 G64 INT4 W4A4，也可选动态 INT8 或 [NVFP4](NVFP4_zh.md)。A100 上 NVFP4 采用参考实现，原生 INT4 使用 SM80 指令。八卡常驻 LTX 采用 W8A8 TP8、20% 块稀疏注意力和两步联合细化。音频不加噪，参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
+- 八卡 MAGI 使用 SP8 和 MoE 分片。默认示例使用 G64 INT4 W4A4，也可选原始 BF16、动态 INT8 或 [NVFP4](NVFP4_zh.md)。A100 上 NVFP4 采用参考实现，原生 INT4 使用 SM80 指令。八卡常驻 LTX 采用 W8A8 TP8、20% 块稀疏注意力和两步联合细化。音频不加噪，参与联合前向且不更新，最终使用原始 PCM 编码 AAC。
 - Wan 2.1 后端改编自 `magi_rr_flash_grid_20261229/code/grid.py`。复用常驻 UniLatent 的源编码路径，将 48 通道 Wan 2.2 映射到 16 通道 Wan 2.1。FlashVSR 使用固定 `posi_prompt.pth`、全局种子 0 的噪声裁片和重叠窗融合。原声直接封装，不进入 FlashVSR。首次使用时各卡载入模型，随后 DiT 参数在任务间保存在主机内存，LTX 保持常驻。各进程按空间块分工，小图的分块数可能少于卡数。分块与映射窗口随形状调整，结果可能与原始脚本的固定网格有差别。
 - Wan 2.1 可用常驻服务或[独立后处理](../sr/COLD.md)。大尺寸、长视频和四倍放大会增加临时磁盘占用。
 - W8A8 常驻模式在启动阶段准备专家恢复所需的锁页内存，额外占用主机内存，按卡的常驻专家头数决定。可在启动前设置 `MAGI2_PREPIN_RESTORE=0` 回退。专家恢复与封装并行，`post.restore_max_s` 已包含在 `post.wall_s` 中。`post.after_mux_s` 包括等待与跨卡收尾。`generation.timings.moe_transfer_wait` 仅统计主卡计算流等待专家传输的事件。

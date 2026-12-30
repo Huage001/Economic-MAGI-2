@@ -1,8 +1,8 @@
 """MAGI-2 Persistent Multi-Rank API Server for NVIDIA CUDA (1/2/4/8 ranks).
 
 Architecture:
-- Persistent torchrun NCCL worker pool keeps DiT (W8A8 dense + Pinned Async ExpertPool),
-  PP4/PP8 resident Qwen3.5-27B (W8A8 + LRU prompt cache), Parallel TurboVAED, and GPU AudioVAE
+- Persistent torchrun NCCL worker pool keeps the selected DiT (including BF16 with streamed experts),
+  Qwen3.5-27B (BF16 or W8A8), Parallel TurboVAED, and GPU AudioVAE
   available across requests. Selected modules may be staged from host memory.
 - Rank 0 runs an async aiohttp HTTP server with a serialized GPU job queue, broadcasting each job
   descriptor to peer ranks via NCCL broadcast_object.
@@ -496,9 +496,11 @@ async def _resident_socket(dispatcher: MasterDispatcher):
 def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec: float) -> web.Application:
     app = web.Application(client_max_size=16 * 1024 * 1024)
 
+    loaded_mode = getattr(pipeline.model, "_loaded_layer_info", {}).get("quant_mode")
     quant = ("nvfp4" if getattr(pipeline.model, "_is_nvfp4", False) else
              "int4" if hasattr(pipeline.model, "_rr_resident_heads") else
              "w4a8" if hasattr(pipeline.model._expert_pool, "hbm_count") else
+             loaded_mode if loaded_mode in ("w8a8", "bf16") else
              "w8a8" if os.getenv("MAGI2_W8A8", "1") == "1" else "bf16")
 
     def sr_backends():
@@ -516,7 +518,11 @@ def _create_app(dispatcher: MasterDispatcher, pipeline: Magi2Pipeline, load_sec:
         free, total = torch.cuda.mem_get_info(pipeline.device)
         layer_info = getattr(pipeline.model, "_loaded_layer_info", {"total_layers": 40, "real_layers": 40, "partial": False})
         pool = getattr(pipeline.model, "_expert_pool", None)
-        if pool is None or (pool is False and not hasattr(pipeline.model, "_rr_resident_heads")):
+        if quant == "bf16":
+            heads = sum(getattr(m, "local_heads", 0) for m in pipeline.model.modules())
+            pool_info = dict(type="BF16HostStream", resident_heads=0, streamed_heads=heads,
+                             total_local_heads=heads, slots=0)
+        elif pool is None or (pool is False and not hasattr(pipeline.model, "_rr_resident_heads")):
             pool_info = None
         elif pool is False and hasattr(pipeline.model, "_rr_resident_heads"):
             count = pipeline.model._rr_resident_heads

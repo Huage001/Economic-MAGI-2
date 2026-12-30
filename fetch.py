@@ -14,6 +14,11 @@ if __name__=="__main__":
     missing=[]
     for row in rows:
         file=root/row["folder"]/row["path"]
+        if os.getenv("MAGI2_QUANT") == "bf16":
+            if row["folder"] == "base" and os.getenv("MAGI2_BF16_DIR"):
+                file = Path(os.environ["MAGI2_BF16_DIR"]).expanduser() / row["path"]
+            elif row["folder"] == "vae" and os.getenv("WAN22_VAE"):
+                file = Path(os.environ["WAN22_VAE"]).expanduser()
         if not file.is_file() or file.stat().st_size!=row["size"]:
             missing.append(str(file))
     if missing:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# W8A8, RedRoman INT4, NVFP4 and optional resident SR use 1/2/4/8 GPUs.
+# BF16, W8A8, RedRoman INT4, NVFP4 and optional resident SR use 1/2/4/8 GPUs.
 # Usage:
 #   MAGI2_QUANT=int4 MAGI2_DEVICES=0,1,2,3,4,5,6,7 bash opt/serve_magi2.sh start
 #   MAGI2_DEVICES=3,4,5,6 bash opt/serve_magi2.sh start           # 4 cards (leaves GPUs 0,1,2,7 free e.g. for LTX-2.5 SR)
@@ -20,6 +20,7 @@ export MAGI2_DEVICES="${MAGI2_DEVICES:-${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}}"
 export CUDA_VISIBLE_DEVICES="$MAGI2_DEVICES"
 IFS="," read -r -a dev_ids <<< "$MAGI2_DEVICES"
 NPROC="${#dev_ids[@]}"
+if [[ "${MAGI2_QUANT:-}" == bf16 ]]; then source opt/bf16_env.sh; fi
 export MAGI2_API_HOST="${MAGI2_API_HOST:-127.0.0.1}"
 export MAGI2_API_PORT="${MAGI2_API_PORT:-8088}"
 export MAGI2_API_OUT="${MAGI2_API_OUT:-$MAGI2_HOME/output/api_videos}"
@@ -99,6 +100,7 @@ case "$cmd" in
             echo "MAGI-2 API already running (PID $(cat "$PID_FILE")). Use restart or stop."
             exit 0
         fi
+        if [[ "${MAGI2_QUANT:-}" == bf16 ]]; then python fetch.py --check; fi
         check_devices
         if [[ "${MAGI2_QUANT:-}" == int4 || "${MAGI2_QUANT:-}" == nvfp4 ]]; then
             prepare_int4

@@ -26,6 +26,7 @@ from typing import Any
 import torch
 from PIL import Image
 
+from inference.infra.precision import bf16_requested, text_encoder_mode
 from inference.pipeline.references import FFMPEG, MAX_REFERENCE_SECONDS, load_image, media_seconds, video_size
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
@@ -132,7 +133,7 @@ class JointTextEncoder:
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
         target = torch.device(device)
-        mode = os.getenv("MAGI2_TEXT_MODE", "stream" if target.type == "cuda" else "cpu")
+        mode = text_encoder_mode("stream" if target.type == "cuda" else "cpu")
         if mode not in ("stream", "cpu"):
             raise ValueError("MAGI2_TEXT_MODE must be 'stream' or 'cpu'")
         # Never put the full encoder on rank 0 alongside the DiT, even if a custom config disables offload.
@@ -356,7 +357,7 @@ class DistributedPPTextEncoder:
         self.device = torch.device(device)
         self.rank = rk
         self.world_size = ws
-        self.mode = mode
+        self.mode = "pp_bf16" if bf16_requested() and mode == "pp_w8a8" else mode
         self.projection_device = self.device
         self.cache_max = max(0, int(os.getenv("MAGI2_TEXT_CACHE_SIZE", "64")))
         self._cache: OrderedDict[str, torch.Tensor] = OrderedDict()
@@ -382,7 +383,7 @@ class DistributedPPTextEncoder:
         # Layers past FEATURE_LAYER (61) are never needed (saves ~0.9 GiB on final rank + faster PP).
         self.active_end = min(self.layer_end, FEATURE_LAYER + 1)
         self.layers = torch.nn.ModuleList([lm.layers[i].to(self.device) for i in range(self.layer_start, self.active_end)])
-        if mode == "pp_w8a8":
+        if self.mode == "pp_w8a8":
             _quantize_qwen_mlp_attn(self.layers)
         self._offload = os.getenv("MAGI2_OFFLOAD_NON_DIT", "0") == "1"
         self._cpu_shadow: list[tuple[torch.nn.Module, str, bool, torch.Tensor]] = []
