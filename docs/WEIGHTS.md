@@ -123,7 +123,21 @@ MAGI2_QUANT=mxfp4 bash sr/run_sr.sh check
 
 ## 6. 可选的 Wan 2.1 FlashVSR
 
-把 [FlashVSR 权重清单](../sr/vendor/flash/weights.sha256) 中的五个文件放在 `$MAGI2_SR_CKPT_ROOT/FlashVSR/weights/` 或通过 `WAN21_FLASH_WEIGHTS` 指向该目录。需要 `TCDecoder.ckpt`、`decoder_head_1950.safetensors`、`diffusion_pytorch_model_streaming_dmd.safetensors`、`posi_prompt.pth`、`projector_21000.pt`。默认目录可按下面的命令校验。
+把 [FlashVSR 权重清单](../sr/vendor/flash/weights.sha256) 中的五个文件放在 `$MAGI2_SR_CKPT_ROOT/FlashVSR/weights/`，或通过 `WAN21_FLASH_WEIGHTS` 指向实际目录。
+
+| 文件 | 来源和作用 |
+| --- | --- |
+| [diffusion_pytorch_model_streaming_dmd.safetensors](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/blob/main/diffusion_pytorch_model_streaming_dmd.safetensors) | 官方 FlashVSR-v1.1 的 30 层单步 DiT |
+| [TCDecoder.ckpt](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1/blob/main/TCDecoder.ckpt) | 官方 Tiny 条件解码器，沿用高分辨率 latent 对应的首层卷积及后续解码层 |
+| [posi_prompt.pth](https://github.com/OpenImagingLab/FlashVSR/blob/main/examples/WanVSR/prompt_tensor/posi_prompt.pth) | 官方预计算文本条件，初始化交叉注意力 KV 缓存 |
+| `projector_21000.pt` | 配套的 Wan latent 投影器，生成 DiT 条件和解码用的 256 通道特征 |
+| `decoder_head_1950.safetensors` | 配套的解码条件网络，第二阶段第 1,950 步，2,084,480 个参数 |
+
+[官方 Tiny 示例](https://github.com/OpenImagingLab/FlashVSR/blob/main/examples/WanVSR/infer_flashvsr_v1.1_tiny.py) 用 `LQ_proj_in.ckpt` 接收 RGB 视频。本链路用 UniLatent 把 MAGI 的 Wan 2.2 latent 映射到 Wan 2.1，直接交给上述投影器。最后两个文件必须配套，下载官方仓库后仍需单独准备。加载时会检查解码头记录的投影器及 TCDecoder 哈希。
+
+在[分块推理](../sr/flash_grid.py)中，[解码头](../sr/vendor/flash/wan_sr/adapter.py)拼接 256 通道特征和原始 16 通道 Wan latent，输出 512 通道条件。TCDecoder 首层保留处理高分辨率 latent 的 16 个输入通道及偏置，用这份条件替代原本由 768 个 RGB 条件通道计算的贡献，在第一次 ReLU 前相加。这里无需读取原片或按 RGB 参考校色。×4 在 latent 空间串联两次 ×2，最后只解码一次。
+
+默认目录可按下面的命令校验。
 
 ```bash
 (cd "$MAGI2_SR_CKPT_ROOT/FlashVSR" && sha256sum -c "$MAGI2_HOME/sr/vendor/flash/weights.sha256")

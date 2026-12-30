@@ -50,6 +50,11 @@ python generate.py --prompt "A red fox walks through fresh snow among pine trees
   --resolution 896x512 --fps 12.5 --seconds 10 --seed 42 \
   --sr-start 75% --sr-backend ltx --ltx-noise 0.6 --ltx-steps 2
 
+# Wan ×4，10 秒输出 1792×1024、125 帧，需另备 5 个 FlashVSR 文件
+python generate.py --prompt "A red fox walks through fresh snow among pine trees." \
+  --resolution 256p --fps 12.5 --seconds 10 --seed 42 \
+  --no-sparse --teacache --sr-backend wan21 --sr-scale 4
+
 # 切换到 INT8。服务会从原始 BF16 分片逐 rank 量化。
 MAGI2_QUANT=int8 bash opt/serve_magi2.sh restart
 bash opt/serve_magi2.sh status
