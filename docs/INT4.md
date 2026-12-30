@@ -154,6 +154,27 @@ python -B -m ascend_rr.smoke_head --device 0 --layer 37 --head 0 --dtype fp16
 
 单头测试的两组相对 L2 误差约为 0.17%，参考值来自同一份 INT4 权重。这验证了解包、算子和路由实现。量化相对 BF16 原始模型的画质变化需要另做多提示词对照。
 
+### 910B3 八卡实测 · Wan 2.1 FlashVSR 两倍超分
+
+按上文启动八卡常驻服务，使用 `w4a16_nz`。每次新建 FP16-NZ 工作区时，解包流和启用的主机传输流会等待初始化完成，避免超分交接后重新分配缓冲区时并发写入。同一请求的后续去噪步复用这些缓冲区。
+
+```bash
+python generate.py --quant int4 \
+  --prompt "A red fox walks through fresh snow among pine trees. Only soft footsteps in snow and gentle forest wind, no music." \
+  --resolution 256p --fps 25 --seconds 10 --seed 42 --teacache \
+  --sr-start 100% --sr-backend wan21 --sr-scale 2
+```
+
+MAGI-2 生成 448×256 原片，前 4 步用 Spark-H3，后 12 步用 Block-Sparse，TeaCache 在第 6、8、10、13 步复用结果。Wan 输出 896×512，保持 25 fps 和 250 帧，使用原始双声道 PCM。两次相同提示词和种子的原片与成片分别通过了逐字节比对。
+
+| 请求 | MAGI-2 总计 | Wan 总计 | 端到端 |
+| --- | ---: | ---: | ---: |
+| 首次请求，含首步数值检查 | 56.06 s | 41.50 s | 97.74 s |
+| 热跑，复用文本条件 | 33.45 s | 15.70 s | 49.32 s |
+| 热跑，更换提示词 | 37.31 s | 16.70 s | 54.19 s |
+
+每种情况各测一次。客户端端到端计时包含请求往返，服务启动另耗时 154.55 s。八个进程参与 UniLatent 映射，该分辨率下 FlashVSR 只分出两块，由两卡并行渲染，每条视频共调用 1,800 次 BSA。换词热跑中，分块推理和解码用时 6.64 s，拼接与音视频封装用时 6.87 s。
+
 ## 从原始模型转换（可选）
 
 仅在持有授权的原始 BF16 分片且没有目标权重时使用。输入是 `$MAGI2_CKPT_ROOT/base`，目标使用独立的新目录。预留至少约 265 GiB 并另留临时空间。中断后使用同一输入和参数重跑即可复用已写分片。

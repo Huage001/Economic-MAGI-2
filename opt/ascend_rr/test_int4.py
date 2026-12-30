@@ -87,6 +87,42 @@ def _reference(x, probs, ids, banks, dtype):
 
 
 class ExpertTests(unittest.TestCase):
+    def test_nz_workspace_stream_order(self):
+        from .rust_pool import RedRomanFP16NZPool
+
+        # Simulate a request, reuse within the request, then a rebuild after SR.
+        producer = object()
+        calls = []
+
+        def stream(name):
+            def wait(source):
+                self.assertIs(source, producer)
+                calls.append(name)
+            return SimpleNamespace(wait_stream=wait)
+
+        pool = RedRomanFP16NZPool.__new__(RedRomanFP16NZPool)
+        pool.device = torch.device("cpu")
+        pool.num_slots = 1
+        pool._dims = (1, 64, 64, 64, 64)
+        pool.items, pool.slots, pool.h2d_slots = [None], [], []
+        pool.ready_events, pool.done_events, pool.h2d_done_events = {}, {}, {}
+        pool.unpack_stream, pool.h2d_stream = stream("unpack"), stream("h2d")
+        pool._schedule_unpack = lambda idx: calls.append("schedule")
+        npu = SimpleNamespace(current_stream=lambda device: producer)
+        driver = SimpleNamespace(npu_format_cast=lambda x, fmt: calls.append("cast") or x)
+        with patch.object(torch, "npu", npu, create=True), patch.dict(sys.modules, torch_npu=driver):
+            pool.host_count = 0
+            pool.begin()
+            self.assertEqual(calls, ["cast", "cast", "unpack", "schedule"])
+            calls.clear()
+            pool.begin()
+            self.assertEqual(calls, ["schedule"])
+            calls.clear()
+            pool.release_workspace()
+            pool.host_count = 1
+            pool.begin()
+            self.assertEqual(calls, ["cast", "cast", "unpack", "h2d", "schedule"])
+
     def test_host_staging(self):
         # Use meta as a distinct destination to check the transfer contract without CANN.
         with tempfile.TemporaryDirectory() as tmp:

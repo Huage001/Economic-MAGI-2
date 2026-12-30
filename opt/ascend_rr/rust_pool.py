@@ -490,7 +490,15 @@ class RedRomanFP16NZPool:
         # Ensure transient 3.00 GiB FP16-NZ slots exist (allocated once per request, kept across steps).
         # Preserve done_events / h2d_done_events from the final heads of the previous step so
         # unpack_stream / h2d_stream wait on-device before reusing slots[0..1] (no race, no host sync).
+        fresh = not self.slots or (self.host_count > 0 and not self.h2d_slots)
         self.ensure_slots()
+        if fresh:
+            # Format conversion populates the new NZ slots on the request stream.
+            # Order the first unpack and first H2D after those writes, even on reuse after SR.
+            producer = torch.npu.current_stream(self.device)
+            self.unpack_stream.wait_stream(producer)
+            if self.host_count > 0:
+                self.h2d_stream.wait_stream(producer)
         self.ready_events.clear()
         for i in range(min(self.num_slots, len(self.items))):
             self._schedule_unpack(i)
