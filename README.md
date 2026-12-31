@@ -8,6 +8,7 @@
   <a href="https://huggingface.co/Huage001/Economic-MAGI-2"><img src="https://img.shields.io/badge/Hugging%20Face-Model-FFD21E?logo=huggingface&logoColor=FFD21E" alt="Hugging Face Model"></a>
   <a href="https://huggingface.co/Huage001/Economic-MAGI-2"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fhuggingface.co%2Fapi%2Fmodels%2FHuage001%2FEconomic-MAGI-2%3Fexpand%3DdownloadsAllTime&query=%24.downloadsAllTime&label=Downloads&logo=huggingface&logoColor=FFD21E&color=2563EB" alt="Hugging Face Downloads"></a>
   <a href="https://www.modelscope.cn/models/WillWu111/Economic-MAGI-2"><img src="https://img.shields.io/badge/ModelScope-Model-624AFF" alt="ModelScope Model"></a>
+  <a href="https://www.modelscope.cn/models/WillWu111/Economic-MAGI-2"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fwww.modelscope.cn%2Fapi%2Fv1%2Fmodels%2FWillWu111%2FEconomic-MAGI-2&query=%24.Data.Downloads&label=Downloads&color=2563EB" alt="ModelScope Downloads"></a>
 </p>
 
 https://github.com/user-attachments/assets/52832802-ff80-4dfb-80fc-14f0a1f742ce
